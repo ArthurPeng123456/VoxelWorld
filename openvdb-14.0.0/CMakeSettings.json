@@ -1,0 +1,110 @@
+﻿{
+  "configurations": [
+    {
+      "name": "x64-Debug",
+      "generator": "Ninja",
+      "configurationType": "Debug",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": "",
+      "variables": [
+        {
+          "name": "USE_ZLIB",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "USE_ZSTD",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "OPENVDB_BUILD_NANOVDB",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "OPENVDB_BUILD_BINARIES",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "OPENVDB_BUILD_AX",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "OPENVDB_BUILD_PYTHON_MODULE",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "OPENVDB_BUILD_UNITTESTS",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "CONCURRENT_MALLOC",
+          "value": "None",
+          "type": "STRING"
+        }
+      ]
+    },
+    {
+      "name": "x64-Release",
+      "generator": "Ninja",
+      "configurationType": "RelWithDebInfo",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": "",
+      "variables": [
+        {
+          "name": "USE_ZLIB",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "USE_ZSTD",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "OPENVDB_BUILD_NANOVDB",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "OPENVDB_BUILD_BINARIES",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "OPENVDB_BUILD_AX",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "OPENVDB_BUILD_PYTHON_MODULE",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "OPENVDB_BUILD_UNITTESTS",
+          "value": "False",
+          "type": "BOOL"
+        },
+        {
+          "name": "CONCURRENT_MALLOC",
+          "value": "None",
+          "type": "STRING"
+        }
+      ]
+    }
+  ]
+}

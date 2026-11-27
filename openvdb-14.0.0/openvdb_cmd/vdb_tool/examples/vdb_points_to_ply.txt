@@ -1,0 +1,13 @@
+vdb_tool 10.8.0
+
+# This example demonstrates how to convert points stored in an OpenVDB
+# PointDataGrid into a binary PLY point cloud.
+
+# Read OpenVDB file with point data
+read points.vdb
+
+# Extract points from VDB grid
+vdb2points
+
+# Write points to binary PLY file
+write points.ply

@@ -1,0 +1,366 @@
+// Copyright Contributors to the OpenVDB Project
+// SPDX-License-Identifier: Apache-2.0
+
+/// @file openvdb/version.h.in
+/// @brief Library and file format version numbers
+///
+/// @details
+/// When the library is built with the latest ABI, its namespace has the form
+/// <B>openvdb::vX_Y</B>, where @e X and @e Y are the major and minor version
+/// numbers.
+///
+/// The library can be built using an older ABI by changing the value of the
+/// @b OPENVDB_ABI_VERSION_NUMBER. (e.g., via <TT>-DOPENVDB_ABI_VERSION_NUMBER=<I>N</I></TT>).
+/// In that case, the namespace has the form <B>openvdb::vX_YabiN</B>,
+/// where N is the ABI version number.
+///
+/// The ABI version must be set consistently when building code that depends on
+/// OpenVDB.
+///
+/// The ABI version number defaults to the library major version number, which
+/// gets incremented whenever changes are made to the ABI of the Grid class or
+/// related classes (Tree, Transform, Metadata, etc.). Setting the ABI version
+/// number to an earlier library version number disables grid ABI changes made
+/// since that library version.
+///
+/// The library minor version number gets incremented whenever a change is made
+/// to any aspect of the public API (not just the grid API) that necessitates
+/// changes to client code.  Changes to APIs in private or internal namespaces
+/// do not trigger a minor version number increment; such APIs should not be
+/// used in client code.
+///
+/// A patch version number increment indicates a change&mdash;usually a new
+/// feature or a bug fix&mdash;that does not necessitate changes to client code
+/// but rather only recompilation of that code (because the library namespace
+/// incorporates the version number).
+///
+/// The file format version number gets incremented when it becomes possible to
+/// write files that cannot safely be read with older versions of the library.
+/// Not all files written in a newer format are incompatible with older
+/// libraries, however. And in general, files containing grids of unknown type
+/// can be read safely, although the unknown grids will not be accessible.
+
+#ifndef OPENVDB_VERSION_HAS_BEEN_INCLUDED
+#define OPENVDB_VERSION_HAS_BEEN_INCLUDED
+
+#include "openvdb/Platform.h"
+
+#include <cstddef> // size_t
+#include <cstdint> // uint32_t
+
+///////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////
+
+// Auto generated build configurations from CMake
+
+///@{
+/// @brief Library major, minor and patch version numbers
+/// @hideinitializer
+#define OPENVDB_LIBRARY_MAJOR_VERSION_NUMBER ${OpenVDB_MAJOR_VERSION}
+/// @hideinitializer
+#define OPENVDB_LIBRARY_MINOR_VERSION_NUMBER ${OpenVDB_MINOR_VERSION}
+/// @hideinitializer
+#define OPENVDB_LIBRARY_PATCH_VERSION_NUMBER ${OpenVDB_PATCH_VERSION}
+///@}
+
+/// @note  This ifndef exists for compatibility with older versions of OpenVDB.
+///   This value should never be different from the value configured when
+///   OpenVDB was built, but this previously needed to be defined by downstream
+///   software. Redefining it here would cause build failures, so this allows
+///   users to transition and remove the define in their build systems.
+#ifndef OPENVDB_ABI_VERSION_NUMBER
+/// @brief The ABI version that OpenVDB was built with
+/// @hideinitializer
+#define OPENVDB_ABI_VERSION_NUMBER ${OPENVDB_ABI_VERSION_NUMBER}
+#endif
+
+/// @brief Library version number string of the form "<major>.<minor>.<patch>"
+/// @details This is a macro rather than a static constant because we typically
+/// want the compile-time version number, not the runtime version number
+/// (although the two are usually the same).
+/// @hideinitializer
+#define OPENVDB_LIBRARY_VERSION_STRING "${OpenVDB_MAJOR_VERSION}.${OpenVDB_MINOR_VERSION}.${OpenVDB_PATCH_VERSION}"
+
+/// @brief Library version number string of the form "<major>.<minor>.<patch>abi<abi>"
+/// @details This is a macro rather than a static constant because we typically
+/// want the compile-time version number, not the runtime version number
+/// (although the two are usually the same).
+/// @hideinitializer
+#define OPENVDB_LIBRARY_ABI_VERSION_STRING "${OpenVDB_MAJOR_VERSION}.${OpenVDB_MINOR_VERSION}.${OpenVDB_PATCH_VERSION}abi${OPENVDB_ABI_VERSION_NUMBER}"
+
+/// @brief Library version number as a packed integer ("%02x%02x%04x", major, minor, patch)
+/// @hideinitializer
+#define OPENVDB_LIBRARY_VERSION_NUMBER ${OPENVDB_PACKED_VERSION}
+
+/// @brief Where this version was compiled from if it comes from a
+/// git repo.
+#define OPENVDB_PACKAGE_URL "@OPENVDB_PACKAGE_URL@"
+#define OPENVDB_PACKAGE_REVISION "@OPENVDB_PACKAGE_REVISION@"
+
+/// @brief The version namespace name for this library version
+/// @hideinitializer
+///
+/// When the ABI version number matches the library major version number,
+/// symbols are named as in the following examples:
+/// - @b openvdb::vX_Y::Vec3i
+/// - @b openvdb::vX_Y::io::File
+/// - @b openvdb::vX_Y::tree::Tree
+///
+/// where X and Y are the major and minor version numbers.
+///
+/// When the ABI version number does not match the library major version number,
+/// symbol names include the ABI version:
+/// - @b openvdb::vX_YabiN::Vec3i
+/// - @b openvdb::vX_YabiN::io::File
+/// - @b openvdb::vX_YabiN::tree::Tree
+///
+/// where X, Y and N are the major, minor and ABI version numbers, respectively.
+#if OPENVDB_ABI_VERSION_NUMBER == OPENVDB_LIBRARY_MAJOR_VERSION_NUMBER
+    #define OPENVDB_VERSION_NAME v${OpenVDB_MAJOR_VERSION}_${OpenVDB_MINOR_VERSION}${OPENVDB_NAMESPACE_SUFFIX}
+#else
+    #define OPENVDB_VERSION_NAME v${OpenVDB_MAJOR_VERSION}_${OpenVDB_MINOR_VERSION}abi${OPENVDB_ABI_VERSION_NUMBER}${OPENVDB_NAMESPACE_SUFFIX}
+#endif
+
+/* Denotes whether VDB was built with IMath Half support */
+#ifndef OPENVDB_USE_IMATH_HALF
+#cmakedefine OPENVDB_USE_IMATH_HALF
+/* Denotes whether VDB was built against Imath 3+ */
+#cmakedefine OPENVDB_IMATH_VERSION
+#endif
+
+/* OpenVDB is always built with Blosc support */
+#ifndef OPENVDB_USE_BLOSC
+#define OPENVDB_USE_BLOSC
+#endif
+
+/* Denotes whether VDB was built with ZLIB support */
+#ifndef OPENVDB_USE_ZLIB
+#cmakedefine OPENVDB_USE_ZLIB
+#endif
+
+/* Denotes whether VDB was built with ZStd support */
+#ifndef OPENVDB_USE_ZSTD
+#cmakedefine OPENVDB_USE_ZSTD
+#endif
+
+/* Denotes whether VDB was built asserts enabled in VDB code */
+#ifndef OPENVDB_ENABLE_ASSERTS
+#cmakedefine OPENVDB_ENABLE_ASSERTS
+#endif
+
+/* Denotes whether Vec2, Vec3 and Vec4 less than and greater than operators are
+  enabled. These will be removed in a future release, whereby this define will
+  become defunct
+*/
+#ifndef OPENVDB_ENABLE_VEC_RELATIONAL_OPERATIONS
+#cmakedefine OPENVDB_ENABLE_VEC_RELATIONAL_OPERATIONS
+#endif
+
+/* Denotes whether VDB was built with VCL support */
+#ifndef OPENVDB_USE_VCL
+#cmakedefine OPENVDB_USE_VCL
+// The namespace to use for VCL. See openvdb/simd/Simd.h
+#define OPENVDB_VCL_NAMESPACE openvdb_ext_vcl
+#endif
+
+#ifndef OPENVDB_X86_INSTRSET
+// The instruction set enumerated value that was set when OpenVDB was
+// configured, representing the desired target architecture. The value is used
+// to control how various methods choose appropriate hardware instructions and
+// types. Note however that this value does not currently preclude OpenVDB
+// libraries from containing other types of instructions, especially if these
+// were provided manually at configure time (e.g. -m flags).
+//
+// If you're using VCL, then this value should always match the detected
+// INTRSET define that VCL selects. See simd/Simd.h for more.
+//
+// The following values of OPENVDB_X86_INSTRSET are currently defined and
+// match the existing behaviour in VCL:
+//   0:  Unknown or unspecified
+//   2:  SSE2
+//   3:  SSE3
+//   4:  SSSE3
+//   5:  SSE4.1
+//   6:  SSE4.2
+//   7:  AVX
+//   8:  AVX2
+//   9:  AVX512F
+//   10: AVX512BW/DQ/VL
+//
+// In the future, OPENVDB_X86_INSTRSET = 11 may include AVX512VBMI and
+// AVX512VBMI2, but this decision cannot be made before the market situation
+// for CPUs with these instruction sets is better known
+#define OPENVDB_X86_INSTRSET ${OPENVDB_X86_INSTRSET}
+
+// Alias to legacy x86 intrinsic macros where necessary
+#ifndef OPENVDB_USE_SSE42
+    #if OPENVDB_X86_INSTRSET >= 6
+        #define OPENVDB_USE_SSE42
+    #endif
+#endif
+#ifndef OPENVDB_USE_AVX
+    #if OPENVDB_X86_INSTRSET >= 7
+        #define OPENVDB_USE_AVX
+    #endif
+#endif
+#endif
+
+/// Denotes if OpenVDB was configured with -D OPENVDB_SIMD=AVX. Note that
+/// absence of this define does *not* indicate that no AVX instructions were
+/// used (i.e. -mavx could have been manually provided, or manual instruction
+/// rolling could be present). This flag primarily indicates the desired ISA.
+#ifndef OPENVDB_USE_AVX
+#cmakedefine OPENVDB_USE_AVX
+#endif
+
+/// Denotes if OpenVDB was configured with -D OPENVDB_SIMD=AVX|SSE42. Note that
+/// absence of this define does *not* indicate that no SSE42 instructions were
+/// used (i.e. -msse4.2 could have been manually provided, or manual instruction
+/// rolling could be present). This flag primarily indicates the desired ISA.
+#ifndef OPENVDB_USE_SSE42
+#cmakedefine OPENVDB_USE_SSE42
+#endif
+
+/* Denotes whether VDB was built with explicit template instantiation */
+#ifndef OPENVDB_USE_EXPLICIT_INSTANTIATION
+#cmakedefine OPENVDB_USE_EXPLICIT_INSTANTIATION
+#endif
+
+/* Defines the macros for explicit template declarations. */
+#define OPENVDB_INSTANTIATE extern template OPENVDB_TEMPLATE_IMPORT
+#define OPENVDB_INSTANTIATE_CLASS extern template class OPENVDB_TEMPLATE_IMPORT
+#define OPENVDB_INSTANTIATE_STRUCT extern template struct OPENVDB_TEMPLATE_IMPORT
+
+/* Defines the macros for explicit template instantiations. */
+#define OPENVDB_REAL_TREE_INSTANTIATE(Function)     @OPENVDB_REAL_TREE_INSTANTIATIONS@
+#define OPENVDB_NUMERIC_TREE_INSTANTIATE(Function)  @OPENVDB_NUMERIC_TREE_INSTANTIATIONS@
+#define OPENVDB_VEC3_TREE_INSTANTIATE(Function)     @OPENVDB_VEC3_TREE_INSTANTIATIONS@
+#define OPENVDB_VOLUME_TREE_INSTANTIATE(Function)   @OPENVDB_VOLUME_TREE_INSTANTIATIONS@
+#define OPENVDB_ALL_TREE_INSTANTIATE(Function)      @OPENVDB_ALL_TREE_INSTANTIATIONS@
+
+
+///////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////////////////////////////////////////////////
+
+
+#if OPENVDB_ABI_VERSION_NUMBER > OPENVDB_LIBRARY_MAJOR_VERSION_NUMBER
+    // If using a future OPENVDB_ABI_VERSION_NUMBER, issue a message directive.
+    // This can be suppressed by defining OPENVDB_USE_FUTURE_ABI_<VERSION>=ON.
+    // Note that, whilst the VDB CMake does not allow this option to be hit,
+    // it exists to propagate this message to downstream targets
+    #if OPENVDB_ABI_VERSION_NUMBER == 15
+        #ifndef OPENVDB_USE_FUTURE_ABI_15
+            PRAGMA(message("NOTE: ABI = 15 is still in active development and has not been finalized, "
+                "define OPENVDB_USE_FUTURE_ABI_15 to suppress this message"))
+        #endif
+    #else
+        #error expected OPENVDB_ABI_VERSION_NUMBER <= OPENVDB_LIBRARY_MAJOR_VERSION_NUMBER
+    #endif
+#endif
+
+// If using an OPENVDB_ABI_VERSION_NUMBER that has been deprecated, issue a message
+// directive. This can be suppressed by defining OPENVDB_USE_DEPRECATED_ABI_<VERSION>.
+// Note that, whilst the VDB CMake does not allow this option to be hit,
+// it exists to propagate this message to downstream targets
+#ifndef OPENVDB_USE_DEPRECATED_ABI_12
+    #if OPENVDB_ABI_VERSION_NUMBER == 12
+        PRAGMA(message("NOTE: ABI = 12 is deprecated, define OPENVDB_USE_DEPRECATED_ABI_12 "
+            "to suppress this message"))
+    #endif
+#endif
+#ifndef OPENVDB_USE_DEPRECATED_ABI_13
+    #if OPENVDB_ABI_VERSION_NUMBER == 13
+        PRAGMA(message("NOTE: ABI = 13 is deprecated, define OPENVDB_USE_DEPRECATED_ABI_13 "
+            "to suppress this message"))
+    #endif
+#endif
+
+/// By default, the @b OPENVDB_REQUIRE_VERSION_NAME macro is undefined, and
+/// symbols from the version namespace are promoted to the top-level namespace
+/// so that, for example, @b openvdb::v5_0::io::File can be referred to
+/// simply as @b openvdb::io::File.
+///
+/// When @b OPENVDB_REQUIRE_VERSION_NAME is defined, symbols must be
+/// fully namespace-qualified.
+/// @hideinitializer
+#ifdef OPENVDB_REQUIRE_VERSION_NAME
+#define OPENVDB_USE_VERSION_NAMESPACE
+#else
+// The empty namespace clause below ensures that OPENVDB_VERSION_NAME
+// is recognized as a namespace name.
+#define OPENVDB_USE_VERSION_NAMESPACE \
+    namespace OPENVDB_VERSION_NAME {} \
+    using namespace OPENVDB_VERSION_NAME;
+#endif
+
+
+namespace openvdb {
+OPENVDB_USE_VERSION_NAMESPACE
+namespace OPENVDB_VERSION_NAME {
+
+/// @brief The magic number is stored in the first four bytes of every VDB file.
+/// @details This can be used to quickly test whether we have a valid file or not.
+const int32_t OPENVDB_MAGIC = 0x56444220;
+
+/// Library major, minor and patch version numbers
+/// @hideinitializer
+const uint32_t
+    OPENVDB_LIBRARY_MAJOR_VERSION = OPENVDB_LIBRARY_MAJOR_VERSION_NUMBER,
+    OPENVDB_LIBRARY_MINOR_VERSION = OPENVDB_LIBRARY_MINOR_VERSION_NUMBER,
+    OPENVDB_LIBRARY_PATCH_VERSION = OPENVDB_LIBRARY_PATCH_VERSION_NUMBER;
+/// Library version number as a packed integer ("%02x%02x%04x", major, minor, patch)
+/// @hideinitializer
+const uint32_t OPENVDB_LIBRARY_VERSION = OPENVDB_LIBRARY_VERSION_NUMBER;
+/// ABI version number
+/// @hideinitializer
+const uint32_t OPENVDB_ABI_VERSION = OPENVDB_ABI_VERSION_NUMBER;
+
+/// @brief The current version number of the VDB file format
+/// @details  This can be used to enable various backwards compatibility switches.
+const uint32_t OPENVDB_FILE_VERSION = 225;
+
+/// @brief The oldest version number of the VDB file format that a reader rejects
+/// @details  Files with a version above OPENVDB_FILE_VERSION and below this version are
+/// read with a warning. Files with this version or a newer one are rejected.
+const uint32_t OPENVDB_UNSUPPORTED_FILE_VERSION = 300;
+
+/// Notable file format version numbers
+enum {
+    OPENVDB_FILE_VERSION_ROOTNODE_MAP = 213,
+    OPENVDB_FILE_VERSION_INTERNALNODE_COMPRESSION = 214,
+    OPENVDB_FILE_VERSION_SIMPLIFIED_GRID_TYPENAME = 215,
+    OPENVDB_FILE_VERSION_GRID_INSTANCING = 216,
+    OPENVDB_FILE_VERSION_BOOL_LEAF_OPTIMIZATION = 217,
+    OPENVDB_FILE_VERSION_BOOST_UUID = 218,
+    OPENVDB_FILE_VERSION_NO_GRIDMAP = 219,
+    OPENVDB_FILE_VERSION_NEW_TRANSFORM = 219,
+    OPENVDB_FILE_VERSION_SELECTIVE_COMPRESSION = 220,
+    OPENVDB_FILE_VERSION_FLOAT_FRUSTUM_BBOX = 221,
+    OPENVDB_FILE_VERSION_NODE_MASK_COMPRESSION = 222,
+    OPENVDB_FILE_VERSION_BLOSC_COMPRESSION = 223,
+    OPENVDB_FILE_VERSION_POINT_INDEX_GRID = 223,
+    OPENVDB_FILE_VERSION_MULTIPASS_IO = 224,
+    OPENVDB_FILE_VERSION_HALF_GRID = 225
+};
+
+
+/// Return a library version number string of the form "<major>.<minor>.<patch>".
+inline constexpr const char* getLibraryVersionString() { return OPENVDB_LIBRARY_VERSION_STRING; }
+/// Return a library version number string of the form "<major>.<minor>.<patch>abi<abi>".
+inline constexpr const char* getLibraryAbiVersionString() {
+    return OPENVDB_LIBRARY_ABI_VERSION_STRING;
+}
+inline constexpr const char* getPackageUrl() { return OPENVDB_PACKAGE_URL; }
+inline constexpr const char* getPackageRevision() { return OPENVDB_PACKAGE_REVISION; }
+
+
+struct VersionId {
+    uint32_t first, second;
+    VersionId(): first(0), second(0) {}
+    VersionId(uint32_t major, uint32_t minor): first(major), second(minor) {}
+};
+
+} // namespace OPENVDB_VERSION_NAME
+} // namespace openvdb
+
+#endif // OPENVDB_VERSION_HAS_BEEN_INCLUDED

@@ -1,0 +1,10 @@
+vdb_tool 10.8.0
+
+# This example demonstrates how to convert a binary PLY mesh file
+# into an ASCII OBJ mesh file.
+
+# Read polygon mesh from binary PLY file
+read bunny.ply
+
+# Write polygon mesh to ASCII OBJ file
+write bunny.obj
