@@ -965,12 +965,16 @@ void Physics::step(double dt, bool radialGravity, Vec gravity) {
 
 Hit Physics::ray(Vec from, Vec to) const {
     VOXEL_ITT_TASK("Physics::ray");
-    if (impl_->method != Method::Mesh) return fieldRay(impl_->chunks, from, to);
+    if (impl_->method != Method::Mesh) 
+        return fieldRay(impl_->chunks, from, to);
+
     btCollisionWorld::ClosestRayResultCallback callback(bullet(from), bullet(to));
     callback.m_collisionFilterGroup = bodyGroup;
     callback.m_collisionFilterMask = terrainGroup;
     impl_->world.rayTest(bullet(from), bullet(to), callback);
-    if (!callback.hasHit()) return {};
+    if (!callback.hasHit()) 
+        return {};
+
     return {Hit::State::Contact, callback.m_closestHitFraction, voxelVec(callback.m_hitPointWorld), voxelVec(callback.m_hitNormalWorld)};
 }
 
@@ -988,7 +992,8 @@ Hit Physics::sweep(const Shape& shape, Vec from, Vec to) const {
 
 Hit Physics::sweepSphere(const Shape& shape, Vec from, Vec to) const {
     VOXEL_ITT_TASK("Physics::sweepSphere");
-    if (impl_->method != Method::Mesh) return fieldSweep(impl_->chunks, shape, from, to);
+    if (impl_->method != Method::Mesh) 
+        return fieldSweep(impl_->chunks, shape, from, to);
 
     btCollisionWorld::ClosestConvexResultCallback callback(bullet(from), bullet(to));
     callback.m_collisionFilterGroup = bodyGroup;
@@ -1002,21 +1007,25 @@ Hit Physics::sweepSphere(const Shape& shape, Vec from, Vec to) const {
 
 Hit Physics::sweepCapsule(const Shape& shape, Vec from, Vec to) const {
     VOXEL_ITT_TASK("Physics::sweepCapsule");
-    if (impl_->method != Method::Mesh) return fieldSweep(impl_->chunks, shape, from, to);
+    if (impl_->method != Method::Mesh) 
+        return fieldSweep(impl_->chunks, shape, from, to);
 
     btCollisionWorld::ClosestConvexResultCallback callback(bullet(from), bullet(to));
     callback.m_collisionFilterGroup = bodyGroup;
     callback.m_collisionFilterMask = terrainGroup;
     const btCapsuleShapeZ convex{btScalar(shape.size.x), btScalar(2 * shape.size.z)};
     impl_->world.convexSweepTest(&convex, pose(shape, from), pose(shape, to), callback);
-    if (!callback.hasHit()) return {};
+    if (!callback.hasHit()) 
+        return {};
+
     return {Hit::State::Contact, callback.m_closestHitFraction, voxelVec(callback.m_hitPointWorld), voxelVec(callback.m_hitNormalWorld),
             callback.m_closestHitFraction == 0};
 }
 
 Hit Physics::sweepBox(const Shape& shape, Vec from, Vec to) const {
     VOXEL_ITT_TASK("Physics::sweepBox");
-    if (impl_->method != Method::Mesh) return fieldSweep(impl_->chunks, shape, from, to);
+    if (impl_->method != Method::Mesh) 
+        return fieldSweep(impl_->chunks, shape, from, to);
 
     btCollisionWorld::ClosestConvexResultCallback callback(bullet(from), bullet(to));
     callback.m_collisionFilterGroup = bodyGroup;
@@ -1024,7 +1033,9 @@ Hit Physics::sweepBox(const Shape& shape, Vec from, Vec to) const {
     btBoxShape convex{bullet(shape.size)};
     convex.setMargin(btScalar(contactMargin));
     impl_->world.convexSweepTest(&convex, pose(shape, from), pose(shape, to), callback);
-    if (!callback.hasHit()) return {};
+    if (!callback.hasHit()) 
+        return {};
+
     return {Hit::State::Contact, callback.m_closestHitFraction, voxelVec(callback.m_hitPointWorld), voxelVec(callback.m_hitNormalWorld),
             callback.m_closestHitFraction == 0};
 }

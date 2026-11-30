@@ -1,4 +1,5 @@
 #include "world.hpp"
+#include "vtune_itt.hpp"
 #include "free_camera.hpp"
 #include "shadow_cascades.hpp"
 #include "post_process.hpp"
@@ -271,6 +272,13 @@ struct QueryResults {
 
 QueryResults run(const Options& opts, Method method, std::ostream& frames, std::ostream& summary, std::ostream& streaming,
                  const QueryResults* meshReference, const QueryResults* fieldReference, std::ostream* capsuleReport) {
+    const char* benchmarkTask = "Benchmark::unknown";
+    if (method == Method::Mesh) benchmarkTask = "Benchmark::mesh";
+    else if (method == Method::Grid) benchmarkTask = opts.morton ? "Benchmark::grid-morton" : "Benchmark::grid";
+    else if (method == Method::Dag) benchmarkTask = "Benchmark::dag";
+    else if (method == Method::Vdb) benchmarkTask = "Benchmark::vdb";
+    VOXEL_ITT_TASK(benchmarkTask);
+
     Planet planet(opts.seed, opts.terrain);
     World world(planet, method, opts.morton, opts.voxelDensity);
     world.setLod0Cells(opts.lod0Cells);

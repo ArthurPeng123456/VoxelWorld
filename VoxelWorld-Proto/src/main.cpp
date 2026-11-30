@@ -259,6 +259,7 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
     else if (method == Method::Dag) benchmarkTask = "Benchmark::dag";
     else if (method == Method::Vdb) benchmarkTask = "Benchmark::vdb";
     VOXEL_ITT_TASK(benchmarkTask);
+
     Planet planet(opts.seed);
     World world(planet, method, opts.morton);
     auto invokers = invokerPositions(planet, opts.invokers, 0);

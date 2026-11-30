@@ -56,7 +56,12 @@ public:
     Hit ray(Vec from, Vec to) const;
     Hit sweep(const Shape& shape, Vec from, Vec to) const;
     std::size_t terrainBytes() const;
+
 private:
+    Hit sweepSphere(const Shape& shape, Vec from, Vec to) const;
+    Hit sweepCapsule(const Shape& shape, Vec from, Vec to) const;
+    Hit sweepBox(const Shape& shape, Vec from, Vec to) const;
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

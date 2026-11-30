@@ -1,4 +1,5 @@
 #include "collision.hpp"
+#include "vtune_itt.hpp"
 
 #include <btBulletDynamicsCommon.h>
 static_assert(sizeof(btScalar) == sizeof(double), "Earth-scale physics requires double-precision Bullet");
@@ -788,10 +789,10 @@ public:
                    const btCollisionObjectWrapper* b, bool swapped)
         : btCollisionAlgorithm(ci), manifold_(ci.m_dispatcher1->getNewManifold(a->getCollisionObject(), b->getCollisionObject())),
           swapped_(swapped) {}
-    ~FieldAlgorithm() override { m_dispatcher->releaseManifold(manifold_); }
+    virtual ~FieldAlgorithm() override { m_dispatcher->releaseManifold(manifold_); }
 
-    void processCollision(const btCollisionObjectWrapper* a, const btCollisionObjectWrapper* b,
-                          const btDispatcherInfo&, btManifoldResult* result) override {
+    virtual void processCollision(const btCollisionObjectWrapper* a, const btCollisionObjectWrapper* b, const btDispatcherInfo&, btManifoldResult* result) override {
+        VOXEL_ITT_TASK("FieldAlgorithm::processCollision");
         const auto* dynamic = swapped_ ? b : a;
         const auto* terrain = swapped_ ? a : b;
         const auto& chunk = static_cast<const FieldShape&>(*terrain->getCollisionShape()).chunk;
@@ -868,9 +869,9 @@ public:
         }
     }
 
-    btScalar calculateTimeOfImpact(btCollisionObject*, btCollisionObject*, const btDispatcherInfo&,
+    virtual btScalar calculateTimeOfImpact(btCollisionObject*, btCollisionObject*, const btDispatcherInfo&,
                                   btManifoldResult*) override { return btScalar(1); }
-    void getAllContactManifolds(btManifoldArray& manifolds) override { manifolds.push_back(manifold_); }
+    virtual void getAllContactManifolds(btManifoldArray& manifolds) override { manifolds.push_back(manifold_); }
 private:
     btPersistentManifold* manifold_;
     bool swapped_;
@@ -878,7 +879,7 @@ private:
 
 struct MakeFieldAlgorithm final : btCollisionAlgorithmCreateFunc {
     explicit MakeFieldAlgorithm(bool swapped) { m_swapped = swapped; }
-    btCollisionAlgorithm* CreateCollisionAlgorithm(btCollisionAlgorithmConstructionInfo& ci,
+    virtual btCollisionAlgorithm* CreateCollisionAlgorithm(btCollisionAlgorithmConstructionInfo& ci,
                                                    const btCollisionObjectWrapper* a,
                                                    const btCollisionObjectWrapper* b) override {
         void* memory = ci.m_dispatcher1->allocateCollisionAlgorithm(sizeof(FieldAlgorithm));
@@ -1035,6 +1036,7 @@ int Physics::terrainContacts() const {
 }
 
 void Physics::step(double dt, bool radialGravity, Vec gravity) {
+    VOXEL_ITT_TASK("Physics::step");
     for (auto& value : impl_->bodies) {
         auto& body = *value.body;
         const auto radial = unit(voxelVec(body.getWorldTransform().getOrigin())) * -9.81;
@@ -1044,35 +1046,82 @@ void Physics::step(double dt, bool radialGravity, Vec gravity) {
 }
 
 Hit Physics::ray(Vec from, Vec to) const {
-    if (impl_->method != Method::Mesh) return fieldRay(impl_->chunks, from, to);
+    VOXEL_ITT_TASK("Physics::ray");
+    if (impl_->method != Method::Mesh) 
+        return fieldRay(impl_->chunks, from, to);
+
     btCollisionWorld::ClosestRayResultCallback callback(bullet(from), bullet(to));
     callback.m_collisionFilterGroup = bodyGroup;
     callback.m_collisionFilterMask = terrainGroup;
     impl_->world.rayTest(bullet(from), bullet(to), callback);
-    if (!callback.hasHit()) return {};
+    if (!callback.hasHit()) 
+        return {};
+   
     return {Hit::State::Contact, callback.m_closestHitFraction, voxelVec(callback.m_hitPointWorld), voxelVec(callback.m_hitNormalWorld)};
 }
 
 Hit Physics::sweep(const Shape& shape, Vec from, Vec to) const {
-    if (impl_->method != Method::Mesh) return fieldSweep(impl_->chunks, shape, from, to);
+    VOXEL_ITT_TASK("Physics::sweep");
+    switch (shape.kind) {
+    case ShapeKind::Sphere:
+        return sweepSphere(shape, from, to);
+    case ShapeKind::Capsule:
+        return sweepCapsule(shape, from, to);
+    default:
+        return sweepBox(shape, from, to);
+    }
+}
+
+Hit Physics::sweepSphere(const Shape& shape, Vec from, Vec to) const {
+    VOXEL_ITT_TASK("Physics::sweepSphere");
+    if (impl_->method != Method::Mesh) 
+        return fieldSweep(impl_->chunks, shape, from, to);
+
     btCollisionWorld::ClosestConvexResultCallback callback(bullet(from), bullet(to));
     callback.m_collisionFilterGroup = bodyGroup;
     callback.m_collisionFilterMask = terrainGroup;
-    const auto start = pose(shape, from), end = pose(shape, to);
-    if (shape.kind == ShapeKind::Sphere) {
-        const btSphereShape convex{btScalar(shape.size.x)};
-        impl_->world.convexSweepTest(&convex, start, end, callback);
-    } else if (shape.kind == ShapeKind::Capsule) {
-        const btCapsuleShapeZ convex{btScalar(shape.size.x), btScalar(2 * shape.size.z)};
-        impl_->world.convexSweepTest(&convex, start, end, callback);
-    } else {
-        btBoxShape convex{bullet(shape.size)};
-        convex.setMargin(btScalar(contactMargin));
-        impl_->world.convexSweepTest(&convex, start, end, callback);
-    }
-    if (!callback.hasHit()) return {};
-    return {Hit::State::Contact, callback.m_closestHitFraction, voxelVec(callback.m_hitPointWorld), voxelVec(callback.m_hitNormalWorld),
-            callback.m_closestHitFraction == 0};
+    const btSphereShape convex{ btScalar(shape.size.x) };
+    impl_->world.convexSweepTest(&convex, pose(shape, from), pose(shape, to), callback);
+    if (!callback.hasHit())
+        return {};
+
+    return { Hit::State::Contact, callback.m_closestHitFraction, voxelVec(callback.m_hitPointWorld), voxelVec(callback.m_hitNormalWorld),
+            callback.m_closestHitFraction == 0 };
+}
+
+Hit Physics::sweepCapsule(const Shape& shape, Vec from, Vec to) const {
+    VOXEL_ITT_TASK("Physics::sweepCapsule");
+    if (impl_->method != Method::Mesh)
+        return fieldSweep(impl_->chunks, shape, from, to);
+
+    btCollisionWorld::ClosestConvexResultCallback callback(bullet(from), bullet(to));
+    callback.m_collisionFilterGroup = bodyGroup;
+    callback.m_collisionFilterMask = terrainGroup;
+    const btCapsuleShapeZ convex{ btScalar(shape.size.x), btScalar(2 * shape.size.z) };
+    impl_->world.convexSweepTest(&convex, pose(shape, from), pose(shape, to), callback);
+    if (!callback.hasHit()) 
+        return {};
+
+    return { Hit::State::Contact, callback.m_closestHitFraction, voxelVec(callback.m_hitPointWorld), voxelVec(callback.m_hitNormalWorld),
+            callback.m_closestHitFraction == 0 };
+}
+
+Hit Physics::sweepBox(const Shape& shape, Vec from, Vec to) const {
+    VOXEL_ITT_TASK("Physics::sweepBox");
+    if (impl_->method != Method::Mesh) 
+        return fieldSweep(impl_->chunks, shape, from, to);
+
+    btCollisionWorld::ClosestConvexResultCallback callback(bullet(from), bullet(to));
+    callback.m_collisionFilterGroup = bodyGroup;
+    callback.m_collisionFilterMask = terrainGroup;
+    btBoxShape convex{ bullet(shape.size) };
+    convex.setMargin(btScalar(contactMargin));
+    impl_->world.convexSweepTest(&convex, pose(shape, from), pose(shape, to), callback);
+    if (!callback.hasHit()) 
+        return {};
+
+    return { Hit::State::Contact, callback.m_closestHitFraction, voxelVec(callback.m_hitPointWorld), voxelVec(callback.m_hitNormalWorld),
+            callback.m_closestHitFraction == 0 };
 }
 
 std::size_t Physics::terrainBytes() const {
