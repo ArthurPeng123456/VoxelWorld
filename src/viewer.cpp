@@ -1089,27 +1089,23 @@ private:
                             const Camera& view) const {
         if (sweepRanked_.empty()) return;
         const SweepCastSample& cast = comparison.casts[focusedSweepCast()];
-        const int sides = 24;
         const double marker = std::max(1.0, 1.4 * comparison.density);
         const auto startTint = color({0.42, 0.50, 0.66}, 255);
         const auto meshTint = color({1.0, 0.55, 0.12}, 255);
         const auto fieldTint = color({0.15, 0.85, 1.0}, 255);
         const Vec right = unit(view.right), up = unit(view.up);
         appendLine(lines, cast.from, cast.to, color({0.88, 0.90, 0.95}, 255));
-        appendShapeLines(lines, cast.shape, cast.from, startTint, sides);
         appendContactMarker(lines, cast.from, marker, startTint, {});
         const double labelHeight = std::max(0.6, 0.030 * length(cast.to - cast.from));
         std::wostringstream text;
         text << std::fixed << std::setprecision(0);
         if (cast.mesh.state == Hit::State::Contact) {
-            appendShapeLines(lines, cast.shape, cast.mesh.position, meshTint, sides);
             appendContactMarker(lines, cast.mesh.position, marker, meshTint, cast.mesh.normal);
             text.str(L"");
             text << cast.mesh.position.x << L" " << cast.mesh.position.y << L" " << cast.mesh.position.z;
             appendNumberLabel(lines, cast.mesh.position, text.str(), labelHeight, right, up, meshTint);
         }
         if (cast.field.state == Hit::State::Contact) {
-            appendShapeLines(lines, cast.shape, cast.field.position, fieldTint, sides);
             appendContactMarker(lines, cast.field.position, marker, fieldTint, cast.field.normal);
             text.str(L"");
             text << cast.field.position.x << L" " << cast.field.position.y << L" " << cast.field.position.z;
@@ -1205,14 +1201,18 @@ private:
         return gap > 0 ? L"EA" : L"PT";
     }
 
-    // Pairs of casts are ranked by the distance between the two reported contact
-    // points, largest first; the arrow keys walk down that list. Unpaired casts
-    // (mismatch / unresolved) land at the tail so browsing covers every result.
+    // Pairs of casts are ranked by TOI error (|mesh fraction - backend fraction| ×
+    // path length), largest first; the arrow keys walk down that list. Unpaired
+    // casts (mismatch / unresolved) land at the tail so browsing covers every
+    // result. This mirrors the reference inspector, which opens on the worst cast.
     void rankSweepCasts() {
         sweepRanked_.clear();
         sweepFocus_ = 0;
         if (!sweepComparison_) return;
         const auto& casts = sweepComparison_->casts;
+        const auto toi = [](const SweepCastSample& cast) {
+            return std::abs(cast.mesh.fraction - cast.field.fraction) * length(cast.to - cast.from);
+        };
         std::vector<std::size_t> paired, rest;
         for (std::size_t i = 0; i < casts.size(); ++i) {
             const auto& cast = casts[i];
@@ -1220,8 +1220,7 @@ private:
                 .push_back(i);
         }
         std::sort(paired.begin(), paired.end(), [&](std::size_t a, std::size_t b) {
-            return length(casts[a].field.position - casts[a].mesh.position) >
-                   length(casts[b].field.position - casts[b].mesh.position);
+            return toi(casts[a]) > toi(casts[b]);
         });
         sweepRanked_ = paired;
         sweepRanked_.insert(sweepRanked_.end(), rest.begin(), rest.end());
@@ -1338,6 +1337,22 @@ private:
             appendBeacon(objects_, invokers_[i], 1.0, i == selected_);
             for (auto j = first; j < objects_.size(); ++j) objects_[j].motionId = (1ull << 63) | (i + 1);
         }
+        appendSweepSolids();
+    }
+
+    // Solid poses for the inspected sweep cast: start pose muted steel, the mesh
+    // answer orange, the active backend's answer cyan. Real geometry, so the poses
+    // read as volumes instead of wireframe outlines.
+    void appendSweepSolids() {
+        if (!sweepComparison_ || sweepRanked_.empty()) return;
+        const SweepCastSample& cast = sweepComparison_->casts[focusedSweepCast()];
+        const auto add = [&](Vec center, Vec tint) {
+            if (cast.shape.kind == ShapeKind::Box) appendBox(objects_, cast.shape, center, color(tint, 254));
+            else appendRound(objects_, cast.shape, center, color(tint, 253));
+        };
+        add(cast.from, {0.42, 0.52, 0.68});
+        if (cast.mesh.state == Hit::State::Contact) add(cast.mesh.position, {1.0, 0.55, 0.12});
+        if (cast.field.state == Hit::State::Contact) add(cast.field.position, {0.15, 0.85, 1.0});
     }
 
     Camera camera() const {
@@ -3018,7 +3033,7 @@ private:
             row.top += 22;
             row.bottom = client.bottom - 6;
             SetTextColor(dc, RGB(152, 170, 193));
-            DrawTextW(dc, L"Sweep [G]: <- / -> step through casts (gap descending) / 1-4 switch backend and revalidate / G rerun",
+            DrawTextW(dc, L"Sweep [G]: <- / -> step through casts (toi descending) / 1-4 switch backend and revalidate / G rerun",
                       -1, &row, DT_WORDBREAK | DT_NOPREFIX);
         } else {
         DrawTextW(dc, status_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
