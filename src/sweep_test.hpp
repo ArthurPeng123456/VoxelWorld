@@ -16,6 +16,12 @@
 
 namespace voxel {
 
+// Which cast list a comparison issues. Standard mixes the three kinds at random
+// sizes and tilts; CapsuleStress narrows to big, strongly tilted capsules and cycles
+// the five boundary scenarios (tilted dive, grazing, cross-chunk, clear miss,
+// initial overlap) so the fragile cases are always covered.
+enum class SweepPlacement { Standard, CapsuleStress };
+
 // One measured sweep: the identical shape and placement was issued on both
 // backends, so a caller can replay it or draw it without regenerating the list.
 struct SweepCastSample {
@@ -25,12 +31,14 @@ struct SweepCastSample {
     Vec from{}, to{};  // shape centres at the two ends of the path
     Hit mesh{};        // mesh backend answer
     Hit field{};       // field backend answer
+    int scenario{-1};  // stress scenario index, -1 for the standard list
 };
 
 struct SweepComparison {
     Method other{Method::Grid};
+    SweepPlacement placement{SweepPlacement::Standard};
     double density{1};
-    int invokers{}, shapesPerInvoker{}, frames{};
+    int invokers{}, shapesPerInvoker{}, frames{}, castsPerFrame{};
     double meshBuildMs{}, otherBuildMs{};
     double meshMicroseconds{}, otherMicroseconds{};
     int meshContact{}, meshMiss{}, meshUnresolved{};
@@ -44,6 +52,8 @@ struct SweepComparison {
     double p95PointDistance{};
     double maxPointDistance{};
     double p95PathDistance{};
+    // Per stress scenario tallies (capsules only; empty for the standard list).
+    int scenarioCasts[5]{}, scenarioMismatch[5]{}, scenarioMeshContact[5]{}, scenarioOtherContact[5]{};
 };
 
 // Builds a mesh world and one field world over the same invokers, issues the same
@@ -52,9 +62,13 @@ struct SweepComparison {
 // the casts stay inside the local clipmap coverage.
 SweepComparison compareSweepToMesh(const Planet& planet, Method other, double density = 1,
                                    int invokers = 2, int shapesPerInvoker = 21, int frames = 24,
-                                   int warmup = 3, bool keepCasts = false);
+                                   int warmup = 3, bool keepCasts = false,
+                                   SweepPlacement placement = SweepPlacement::Standard);
 
 // Text report in the same shape the command line has always printed.
 void printSweepComparison(const SweepComparison& comparison, std::ostream& out);
+
+// Names of the capsule stress scenarios, in the order they are cycled.
+extern const char* const sweepScenarioNames[5];
 
 }  // namespace voxel

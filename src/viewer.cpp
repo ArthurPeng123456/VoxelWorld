@@ -51,16 +51,16 @@ Key terrainPage(Key chunk) {
 }
 
 enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds,
-               RangeSettings, GraphicsSettings, InvokerOptions, SweepTest, Density = 100, CameraTarget, TerrainStyle };
+               RangeSettings, GraphicsSettings, InvokerOptions, SweepTest, SweepStress, Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
-constexpr std::array<ToolbarButton, SweepTest> toolbarButtons{{
+constexpr std::array<ToolbarButton, SweepStress> toolbarButtons{{
     {L"1  Mesh BVH", 100}, {L"2  VoxelField", 100}, {L"3  HashDAG", 100}, {L"4  OpenVDB", 100},
     {L"Surface [F]", 104}, {L"LOD [L]", 72}, {L"Pause", 68}, {L"Drop [B]", 76}, {L"Reset", 56},
     {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Shadows [J]", 108},
     {L"Clouds [V]", 100},
     {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144},
-    {L"Sweep test [G]", 118}
+    {L"Sweep test [G]", 118}, {L"Sweep stress [S]", 124}
 }};
 
 struct Options {
@@ -1137,8 +1137,9 @@ private:
 
     // One comparison runs at a time, off the render thread; the frame loop joins it
     // and installs the overlay as soon as it reports back.
-    void startSweepTest() {
+    void startSweepTest(bool stress = false) {
         if (sweepJob_) return;
+        sweepStressMode_ = stress;
         const int method = method_;
         const std::uint64_t seed = opts_.seed;
         const TerrainPreset terrain = opts_.terrain;
@@ -1146,16 +1147,23 @@ private:
         // Mesh has no field reference, so the button always compares against one:
         // with Mesh selected the reference pair becomes Grid vs Mesh.
         const Method other = method == 0 ? Method::Grid : Method(method);
+        // The capsule stress list issues all five scenarios every frame, so it needs
+        // far fewer frames than the random list; both stay small enough that the
+        // background job finishes in Debug builds.
+        const int invokers = stress ? 6 : 4;
+        const int frames = stress ? 12 : 8;
+        const auto placement = stress ? SweepPlacement::CapsuleStress : SweepPlacement::Standard;
         sweepComparison_.reset();
         sweepRanked_.clear();
         sweepFocus_ = 0;
         sweepReport_.clear();
         refreshRanges();
         auto job = std::make_shared<SweepJob>();
-        job->thread = std::thread([job, other, seed, terrain, density] {
+        job->thread = std::thread([job, other, seed, terrain, density, invokers, frames, placement] {
             try {
                 const Planet planet(seed, terrain);
-                auto comparison = compareSweepToMesh(planet, other, density, 2, 21, 24, 3, true);
+                auto comparison =
+                    compareSweepToMesh(planet, other, density, invokers, 21, frames, 3, true, placement);
                 std::lock_guard<std::mutex> lock(job->mutex);
                 job->result = std::move(comparison);
             } catch (const std::exception& error) {
@@ -1275,12 +1283,13 @@ private:
     // Every cast of the comparison goes to CSV, so the per-cast contact distance can
     // be inspected offline next to the drawn overlay.
     std::filesystem::path writeSweepReport(const SweepComparison& comparison) const {
+        const std::string prefix = comparison.placement == SweepPlacement::CapsuleStress ? "sweep-stress-" : "sweep-test-";
         const std::filesystem::path path =
-            std::filesystem::path("sweep-test-" + std::string(name(comparison.other)) + ".csv");
+            std::filesystem::path(prefix + std::string(name(comparison.other)) + ".csv");
         std::ofstream file(path, std::ios::trunc);
         if (!file) return {};
         file << std::fixed << std::setprecision(3)
-             << "frame,index,kind,span_m,mesh_state,mesh_toi_m,mx,my,mz,field_state,field_toi_m,fx,fy,fz,"
+             << "frame,index,scenario,kind,span_m,mesh_state,mesh_toi_m,mx,my,mz,field_state,field_toi_m,fx,fy,fz,"
                 "point_delta_m,path_delta_m,normal_gap_m\n";
         const auto kindName = [](ShapeKind kind) {
             return kind == ShapeKind::Sphere ? "sphere" : kind == ShapeKind::Capsule ? "capsule" : "box";
@@ -1291,7 +1300,9 @@ private:
         for (const SweepCastSample& cast : comparison.casts) {
             const double span = length(cast.to - cast.from);
             const bool paired = cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact;
-            file << cast.frame << ',' << cast.index << ',' << kindName(cast.shape.kind) << ',' << span << ','
+            file << cast.frame << ',' << cast.index << ','
+                 << (cast.scenario >= 0 ? sweepScenarioNames[cast.scenario] : "-") << ','
+                 << kindName(cast.shape.kind) << ',' << span << ','
                  << stateName(cast.mesh.state) << ',' << cast.mesh.fraction * span << ',' << cast.mesh.position.x
                  << ',' << cast.mesh.position.y << ',' << cast.mesh.position.z << ',' << stateName(cast.field.state)
                  << ',' << cast.field.fraction * span << ',' << cast.field.position.x << ',' << cast.field.position.y
@@ -1308,10 +1319,11 @@ private:
 
     void reportSweepSummary(const SweepComparison& comparison) const {
         std::ostringstream text;
-        text << std::fixed << std::setprecision(3) << name(comparison.other) << " vs mesh [sweep]\n"
-             << comparison.invokers << " invokers x " << comparison.shapesPerInvoker << " shapes x "
-             << comparison.frames << " frames = " << comparison.casts.size() << " casts, spacing " << comparison.density
-             << " m\n"
+        text << std::fixed << std::setprecision(3) << name(comparison.other) << " vs mesh [sweep"
+             << (comparison.placement == SweepPlacement::CapsuleStress ? ", capsule stress]" : "]") << "\n"
+             << comparison.invokers << " invokers x " << comparison.castsPerFrame / std::max(1, comparison.invokers)
+             << " casts x " << comparison.frames << " frames = " << comparison.casts.size() << " casts, spacing "
+             << comparison.density << " m\n"
              << "build: mesh " << comparison.meshBuildMs << " ms, " << name(comparison.other) << ' '
              << comparison.otherBuildMs << " ms\n"
              << "timing: mesh " << comparison.meshMicroseconds / 1000 << " ms, " << name(comparison.other) << ' '
@@ -2636,7 +2648,7 @@ private:
                 // against the newly selected field once the world is rebuilt.
                 const bool revalidate = sweepComparison_ || sweepJob_;
                 rebuild();
-                if (revalidate) startSweepTest();
+                if (revalidate) startSweepTest(sweepStressMode_);
             }
         } else if (command == Density) {
             const auto selected = SendMessageW(combo(Density), CB_GETCURSEL, 0, 0);
@@ -2672,7 +2684,9 @@ private:
             auto settings = opts_.invoker;
             if (editInvokerSettings(window_, settings)) applyInvokerSettings(settings);
         } else if (command == SweepTest) {
-            startSweepTest();
+            startSweepTest(false);
+        } else if (command == SweepStress) {
+            startSweepTest(true);
         } else if (command == GraphicsSettings) {
             auto next = opts_.render;
             if (editRenderSettings(window_, next, defaultRenderSettings(opts_.terrain))) {
@@ -2762,6 +2776,7 @@ private:
         }
         else if (code == 'C') action(FreeView);
         else if (code == 'G') action(SweepTest);
+        else if (code == 'S') action(SweepStress);
         else if (sweepComparison_ && !sweepRanked_.empty() && (code == VK_RIGHT || code == VK_LEFT))
             stepSweepFocus(code == VK_RIGHT ? 1 : -1);
         else if (code == 'X') clearQuery();
@@ -2839,8 +2854,10 @@ private:
         const double meanToi = toiCount ? sumToi / toiCount : 0.0;
 
         std::wostringstream head;
-        head << methodLabels[int(sweep.other)] << L" vs mesh   |   " << sweep.frames << L" frames x "
-             << sweep.invokers * sweep.shapesPerInvoker << L" = " << int(casts.size()) << L" casts";
+        head << methodLabels[int(sweep.other)] << L" vs mesh";
+        if (sweep.placement == SweepPlacement::CapsuleStress) head << L" [capsule stress]";
+        head << L"   |   " << sweep.frames << L" frames x "
+             << sweep.castsPerFrame / std::max(1, sweep.invokers) << L" casts = " << int(casts.size()) << L" casts";
         if (!sweepRanked_.empty()) {
             const auto& cast = casts[focusedSweepCast()];
             const int perInvoker = std::max(1, sweep.shapesPerInvoker);
@@ -2934,7 +2951,8 @@ private:
         if (paused_) info << L"   |   Paused";
         if (renderer_->isWarp()) info << L"   |   WARP";
         if (sweepJob_) info << L"   |   Sweep test running ("
-                            << methodLabels[method_ == 0 ? 1 : method_] << L" vs mesh)";
+                            << methodLabels[method_ == 0 ? 1 : method_] << L" vs mesh"
+                            << (sweepStressMode_ ? L", capsule stress)" : L")");
         else if (sweepComparison_) buildSweepInfo();
         if (queryResult_) {
             const auto& q = *queryResult_;
@@ -3150,7 +3168,7 @@ private:
                 if (command >= Density && command <= TerrainStyle) {
                     if (notification == CBN_SELENDOK || (notification == CBN_SELCHANGE &&
                         !SendMessageW(app->combo(command), CB_GETDROPPEDSTATE, 0, 0))) app->pending_ = command;
-                } else if (command >= Mesh && command <= SweepTest && notification == BN_CLICKED) app->pending_ = command;
+                } else if (command >= Mesh && command <= SweepStress && notification == BN_CLICKED) app->pending_ = command;
                 return 0;
             }
             case WM_CTLCOLORSTATIC:
@@ -3241,6 +3259,7 @@ private:
     std::optional<SweepComparison> sweepComparison_;
     std::shared_ptr<SweepJob> sweepJob_;
     std::filesystem::path sweepReport_;
+    bool sweepStressMode_{};
     std::vector<std::size_t> sweepRanked_;
     std::size_t sweepFocus_{};
     std::wstring sweepHead_, sweepStart_, sweepMesh_, sweepField_, sweepTail_, sweepTotals_;
