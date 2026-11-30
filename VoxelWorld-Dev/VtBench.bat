@@ -69,8 +69,8 @@ set "RUN_ROOT=%OUT_BASE%\%STAMP%"
 if not exist "%RUN_ROOT%" mkdir "%RUN_ROOT%"
 set FAILED=0
 
-if /I "%SCHEME%"=="all" call :run dag dag ""
-if /I "%SCHEME%"=="dag" call :run dag dag ""
+if /I "%SCHEME%"=="all" call :run bvh mesh ""
+if /I "%SCHEME%"=="bvh" call :run bvh mesh ""
 
 if /I "%SCHEME%"=="all" call :run grid grid ""
 if /I "%SCHEME%"=="grid" call :run grid grid ""
@@ -78,11 +78,11 @@ if /I "%SCHEME%"=="grid" call :run grid grid ""
 if /I "%SCHEME%"=="all" call :run grid-morton grid "--morton"
 if /I "%SCHEME%"=="grid-morton" call :run grid-morton grid "--morton"
 
+if /I "%SCHEME%"=="all" call :run dag dag ""
+if /I "%SCHEME%"=="dag" call :run dag dag ""
+
 if /I "%SCHEME%"=="all" call :run vdb vdb ""
 if /I "%SCHEME%"=="vdb" call :run vdb vdb ""
-
-if /I "%SCHEME%"=="all" call :run bvh mesh ""
-if /I "%SCHEME%"=="bvh" call :run bvh mesh ""
 
 echo.
 echo VTune results: %RUN_ROOT%
