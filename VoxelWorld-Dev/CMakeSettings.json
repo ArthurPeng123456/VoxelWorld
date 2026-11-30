@@ -1,0 +1,34 @@
+{
+  "configurations": [
+    {
+      "name": "x64-Debug",
+      "generator": "Ninja",
+      "configurationType": "Debug",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "variables": [
+        {
+          "name": "TBB_DIR",
+          "value": "C:\\Program Files (x86)\\Intel\\oneAPI\\tbb\\latest\\lib\\cmake\\tbb",
+          "type": "PATH"
+        }
+      ]
+    },
+    {
+      "name": "x64-Release",
+      "generator": "Ninja",
+      "configurationType": "Release",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "variables": [
+        {
+          "name": "TBB_DIR",
+          "value": "C:\\Program Files (x86)\\Intel\\oneAPI\\tbb\\latest\\lib\\cmake\\tbb",
+          "type": "PATH"
+        }
+      ]
+    }
+  ]
+}

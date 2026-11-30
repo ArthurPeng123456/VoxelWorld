@@ -1,0 +1,155 @@
+Texture2D<float4> gAlbedo : register(t0);
+Texture2D<float4> gNormal : register(t1);
+Texture2DArray<float> shadowMaps : register(t3);
+Texture2D<float4> hdrScene : register(t4);
+SamplerComparisonState shadowSampler : register(s0);
+
+struct GBuffer { float4 albedo : SV_Target0; float4 normal : SV_Target1; float4 motion : SV_Target2; };
+GBuffer surfacePS(Surface input) {
+    GBuffer result;
+    result.albedo = input.material;
+    int code = int(round(input.material.a * 255));
+    result.normal = float4(normalize(input.normal), code == 253 ? 0.35 : code == 254 ? 0.5 : 0.85);
+    result.motion = float4(clipUv(input.previous), input.previous.z > 0.5 ? input.previous.w : -1, code);
+    return result;
+}
+
+float3 terrainAlbedo(int lod, float2 profile, float detail) {
+    if (sunlight.w > 0.5) {
+        if (lod == 0) return float3(0.19, 0.72, 0.83);
+        if (lod == 1) return float3(0.28, 0.63, 0.38);
+        if (lod == 2) return float3(0.81, 0.63, 0.29);
+        if (lod == 3) return float3(0.53, 0.43, 0.64);
+        return lerp(float3(0.95, 0.35, 0.22), float3(0.12, 0.22, 0.46), saturate((lod - 4) / 8.0));
+    }
+    float height = lerp(660.0 / 850.0, profile.x, detail);
+    return float3(0.35, 0.41, 0.47) + float3(0.31, 0.18, 0.06) * height +
+           float3(0.09, 0.04, 0.03) * (profile.y * detail);
+}
+
+float4 shadowVS(float3 hi : POSITION0, float3 lo : POSITION1) : SV_Position {
+    DF3 translated = df3Sub(df3(hi, lo), df3(cameraEyeHi.xyz, cameraEyeLo.xyz));
+    float4 relative = float4(translated.hi + translated.lo, 1);
+    uint first = cascadeIndex * 3;
+    return float4(dot(shadowRows[first], relative), dot(shadowRows[first + 1], relative),
+                  dot(shadowRows[first + 2], relative), 1);
+}
+float shadowAt(uint index, float3 relative, float3 normal) {
+    float normalBias = shadowTexels[index] * shadowSettings.z * (0.35 + 0.65 * (1 - saturate(dot(normal, sunlight.xyz))));
+    float4 p = float4(relative + normal * normalBias, 1);
+    uint first = index * 3;
+    float3 shadow = float3(dot(shadowRows[first], p), dot(shadowRows[first + 1], p), dot(shadowRows[first + 2], p));
+    float2 uv = shadow.xy * float2(0.5, -0.5) + 0.5;
+    if (any(uv < 0) || any(uv > 1) || shadow.z < 0 || shadow.z > 1) return 1;
+    float sum = 0;
+    [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x)
+        sum += shadowMaps.SampleCmpLevelZero(shadowSampler,
+            float3(uv + float2(x, y) * shadowSettings.y, index), shadow.z - shadowBiases[index]);
+    return sum / 9;
+}
+float visibility(float3 relative, float3 normal, float depth) {
+    [branch] if (shadowSettings.x < 0.5 || depth > shadowSplits.w) return 1;
+    uint index = depth <= shadowSplits.x ? 0 : depth <= shadowSplits.y ? 1 : depth <= shadowSplits.z ? 2 : 3;
+    float value = shadowAt(index, relative, normal);
+    float previous = index ? shadowSplits[index - 1] : projection.z;
+    float blend = smoothstep(0.9, 1, (depth - previous) / max(1, shadowSplits[index] - previous));
+    [branch] if (blend <= 0) return value;
+    float next = index < 3 ? shadowAt(min(index + 1, 3u), relative, normal) : 1;
+    return lerp(value, next, blend);
+}
+
+float3 skyRadiance(float3 ray) {
+    float2 ground;
+    bool hit = dfRaySphere(planetEye(), ray, float2(atmosphere.x + terrainParams.z, 0), ground) && ground.x > 0;
+    float3 transmittance;
+    float3 inscatter = scatter(planetEye(), ray, hit ? ground.x : projection.w, transmittance);
+    float3 background = hit ? 0 : float3(0.0008, 0.0012, 0.002);
+    if (!hit) background += 20 * smoothstep(cos(0.0048), cos(0.0044), dot(ray, sunlight.xyz));
+    return background * transmittance + inscatter;
+}
+float4 deferredPS(Sky input) : SV_Target {
+    int2 pixel = int2(input.clip.xy);
+    float depth = gDepth.Load(int3(pixel, 0));
+    float3 ray = cameraRay(input.clip.xy / renderParams.xy);
+    float4 normalData = gNormal.Load(int3(pixel, 0));
+    float2 uv = input.clip.xy / renderParams.xy;
+    if (depth <= 0 || normalData.w <= 0)
+        return float4(compositeClouds(skyRadiance(normalize(ray)), uv,
+            depth > 0 ? (projection.z / depth) * length(ray) : projection.w), 1);
+    float4 material = gAlbedo.Load(int3(pixel, 0));
+    int code = int(round(material.a * 255));
+    float viewDepth = projection.z / depth;
+    float3 relative = ray * viewDepth;
+    float distance = length(relative);
+    if (code == 255) return float4(compositeClouds(material.rgb * 4, uv, distance), 1);
+    float3 viewDirection = relative / max(distance, 1e-6);
+    float airDistance = distance;
+    float3 normal = normalize(normalData.xyz);
+    float3 shadowNormal = normal;
+    float roughness = normalData.w;
+    float3 albedo = material.rgb;
+    [branch] if (code < 253) {
+        float metersPerPixel = distance / max(1, 0.5 * renderParams.y * projection.y);
+        float detail = 1 - smoothstep(32, 256, metersPerPixel);
+        float3 radial = normalize(planetEyeHi.xyz + (planetEyeLo.xyz + relative));
+        [branch] if (detail < 1) {
+            normal = normalize(lerp(radial, normal, detail));
+            // Planetary mesh chords dip below the reference sphere. Use its continuous
+            // air path at a distance, fading back to mesh depth near the silhouette.
+            [branch] if (cameraRight.w > 0.5) {
+                float2 ground;
+                if (dfRaySphere(planetEye(), viewDirection, float2(atmosphere.x, 0), ground) && ground.x > 0) {
+                    float interior = smoothstep(0.02, 0.1, (ground.y - ground.x) / (2 * atmosphere.x));
+                    airDistance = lerp(distance, ground.x, (1 - detail) * interior);
+                }
+            }
+        }
+        shadowNormal = normal;
+        [branch] if (terrainParams.x > 0.5 && sunlight.w < 0.5) {
+            float footprint = metersPerPixel / max(0.24, dot(normal, -viewDirection));
+            albedo = geologyMaterial(radial, relative, material.rgb, footprint, detail, normal, roughness);
+        } else albedo = terrainAlbedo(code, material.rg, detail);
+    }
+    float diffuse = max(0, dot(normal, sunlight.xyz));
+    float shadow = visibility(relative, shadowNormal, viewDepth);
+    if (code < 253) shadow *= cloudGroundShadow(planetEyeHi.xyz + (planetEyeLo.xyz + relative));
+    float3 eyeDirection = -viewDirection;
+    float3 halfVector = normalize(sunlight.xyz + eyeDirection);
+    float specular = pow(saturate(dot(normal, halfVector)), lerp(96, 8, roughness)) * 0.08;
+    float3 radiance = albedo * (0.12 + 1.8 * diffuse * shadow) + specular * shadow;
+    if (code == 253) {
+        float facing = saturate(dot(normal, eyeDirection));
+        float rim = 1 - facing;
+        radiance += material.rgb * (0.22 * facing + 0.09 * rim * rim);
+    }
+    float3 transmittance;
+    float3 inscatter = scatter(planetEye(), viewDirection, airDistance, transmittance);
+    return float4(compositeClouds(radiance * transmittance + inscatter, uv, distance), 1);
+}
+float4 linePS(Surface input) : SV_Target { return float4(input.material.rgb * 2, 0); } // Reactive debug overlay.
+
+// ACES filmic fit (Narkowicz), then linear -> sRGB. Applied exactly once.
+float toSrgb(float x) { return x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1.0 / 2.4) - 0.055; }
+float3 acesToneMap(float3 radiance, float exposure) {
+    float3 x = max(radiance, 0) * exposure;
+    float3 mapped = saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+    return float3(toSrgb(mapped.x), toSrgb(mapped.y), toSrgb(mapped.z));
+}
+float4 toneMapPS(Sky input) : SV_Target {
+    int2 pixel = int2(input.clip.xy);
+    float3 radiance = taaResolved.Load(int3(pixel, 0)).rgb;
+    [branch] if (taaParams.x > 0.5 && taaFilter.z > 0) {
+        float3 mean = 0, lower = radiance, upper = radiance;
+        const int2 offsets[4] = {int2(-1,0), int2(1,0), int2(0,-1), int2(0,1)};
+        [unroll] for (int i = 0; i < 4; ++i) {
+            int2 p = clamp(pixel + offsets[i], int2(0,0), int2(renderParams.xy) - 1);
+            float3 c = taaResolved.Load(int3(p, 0)).rgb;
+            mean += c * 0.25; lower = min(lower, c); upper = max(upper, c);
+        }
+        radiance = clamp(radiance + (radiance - mean) * taaFilter.z, lower, upper);
+    }
+    if (renderParams.w < 0.5) return float4(acesToneMap(radiance, renderParams.z), 1);
+    float3 x = max(radiance, 0) * renderParams.z;
+    float3 mapped = renderParams.w < 1.5 ? x / (1 + x) : saturate(x);
+    return float4(toSrgb(mapped.x), toSrgb(mapped.y), toSrgb(mapped.z), 1);
+}

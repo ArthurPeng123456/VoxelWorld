@@ -1,4 +1,2 @@
-/bullet3-3.24/out/
-/openvdb-14.0.0/out/
-/VoxelWorld/out/
-/VoxelWorld/vtune-results/
+/**/out/
+/**/vtune-results/
