@@ -2,9 +2,55 @@
 #include "../third_party/marching_cases.hpp"
 
 #include <limits>
+#include <atomic>
+#include <cstring>
 #include <stdexcept>
 
 namespace voxel {
+
+std::uint64_t newTerrainSamplingEpoch() {
+    static std::atomic<std::uint64_t> epoch{0};
+    return epoch.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+void Chunk::indexMesh() {
+    if (mesh.size() < 64 || !meshIndices.empty()) return;
+    std::size_t capacity = 16;
+    while (capacity < mesh.size() * 6) capacity *= 2;
+    // Reuse scratch storage within each worker; no heap node per vertex.
+    static thread_local std::vector<std::uint32_t> slots;
+    slots.resize(capacity);
+    std::fill(slots.begin(), slots.end(), 0);
+    std::vector<Vec> vertices;
+    vertices.reserve(mesh.size());
+    std::vector<std::array<std::uint32_t, 3>> indices;
+    indices.reserve(mesh.size());
+    static_assert(sizeof(Vec) == 3 * sizeof(std::uint64_t));
+    for (const auto& triangle : mesh) {
+        std::array<std::uint32_t, 3> indexed;
+        for (int corner = 0; corner < 3; ++corner) {
+            const auto& point = triangle.vertices[corner];
+            std::uint64_t bits[3];
+            std::memcpy(bits, &point, sizeof(bits));
+            std::uint64_t hash = bits[0] * 0x9e3779b185ebca87ULL ^ bits[1] * 0xc2b2ae3d27d4eb4fULL ^ bits[2] * 0x165667b19e3779f9ULL;
+            hash ^= hash >> 33; hash *= 0xff51afd7ed558ccdULL; hash ^= hash >> 33;
+            auto slot = std::size_t(hash) & (capacity - 1);
+            while (slots[slot] && std::memcmp(&vertices[slots[slot] - 1], &point, sizeof(Vec)))
+                slot = (slot + 1) & (capacity - 1);
+            if (!slots[slot]) {
+                vertices.push_back(point);
+                slots[slot] = std::uint32_t(vertices.size());
+            }
+            indexed[corner] = slots[slot] - 1;
+        }
+        indices.push_back(indexed);
+    }
+    const auto packedBytes = vertices.size() * sizeof(Vec) + indices.size() * sizeof(indices[0]);
+    if (packedBytes >= mesh.capacity() * sizeof(Triangle) * 9 / 10) return;
+    vertices.shrink_to_fit(); indices.shrink_to_fit();
+    meshVertices = std::move(vertices); meshIndices = std::move(indices);
+    std::vector<Triangle>().swap(mesh);
+}
 
 bool clip(Box box, Vec start, Vec delta, double& first, double& last) {
     for (int i = 0; i < 3; ++i) {
@@ -277,9 +323,9 @@ int floorTo(int value, int step) { return value - ((value % step + step) % step)
 
 class BoundarySampler {
 public:
-    BoundarySampler(const Planet& planet, const Layout& layout)
+    BoundarySampler(const Planet& planet, const Layout& layout, std::uint64_t samplingEpoch)
         : planet_(planet), layout_(layout), finestSpacing_(gridChunkSize(layoutDensityShift(layout)) / fineCells),
-          generation_(++cache_.generation) {}
+          generation_(samplingEpoch ? samplingEpoch : newTerrainSamplingEpoch()) {}
 
     float value(Key grid, int level) {
         // Neighboring fine face samples interpolate the same coarse lattice
@@ -320,7 +366,7 @@ public:
     }
 private:
     struct Entry { Key grid; int level{}; float value{}; std::uint64_t generation{}; };
-    struct Cache { std::array<Entry, 4096> entries{}; std::uint64_t generation{}; };
+    struct Cache { std::array<Entry, 8192> entries{}; };
     static thread_local Cache cache_;
     const Planet& planet_;
     const Layout& layout_;
@@ -371,23 +417,71 @@ bool certifyUniform(const Planet& planet, Vec center, double radius, double sign
     return true;
 }
 
+template<class Emit>
+void triangulateCell(const Cell& cell, int mask, Emit emit) {
+    constexpr int edge[12][2] = {{0,1},{1,3},{3,2},{2,0},{4,5},{5,7},{7,6},{6,4},{0,4},{1,5},{2,6},{3,7}};
+    const auto& table = marchingCases[mask];
+    for (int k = 0; table[k] >= 0; k += 3) {
+        Triangle triangle;
+        for (int i = 0; i < 3; ++i) {
+            const int a = edge[table[k + i]][0], b = edge[table[k + i]][1];
+            const Vec u{double(a & 1), double((a >> 1) & 1), double(a >> 2)};
+            const Vec v{double(b & 1), double((b >> 1) & 1), double(b >> 2)};
+            const double f = cell.values[a] / (double(cell.values[a]) - cell.values[b]);
+            triangle.vertices[i] = cell.origin + (u + (v - u) * f) * cell.spacing;
+        }
+        auto& p = triangle.vertices;
+        const Vec normal = cross(p[1] - p[0], p[2] - p[0]);
+        if (dot(normal, normal) < 1e-16) continue;
+        if (dot(normal, cell.gradient((p[0] + p[1] + p[2]) / 3)) < 0) std::swap(p[1], p[2]);
+        emit(triangle);
+    }
+}
+
+void removeDegenerateTriangles(Chunk& chunk) {
+    std::vector<std::uint32_t> offsets;
+    if (!chunk.interiorMesh.empty()) offsets.resize(chunk.mesh.size() + 1);
+    std::uint32_t written = 0;
+    for (std::size_t i = 0; i < chunk.mesh.size(); ++i) {
+        if (!offsets.empty()) offsets[i] = written;
+        const auto& p = chunk.mesh[i].vertices;
+        const Vec area = cross(p[1] - p[0], p[2] - p[0]);
+        if (dot(area, area) < 1e-16) continue;
+        if (written != i) chunk.mesh[written] = chunk.mesh[i];
+        ++written;
+    }
+    if (!offsets.empty()) {
+        offsets.back() = written;
+        for (auto& span : chunk.interiorMesh) {
+            const auto first = offsets[span.first];
+            span.count = offsets[span.first + span.count] - first;
+            span.first = first;
+        }
+    }
+    chunk.mesh.resize(written);
+}
+
 void stitchHierarchicalFaces(Chunk& chunk, BoundarySampler& boundary, const Layout& layout) {
     using Segment = std::array<Vec, 2>;
     using Face = std::tuple<int, int, int, int, int>;
     std::map<Face, std::vector<Segment>> contours;
-    for (auto& triangle : chunk.mesh) for (Vec& point : triangle.vertices) {
-        for (int axis = 0; axis < 3; ++axis) for (int side : {-1, 1}) {
-            const double plane = side < 0 ? chunk.box.lo[axis] : chunk.box.hi[axis];
+    for (int axis = 0; axis < 3; ++axis) for (int side : {-1, 1}) {
+        const double plane = side < 0 ? chunk.box.lo[axis] : chunk.box.hi[axis];
+        Vec centerProbe = chunk.box.center();
+        centerProbe[axis] = plane + side * 1e-4;
+        // An aligned neighbor at this resolution or coarser covers the entire
+        // face interior. Resolve its owner once instead of once per vertex.
+        const auto neighbor = leafAt(layout, centerProbe);
+        if (!neighbor || layout.at(*neighbor) <= chunk.lod) continue;
+        const int lod = layout.at(*neighbor), step = 1 << lod;
+        const double spacing = std::ldexp(gridChunkSize(chunk.key.densityShift) / fineCells, lod);
+        const Box neighborBox = bounds(*neighbor);
+        for (auto& triangle : chunk.mesh) for (Vec& point : triangle.vertices) {
             if (std::abs(point[axis] - plane) > 1e-5) continue;
             Vec probe = point;
             for (int a = 0; a < 3; ++a)
                 probe[a] = a == axis ? plane + side * 1e-4
                                     : std::clamp(point[a], chunk.box.lo[a] + 1e-4, chunk.box.hi[a] - 1e-4);
-            const auto neighbor = leafAt(layout, probe);
-            if (!neighbor || layout.at(*neighbor) <= chunk.lod) continue;
-            const int lod = layout.at(*neighbor), step = 1 << lod;
-            const double spacing = std::ldexp(gridChunkSize(chunk.key.densityShift) / fineCells, lod);
-            const Box neighborBox = bounds(*neighbor);
             Key grid;
             for (int a = 0; a < 3; ++a) {
                 const int cells = chunkCells(*neighbor, lod);
@@ -398,19 +492,21 @@ void stitchHierarchicalFaces(Chunk& chunk, BoundarySampler& boundary, const Layo
             auto found = contours.find(face);
             if (found == contours.end()) {
                 const Vec origin = asVec(grid) * (gridChunkSize(chunk.key.densityShift) / fineCells);
-                Chunk coarse{Key{}, lod, 1, {origin, origin + splat(spacing)}, spacing, {}, {}, {}, {}, {}};
-                std::vector<float> samples;
+                Cell coarse{origin, spacing, {}};
                 for (int i = 0; i < 8; ++i)
-                    samples.push_back(boundary.value({grid.x + (i & 1) * step,
-                        grid.y + ((i >> 1) & 1) * step, grid.z + (i >> 2) * step}, lod));
-                coarse.field = makeStorage(Method::Grid, 2, samples, false, spacing, origin);
-                meshChunk(coarse, false);
+                    coarse.values[i] = boundary.value({grid.x + (i & 1) * step,
+                        grid.y + ((i >> 1) & 1) * step, grid.z + (i >> 2) * step}, lod);
+                constexpr int corner[8] = {0,1,3,2,4,5,7,6};
+                int mask = 0;
+                for (int i = 0; i < 8; ++i) if (coarse.values[corner[i]] < 0) mask |= 1 << i;
                 std::vector<Segment> segments;
-                for (const auto& t : coarse.mesh) for (int i = 0; i < 3; ++i) {
-                    const Vec a = t.vertices[i], b = t.vertices[(i + 1) % 3];
-                    if (std::abs(a[axis] - plane) < 1e-5 && std::abs(b[axis] - plane) < 1e-5 && length(a - b) > 1e-8)
-                        segments.push_back({a, b});
-                }
+                triangulateCell(coarse, mask, [&](const Triangle& t) {
+                    for (int i = 0; i < 3; ++i) {
+                        const Vec a = t.vertices[i], b = t.vertices[(i + 1) % 3];
+                        if (std::abs(a[axis] - plane) < 1e-5 && std::abs(b[axis] - plane) < 1e-5 && length(a - b) > 1e-8)
+                            segments.push_back({a, b});
+                    }
+                });
                 found = contours.emplace(face, std::move(segments)).first;
             }
             Vec nearest = point;
@@ -435,10 +531,7 @@ void stitchHierarchicalFaces(Chunk& chunk, BoundarySampler& boundary, const Layo
             point = nearest;
         }
     }
-    chunk.mesh.erase(std::remove_if(chunk.mesh.begin(), chunk.mesh.end(), [](const Triangle& t) {
-        const Vec area = cross(t.vertices[1] - t.vertices[0], t.vertices[2] - t.vertices[0]);
-        return dot(area, area) < 1e-16;
-    }), chunk.mesh.end());
+    removeDegenerateTriangles(chunk);
 }
 
 void stitchFaces(Chunk& chunk, BoundarySampler& boundary, const Layout& layout) {
@@ -505,25 +598,53 @@ void stitchFaces(Chunk& chunk, BoundarySampler& boundary, const Layout& layout) 
             }
         }
     }
-    chunk.mesh.erase(std::remove_if(chunk.mesh.begin(), chunk.mesh.end(), [](const Triangle& triangle) {
-        const auto& p = triangle.vertices;
-        const Vec area = cross(p[1] - p[0], p[2] - p[0]);
-        return dot(area, area) < 1e-16;
-    }), chunk.mesh.end());
+    removeDegenerateTriangles(chunk);
 }
 
 }  // namespace
 
-void meshChunk(Chunk& chunk, bool indexField) {
+void meshChunk(Chunk& chunk, bool indexField, const Chunk* previous) {
     // The table uses VTK's corner order and swaps the final two vertical edges.
     constexpr int corner[8] = {0, 1, 3, 2, 4, 5, 7, 6};
-    constexpr int edge[12][2] = {{0, 1}, {1, 3}, {3, 2}, {2, 0}, {4, 5}, {5, 7},
-                                  {7, 6}, {6, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
     static_assert(fineCells <= 32);
+    chunk.interiorMesh.clear();
+    chunk.interiorMeshValid = indexField && chunk.cells > 2 && chunk.mesh.empty();
     if (indexField) chunk.rows.resize(std::size_t(chunk.cells) * chunk.cells);
+    std::size_t previousSpan = 0;
     for (int z = 0; z < chunk.cells; ++z) for (int y = 0; y < chunk.cells; ++y) {
         auto* row = indexField ? &chunk.rows[std::size_t(z) * chunk.cells + y] : nullptr;
+        const bool interior = chunk.interiorMeshValid && y > 0 && y + 1 < chunk.cells && z > 0 && z + 1 < chunk.cells;
+        const auto rowIndex = std::uint32_t(z * chunk.cells + y);
+        std::size_t interiorFirst = 0;
         for (int x = 0; x < chunk.cells; ++x) {
+            if (interior && x == 1) {
+                interiorFirst = chunk.mesh.size();
+                if (previous) {
+                    // Only boundary samples can change for an existing brick
+                    // on the same immutable lattice. Preserve the exact old
+                    // interior triangles and rebuild the one-cell outer shell.
+                    while (previousSpan < previous->interiorMesh.size() && previous->interiorMesh[previousSpan].row < rowIndex)
+                        ++previousSpan;
+                    if (previousSpan < previous->interiorMesh.size() && previous->interiorMesh[previousSpan].row == rowIndex) {
+                        const auto& span = previous->interiorMesh[previousSpan];
+                        chunk.mesh.reserve(chunk.mesh.size() + span.count);
+                        for (std::uint32_t i = 0; i < span.count; ++i) chunk.mesh.push_back(previous->triangleAt(span.first+i));
+                    }
+                    const auto mask = std::uint32_t((std::uint64_t(1) << (chunk.cells - 1)) - 2);
+                    row->surface |= previous->row(y, z).surface & mask;
+                    row->solid |= previous->row(y, z).solid & mask;
+                    for (int i = 1; i + 1 < chunk.cells; ++i) if (row->surface & (std::uint32_t(1) << i)) {
+                        const Vec lo = chunk.box.lo + Vec{double(i), double(y), double(z)} * chunk.spacing;
+                        const Box active{lo, lo + splat(chunk.spacing)};
+                        if (chunk.surfaceBounds) *chunk.surfaceBounds = {min(chunk.surfaceBounds->lo, active.lo), max(chunk.surfaceBounds->hi, active.hi)};
+                        else chunk.surfaceBounds = active;
+                    }
+                    x = chunk.cells - 2;
+                    continue;
+                }
+            }
+            if (interior && x + 1 == chunk.cells && chunk.mesh.size() > interiorFirst)
+                chunk.interiorMesh.push_back({rowIndex, std::uint32_t(interiorFirst), std::uint32_t(chunk.mesh.size() - interiorFirst)});
             const Cell cell = chunk.cell({x, y, z});
             int mask = 0;
             for (int i = 0; i < 8; ++i) if (cell.values[corner[i]] < 0) mask |= 1 << i;
@@ -541,28 +662,14 @@ void meshChunk(Chunk& chunk, bool indexField) {
                 } else chunk.surfaceBounds = active;
             }
             if (mask == 0 || mask == 255) continue;
-            const auto& table = marchingCases[mask];
-            for (int k = 0; table[k] >= 0; k += 3) {
-                Triangle triangle;
-                for (int i = 0; i < 3; ++i) {
-                    const int a = edge[table[k + i]][0], b = edge[table[k + i]][1];
-                    const Vec u{double(a & 1), double((a >> 1) & 1), double(a >> 2)};
-                    const Vec v{double(b & 1), double((b >> 1) & 1), double(b >> 2)};
-                    const double f = cell.values[a] / (double(cell.values[a]) - cell.values[b]);
-                    triangle.vertices[i] = cell.origin + (u + (v - u) * f) * cell.spacing;
-                }
-                auto& p = triangle.vertices;
-                const Vec normal = cross(p[1] - p[0], p[2] - p[0]);
-                if (dot(normal, normal) < 1e-16) continue;
-                if (dot(normal, cell.gradient((p[0] + p[1] + p[2]) / 3)) < 0) std::swap(p[1], p[2]);
-                chunk.mesh.push_back(triangle);
-            }
+            if (!chunk.mesh.capacity()) chunk.mesh.reserve(std::size_t(2) * chunk.cells * chunk.cells);
+            triangulateCell(cell, mask, [&](const Triangle& triangle) { chunk.mesh.push_back(triangle); });
         }
     }
 }
 
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
-                                  Method method, bool morton, BuildStats& stats, const Chunk* previous) {
+                                  Method method, bool morton, BuildStats& stats, const Chunk* previous, std::uint64_t samplingEpoch) {
     const int lod = layout.at(key);
     const int cells = chunkCells(key, lod);
     const int count = cells + 1;
@@ -585,7 +692,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
         return chunk;
     }
     const int stride = 1 << lod;
-    BoundarySampler boundary(planet, layout);
+    BoundarySampler boundary(planet, layout, samplingEpoch);
     const bool hasCoarserEdge = *std::max_element(chunk->neighborhood.begin(), chunk->neighborhood.end()) > lod;
     const auto sampleBoundary = [&](int x, int y, int z, int coarsest) {
         const Key grid{key.x * fineCells + x * stride, key.y * fineCells + y * stride,
@@ -654,11 +761,14 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo);
     stats.storageMs += milliseconds(start);
     start = Clock::now();
-    meshChunk(*chunk, method != Method::Mesh);
+    const bool reuseInterior = priorStride == stride && previous->cells == cells && previous->rows.size() > 1 && previous->interiorMeshValid;
+    meshChunk(*chunk, method != Method::Mesh, reuseInterior ? previous : nullptr);
+    if (reuseInterior) for (const auto& span : previous->interiorMesh) stats.reusedTriangles += span.count;
     if (hasCoarserEdge) stitchFaces(*chunk, boundary, layout);
     // Published meshes are immutable. Do not retain vector growth capacity
     // across resident and staged generations of the terrain.
     chunk->mesh.shrink_to_fit();
+    chunk->interiorMesh.shrink_to_fit();
     stats.meshMs += milliseconds(start);
     if (method == Method::Mesh) chunk->field.reset();
     ++stats.built;

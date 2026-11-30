@@ -7,10 +7,10 @@ int captureSurfaces() {
     timing<<"preset,scenario,gpu_frame_ms,material_ms,atlas_ms,graph_errors,pack_failures\n";
     auto capture=[&](const std::string& preset,const std::string& scenario,Camera view,const std::vector<Vertex>& objects=std::vector<Vertex>{}) {
         renderer_->resetTemporalHistory();
-        for(int frame=0;frame<(view.settings.taaEnabled?48:12);++frame)renderer_->draw(view,objects);
+        for(int frame=0;frame<(view.settings.taaEnabled?48:12);++frame)drawTerrain(view,objects);
         double total=0,material=0,atlas=0;
-        for(int frame=0;frame<16;++frame){renderer_->draw(view,objects);const auto t=renderer_->materialGpuTiming();total+=t.totalMs;material+=t.materialMs;atlas+=t.atlasMs;}
-        renderer_->draw(view,objects,opts_.captures/(preset+"-"+scenario+".bmp"),true);
+        for(int frame=0;frame<16;++frame){drawTerrain(view,objects);const auto t=renderer_->materialGpuTiming();total+=t.totalMs;material+=t.materialMs;atlas+=t.atlasMs;}
+        drawTerrain(view,objects,opts_.captures/(preset+"-"+scenario+".bmp"),true);
         const auto t=renderer_->materialGpuTiming();
         if(renderer_->diagnostics().invalidValues || t.graphErrors || t.packFailures)throw std::runtime_error("Invalid layered surface GPU output: "+preset+"/"+scenario);
         timing<<preset<<','<<scenario<<','<<total/16<<','<<material/16<<','<<atlas/16<<','<<t.graphErrors<<','<<t.packFailures<<'\n';
@@ -51,7 +51,7 @@ int captureSurfaces() {
         top.eye=origin+Vec{0,0,double(rect.bottom)*1.92*top.settings.materialPeriodM/128};
         top.forward={0,0,-1};top.right={1,0,0};top.up={0,1,0};
         for(int mode=0;mode<3;++mode){top.settings.surfaceDetiling=mode;capture(label,detilingNames[mode],top);}
-        for(int frame=0;frame<4;++frame)renderer_->draw(top,{},opts_.captures/(label+"-stable-"+std::to_string(frame)+".bmp"));
+        for(int frame=0;frame<4;++frame)drawTerrain(top,{},opts_.captures/(label+"-stable-"+std::to_string(frame)+".bmp"));
         // A cut exposes the same 3D material field; paint does not follow mesh IDs.
         view.eye=origin+Vec{0,-3,2.5};view.forward=unit(origin-view.eye);view.right=unit(cross(view.forward,{0,0,1}));view.up=cross(view.right,view.forward);
         renderer_->setTerrain(materialEditFixture(origin,false));capture(label,"cut-before",view);

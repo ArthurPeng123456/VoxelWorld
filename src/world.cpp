@@ -5,6 +5,7 @@
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 #include <tbb/task_arena.h>
+#include <tbb/info.h>
 #include <utility>
 
 namespace voxel {
@@ -81,7 +82,8 @@ void visitDifference(KeyBox box, KeyBox other, Visit visit) {
 }
 
 std::size_t fieldSize(const Chunk& chunk) {
-    return (chunk.field ? chunk.field->bytes() : 0) + chunk.rows.capacity() * sizeof(CellRow);
+    return (chunk.field ? chunk.field->bytes() : 0) + chunk.rows.capacity() * sizeof(CellRow)
+        + chunk.interiorMesh.capacity() * sizeof(InteriorMeshSpan);
 }
 
 constexpr std::size_t chunkMetadata = sizeof(Chunk) + sizeof(Chunks::value_type) + mapNodeOverhead;
@@ -125,13 +127,18 @@ std::set<Key> Clipmap::update(const std::vector<Vec>& invokers, bool global, std
         else nearRolls_.resize(invokers.size(), 0);
         for (std::size_t i = 0; i < invokers.size(); ++i) for (int lod = 0; lod < windowCount; ++lod) {
             const auto index = next.size();
-            const bool enabled = lod >= minimumLod(i);
-            const bool windowPhased = phased && globalWindows_[index].enabled && enabled;
+            const bool centerOnly = i < forecast.centerOnly.size() && forecast.centerOnly[i];
+            // Keep the outermost window so the full planet retains its coarse
+            // fallback. 2:1 balancing supplies the intermediate transition rings.
+            const bool enabled = lod >= minimumLod(i) && (!centerOnly || lod == 0 || lod == windowCount - 1);
+            // LOD0 always uses the user's complete requested range. A smaller
+            // bootstrap footprint lets moving actors outrun the published mesh.
             const double radius = lodSideLength(lod0Cells, densityShift_, lod) / 2;
             const double step = lodAnchorStep(radius, lod, densityShift_);
+            const bool windowPhased = phased && globalWindows_[index].enabled && enabled;
             const double margin = step / 8;
             const Vec position = invokers[i];
-            const bool tracksMotion = windowPhased && i < forecast.displacement.size();
+            const bool tracksMotion = enabled && i < forecast.displacement.size();
             const bool primary = tracksMotion && i == forecast.primary;
             const Vec displacement = tracksMotion ? forecast.displacement[i] : Vec{};
             const double lead = maxComponent(abs(displacement));
@@ -337,15 +344,26 @@ void World::setLod0Cells(std::uint32_t cells) {
 }
 
 World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, int densityShift,
-                                  std::uint32_t lod0Cells, Clock::time_point start, bool rolling, const ClipmapForecast& forecast) {
+                                  std::uint32_t lod0Cells, Clock::time_point start, bool rolling, const ClipmapForecast& forecast,
+                                  std::size_t invokerCount) {
     try {
+        const auto retirement = Clock::now();
         // Destruction of VDB trees and mesh BVHs can be expensive. Detach them
         // at publication and free them before the next background build.
         retiredColliders_.clear();
         retiredChunks_.clear();
-        auto batch = planUpdate(sources, global, densityShift, lod0Cells, start, rolling, forecast);
+        const double retireMs = milliseconds(retirement);
+        auto plannedForecast = forecast;
+        auto streaming = streamingPlan(plannedForecast, invokerCount, global, densityShift, lod0Cells);
+        auto batch = planUpdate(sources, global, densityShift, lod0Cells, start, rolling, plannedForecast);
+        batch.streaming = std::move(streaming);
+        batch.stats.retireMs = retireMs;
+        const auto construction = Clock::now();
         build(batch, clipmap_.layout());
+        batch.stats.buildMs = milliseconds(construction);
+        const auto preparation = Clock::now();
         if (prepareTerrain_) prepareTerrain_(chunks, batch.staged, batch.remove);
+        batch.stats.prepareMs = milliseconds(preparation);
         recoverPlan_ = false;
         return batch;
     } catch (...) {
@@ -353,6 +371,51 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         recoverPlan_ = true;
         throw;
     }
+}
+
+World::StreamingState World::streamingPlan(ClipmapForecast& forecast, std::size_t invokerCount,
+                                           bool global, int densityShift, std::uint32_t cells) const {
+    StreamingState next = streaming_;
+    if (!progressiveStreaming_ || !global) {
+        next.stages.assign(invokerCount, 2);
+    } else {
+        if (next.densityShift != densityShift) next.stages.clear();
+        // Existing fine centers remain resident while a new range is expanded.
+        if (next.cells != cells)
+            for (auto& stage : next.stages) stage = std::min<unsigned char>(stage, 1);
+        next.stages.resize(invokerCount, 0);
+        if (invokerCount <= 2) {
+            std::fill(next.stages.begin(), next.stages.end(), 2);
+        } else {
+            // Complete every actor's fine center first. Attaching a camera and
+            // selecting an actor never changes this fair order.
+            unsigned centers = 0;
+            for (auto& stage : next.stages) if (stage == 0 && centers < 4) { stage = 1; ++centers; }
+            if (!centers) {
+                unsigned expanded = 0;
+                const unsigned budget = lastUpdateMs_ < 2500 ? 4 : lastUpdateMs_ < 5000 ? 2 : 1;
+                for (auto& stage : next.stages) if (stage == 1 && expanded < budget) { stage = 2; ++expanded; }
+            }
+        }
+        forecast.minimumLod.resize(invokerCount + 1, 0);
+        forecast.centerOnly.resize(invokerCount + 1, false);
+        for (std::size_t i = 0; i < invokerCount; ++i) {
+            if (next.stages[i] == 0) forecast.minimumLod[i] = lodWindowCount(cells, densityShift);
+            forecast.centerOnly[i] = next.stages[i] == 1;
+        }
+    }
+    next.cells = cells;
+    next.densityShift = densityShift;
+    return next;
+}
+
+TerrainStreamingStatus World::streamingStatus() const {
+    TerrainStreamingStatus status{streaming_.stages.size(), 0, 0};
+    for (auto stage : streaming_.stages) {
+        status.centers += stage >= 1;
+        status.fullRanges += stage == 2;
+    }
+    return status;
 }
 
 World::Batch World::planUpdate(const std::vector<Vec>& sources, bool global, int densityShift,
@@ -406,14 +469,20 @@ void World::build(Batch& batch, const Layout& layout) {
     if (batch.build.empty()) return;
     struct BuiltChunk { std::unique_ptr<Chunk> chunk; BuildStats stats; Physics::Terrain collider; };
     std::vector<BuiltChunk> built(batch.build.size());
-    tbb::task_arena arena(8);
+    // A layout and procedural field stay immutable for this entire batch.
+    // Workers may reuse boundary values across adjacent bricks, but never
+    // across a different layout, density or planet generation.
+    const auto samplingEpoch = newTerrainSamplingEpoch();
+    const int workers = std::clamp(tbb::info::default_concurrency() * 3 / 4, 1, 16);
+    tbb::task_arena arena(workers);
     arena.execute([&] {
         tbb::parallel_for(tbb::blocked_range<std::size_t>(0, built.size(), 4), [&](const auto& range) {
             for (auto i = range.begin(); i != range.end(); ++i) {
                 const auto key = batch.build[i];
                 const auto previous = chunks.find(key);
                 built[i].chunk = buildChunk(planet_, layout, key, method_, morton_, built[i].stats,
-                                            previous == chunks.end() ? nullptr : previous->second.get());
+                                            previous == chunks.end() ? nullptr : previous->second.get(), samplingEpoch);
+                built[i].chunk->indexMesh();
                 built[i].collider = Physics::prepareTerrain(*built[i].chunk, method_);
             }
         });
@@ -424,8 +493,9 @@ void World::build(Batch& batch, const Layout& layout) {
         batch.stats.build.storageMs += item.stats.storageMs;
         batch.stats.build.meshMs += item.stats.meshMs;
         batch.stats.build.built += item.stats.built;
+        batch.stats.build.reusedTriangles += item.stats.reusedTriangles;
         chunk->fieldBytes = fieldSize(*chunk);
-        batch.stats.stagingBytes += chunkMetadata + chunk->fieldBytes + chunk->mesh.capacity() * sizeof(Triangle)
+        batch.stats.stagingBytes += chunkMetadata + chunk->fieldBytes + chunk->meshMemoryBytes()
                                  + Physics::preparedTerrainBytes(item.collider);
         if (item.collider) batch.colliders.emplace(chunk->key, std::move(item.collider));
         batch.staged.emplace(chunk->key, std::move(chunk));
@@ -439,7 +509,7 @@ WorldStats World::publish(Batch batch) {
         const auto old = chunks.find(key);
         --lodCounts_[old->second->lod];
         fieldBytes_ -= old->second->fieldBytes;
-        meshBytes_ -= old->second->mesh.capacity() * sizeof(Triangle);
+        meshBytes_ -= old->second->meshMemoryBytes();
         if (auto collider = physics.removeTerrain(key)) retiredColliders_.push_back(std::move(collider));
         retiredChunks_.insert(retiredChunks_.end(), chunks.extract(old));
         ++batch.stats.build.removed;
@@ -450,7 +520,7 @@ WorldStats World::publish(Batch batch) {
         chunk.revision = terrainRevision_;
         ++lodCounts_[chunk.lod];
         fieldBytes_ += chunk.fieldBytes;
-        meshBytes_ += chunk.mesh.capacity() * sizeof(Triangle);
+        meshBytes_ += chunk.meshMemoryBytes();
         const auto collider = batch.colliders.find(chunk.key);
         if (collider != batch.colliders.end()) physics.addTerrain(chunk, std::move(collider->second));
     }
@@ -459,7 +529,9 @@ WorldStats World::publish(Batch batch) {
     publishedLod0Cells_ = clipmap_.lod0Cells();
     publishedClipmapBytes_ = clipmap_.bytes();
     if (batch.stats.windowsChanged) publishedWindows_ = clipmap_.windows();
+    streaming_ = std::move(batch.streaming);
     batch.stats.updateMs = milliseconds(batch.start);
+    lastUpdateMs_ = batch.stats.updateMs;
     return batch.stats;
 }
 
@@ -468,7 +540,7 @@ WorldStats World::update(const std::vector<Vec>& invokers, bool global, std::opt
     const auto start = Clock::now();
     auto sources = invokers;
     if (camera) sources.push_back(*camera);
-    return publish(prepareUpdate(sources, global, densityShift_, lod0Cells_, start, false, forecast));
+    return publish(prepareUpdate(sources, global, densityShift_, lod0Cells_, start, false, forecast, invokers.size()));
 }
 
 bool World::requestUpdate(const std::vector<Vec>& invokers, bool global, Vec camera, bool rolling, ClipmapForecast forecast) {
@@ -479,8 +551,8 @@ bool World::requestUpdate(const std::vector<Vec>& invokers, bool global, Vec cam
     // Published chunks are read-only until this worker finishes. Only the worker
     // touches the planner; queries and physics continue using the published chunks.
     building_ = std::async(std::launch::async, [this, densityShift = densityShift_, lod0Cells = lod0Cells_,
-            global, start, rolling, sources = std::move(sources), forecast = std::move(forecast)] {
-        return prepareUpdate(sources, global, densityShift, lod0Cells, start, rolling, forecast);
+            global, start, rolling, invokerCount = invokers.size(), sources = std::move(sources), forecast = std::move(forecast)] {
+        return prepareUpdate(sources, global, densityShift, lod0Cells, start, rolling, forecast, invokerCount);
     });
     return true;
 }

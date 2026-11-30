@@ -238,9 +238,9 @@ void exportMesh(const fs::path& path, const World& world, const std::vector<Vec>
     std::size_t index = 1;
     for (const auto& entry : world.chunks) {
         const auto& chunk = *entry.second;
-        if (chunk.mesh.empty()) continue;
+        if (chunk.meshEmpty()) continue;
         out << "o chunk_" << chunk.key.x << '_' << chunk.key.y << '_' << chunk.key.z << "_S" << chunk.key.level << "_LOD" << chunk.lod << '\n';
-        for (const auto& triangle : chunk.mesh) {
+        for (const auto& triangle : chunk.triangles()) {
             for (Vec p : triangle.vertices) out << "v " << p.x << ' ' << p.y << ' ' << p.z << '\n';
             out << "f " << index << ' ' << index + 1 << ' ' << index + 2 << '\n';
             index += 3;
@@ -500,7 +500,7 @@ void verifyDensitySwitch(World& world, const std::vector<Vec>& invokers, bool gl
     const auto fine = world.chunks.find(newKey);
     check(published.build.built > 0 && published.build.removed > 0 && world.voxelDensity() == 0.125 &&
           world.chunks.count(oldKey) == 0 && fine != world.chunks.end() &&
-          fine->second->spacing == 0.125 && fine->second->field && !fine->second->mesh.empty(),
+          fine->second->spacing == 0.125 && fine->second->field && !fine->second->meshEmpty(),
           "runtime density switch publishes the new field and meshes");
     check(world.physics.ray(point + up * 500, point - up * 500).state == Hit::State::Contact,
           "density replacement publishes queryable terrain");
@@ -654,10 +654,10 @@ void selfTestGlobalTerrain() {
             for (const auto& c : globe.chunks) layout.emplace(c.first, c.second->lod);
             for (const auto& item : globe.chunks) {
                 const Chunk& fine = *item.second;
-                if (fine.mesh.empty()) continue;
+                if (fine.meshEmpty()) continue;
                 for (Key key : intersectingLeaves(layout, fine.box.expanded(splat(1e-4)))) {
                     const Chunk& coarse = *globe.chunks.at(key);
-                    if (coarse.lod <= fine.lod || coarse.mesh.empty()) continue;
+                    if (coarse.lod <= fine.lod || coarse.meshEmpty()) continue;
                     for (int axis = 0; axis < 3; ++axis) {
                         if (std::abs(fine.box.hi[axis] - coarse.box.lo[axis]) > 1e-5 &&
                             std::abs(fine.box.lo[axis] - coarse.box.hi[axis]) > 1e-5) continue;
@@ -1026,7 +1026,7 @@ void selfTest() {
             BuildStats stats;
             const auto chunk = buildChunk(field, {{key, 2}}, key, Method::Grid, false, stats);
             const float value = chunk->field->get(0, 0, 0);
-            check(intersectsPlanetShell(key, range) && !chunk->surfaceBounds && chunk->mesh.empty() &&
+            check(intersectsPlanetShell(key, range) && !chunk->surfaceBounds && chunk->meshEmpty() &&
                   value * sign > 2 * chunk->spacing && chunk->field->get(8, 8, 8) == value,
                   "blocks safely inside or outside the terrain use constant signed storage");
         }
@@ -1197,7 +1197,7 @@ void selfTest() {
         const Key planeKey{0, 0, 0, 6};
         chunks.emplace(planeKey, fixture(method, option.second));
         const auto& chunk = *chunks.begin()->second;
-        check(chunk.mesh.size() == 2 * 32 * 32, "Marching Cubes plane triangle count");
+        check(chunk.triangleCount() == 2 * 32 * 32, "Marching Cubes plane triangle count");
         for (int z = 0; z <= 32; ++z) {
             check(chunk.field->get(0, 32, z) == float(z * chunk.spacing - 797), "storage sample matches original");
         }

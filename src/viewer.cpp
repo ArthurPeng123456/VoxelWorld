@@ -6,6 +6,7 @@
 #include "free_camera.hpp"
 #include "invoker_navigation.hpp"
 #include "invoker_settings_dialog.hpp"
+#include "terrain_visibility.hpp"
 
 #include <shellapi.h>
 #include <psapi.h>
@@ -70,7 +71,7 @@ struct Options {
     std::uint64_t seed{42};
     InvokerSettings invoker;
     bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
-    bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{};
+    bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     int clipmapCaptureCount{};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
@@ -204,6 +205,9 @@ Options readOptions() {
         else if (option == L"--capture-invokers") { result.captures = next(); result.invokerCaptures = true; }
         else if (option == L"--capture-invoker-stress") {
             result.captures = next(); result.clipmapCaptures = result.invokerStressCaptures = true;
+        }
+        else if (option == L"--capture-invoker-moving-load") {
+            result.captures = next(); result.clipmapCaptures = result.invokerStressCaptures = result.invokerMovingLoadCaptures = true;
         }
         else if (option == L"--capture-invoker-contract") {
             result.captures = next(); result.clipmapCaptures = result.invokerStressCaptures = result.invokerContractCaptures = true;
@@ -544,7 +548,7 @@ public:
             updateCameraInfo(frameCamera);
             buildObjects();
             const auto drawStart = Clock::now();
-            renderer_->draw(frameCamera, objects_);
+            drawTerrain(frameCamera, objects_);
             if (profile.is_open()) {
                 const auto& windows = world_->clipmapWindows();
                 const auto point = invokers_[selected_];
@@ -577,12 +581,13 @@ public:
 
 private:
     struct VisibleBody { std::size_t index; Shape shape; std::uint32_t material; };
-    struct TerrainPage { std::set<Key> chunks; std::size_t triangles{}; };
+    struct TerrainPage { std::set<Key> chunks; std::size_t triangles{}; Box bounds{}; };
     struct PreparedTerrainPage {
         Key key;
         TerrainPage page;
         Box bounds;
         std::vector<GpuVertex> vertices;
+        bool resident{};
     };
     struct ToolbarCombo { HWND label{}, field{}; int labelWidth{}, fieldWidth{}; };
 
@@ -701,6 +706,7 @@ private:
         clipmapForecast_ = {};
         preparedTerrain_.clear();
         terrainPages_.clear();
+        residentTerrainPages_.clear();
         nextTerrainUpload_ = 0;
         simulationTime_ = 0;
         shapes_.clear();
@@ -724,6 +730,7 @@ private:
                 prepareTerrainPages(live, staged, removed);
             });
         world_->setLod0Cells(lod0Cells_);
+        world_->setProgressiveStreaming(true);
         updateTerrain(true);
         for (int i = 0; i < opts_.invoker.count; ++i) spawn(i);
         updateFooter();
@@ -810,7 +817,7 @@ private:
             return;
         }
         const double blend = std::min(1.0, elapsed / 0.10);
-        const double lookAhead = std::clamp(0.70 + streamMs_ * 0.0006, 0.70, 1.00);
+        const double lookAhead = std::clamp(0.70 + streamMs_ * 0.0015, 0.70, 30.0);
         const double jump = lodSideLength(world_->lod0Cells(), voxelDensityShift(world_->voxelDensity()));
         for (std::size_t i = 0; i < count; ++i) {
             const Vec current = positionAt(i), delta = current - clipmapPositions_[i];
@@ -830,6 +837,7 @@ private:
 
     bool requestTerrainUpdate(Vec eye) {
         if (world_->updatePending()) return false;
+        terrainBakeCamera_ = camera();
         return world_->requestUpdate(invokerLodSources_, true, eye, true, terrainForecast());
     }
 
@@ -837,6 +845,7 @@ private:
         fullTerrainBuild_ = force;
         for (std::size_t i = 0; i < invokers_.size(); ++i)
             invokerLodSources_[i] = planet_.surface(unit(invokers_[i]));
+        terrainBakeCamera_ = camera();
         const auto stats = world_->update(invokerLodSources_, true, camera().eye, terrainForecast());
         fullTerrainBuild_ = false;
         finishTerrainUpdate(stats, force);
@@ -857,8 +866,8 @@ private:
             return dirty[page];
         };
         if (fullTerrainBuild_) dirty = terrainPages_;
-        for (const auto key : removed) if (!live.at(key)->mesh.empty()) edit(key).chunks.erase(key);
-        for (const auto& [key, chunk] : staged) if (!chunk->mesh.empty()) edit(key).chunks.insert(key);
+        for (const auto key : removed) if (!live.at(key)->meshEmpty()) edit(key).chunks.erase(key);
+        for (const auto& [key, chunk] : staged) if (!chunk->meshEmpty()) edit(key).chunks.insert(key);
         preparedTerrain_.clear();
         preparedTerrain_.reserve(dirty.size());
         for (auto& [key, page] : dirty) preparedTerrain_.push_back({key, std::move(page), {}, {}});
@@ -866,9 +875,61 @@ private:
         tbb::task_arena arena(6);
         arena.execute([&] {
             tbb::parallel_for(std::size_t{0}, preparedTerrain_.size(), [&](std::size_t index) {
-                bakeTerrainPage(preparedTerrain_[index], live, staged);
+                auto& prepared = preparedTerrain_[index];
+                describeTerrainPage(prepared, live, staged);
+                prepared.resident = needsTerrainPage(prepared.page, terrainBakeCamera_);
+                if (prepared.resident) bakeTerrainPage(prepared, live, staged);
             });
         });
+    }
+
+    bool needsTerrainPage(const TerrainPage& page, const Camera& view) const {
+        if (!page.triangles) return false;
+        const double innerRadius = planetRadius + planet_.elevationRange().lower;
+        if (!occludedByPlanet(page.bounds, view.eye, innerRadius)) return true;
+        // Keep all nearby potential shadow casters, including those just over
+        // the horizon. Neither frustum direction nor attach controls CPU LOD.
+        const double radius = length((page.bounds.hi - page.bounds.lo) * 0.5);
+        return view.settings.shadowsEnabled && length(page.bounds.center() - view.eye) - radius <
+            view.settings.shadowDistanceKm * 1000 + 2 * (planet_.elevationRange().upper - planet_.elevationRange().lower);
+    }
+
+    void describeTerrainPage(PreparedTerrainPage& prepared, const Chunks& live, const Chunks& staged) const {
+        const double infinity = std::numeric_limits<double>::infinity();
+        prepared.bounds = {splat(infinity), splat(-infinity)};
+        prepared.page.triangles = 0;
+        for (Key key : prepared.page.chunks) {
+            const auto candidate = staged.find(key);
+            const auto& chunk = *(candidate != staged.end() ? candidate->second : live.at(key));
+            prepared.page.triangles += chunk.triangleCount();
+            if (chunk.meshEmpty()) continue;
+            const auto box = chunk.box.expanded(splat(2 * chunk.spacing));
+            prepared.bounds.lo = min(prepared.bounds.lo, box.lo);
+            prepared.bounds.hi = max(prepared.bounds.hi, box.hi);
+        }
+        prepared.page.bounds = prepared.bounds;
+    }
+
+    void drawTerrain(const Camera& view, const std::vector<Vertex>& objects,
+                     const std::filesystem::path& capture = {}, bool inspectPipeline = false) {
+        // World workers only read terrainPages_/chunks. Residency changes the
+        // renderer and this separate set, so camera teleport works even while
+        // the next CPU generation is still building.
+        if (renderer_->usingTerrainPages()) for (const auto& [key, page] : terrainPages_) {
+            const bool needed = needsTerrainPage(page, view);
+            const bool resident = residentTerrainPages_.count(key) != 0;
+            if (needed == resident) continue;
+            if (needed) {
+                PreparedTerrainPage prepared{key, page, page.bounds, {}, true};
+                bakeTerrainPage(prepared, world_->chunks, {});
+                renderer_->setResidentTerrainPage(key, prepared.bounds, prepared.vertices);
+                residentTerrainPages_.insert(key);
+            } else {
+                renderer_->setResidentTerrainPage(key, {}, {});
+                residentTerrainPages_.erase(key);
+            }
+        }
+        renderer_->draw(view, objects, capture, inspectPipeline);
     }
 
     void bakeTerrainPage(PreparedTerrainPage& prepared, const Chunks& live, const Chunks& staged) const {
@@ -878,7 +939,7 @@ private:
         };
         auto& page = prepared.page;
         page.triangles = 0;
-        for (const auto key : page.chunks) page.triangles += chunkAt(key).mesh.size();
+        for (const auto key : page.chunks) page.triangles += chunkAt(key).triangleCount();
         if (!page.triangles) return;
         const double infinity = std::numeric_limits<double>::infinity();
         prepared.bounds = {splat(infinity), splat(-infinity)};
@@ -891,7 +952,7 @@ private:
             const Chunk& chunk = chunkAt(key);
             const double t = std::clamp((chunk.spacing - 400.0) / 1200.0, 0.0, 1.0);
             const double reliefDetail = 1 - t * t * (3 - 2 * t);
-            for (const auto& triangle : chunk.mesh) for (const Vec point : triangle.vertices) {
+            for (const auto& triangle : chunk.triangles()) for (const Vec point : triangle.vertices) {
                 std::uint64_t bits[3];
                 static_assert(sizeof(point) == sizeof(bits));
                 std::memcpy(bits, &point, sizeof(bits));
@@ -947,9 +1008,12 @@ private:
         renderer_->publishTerrainPages();
         if (force) {
             terrainPages_.clear();
+            residentTerrainPages_.clear();
             triangles_ = 0;
         }
         for (auto& prepared : preparedTerrain_) {
+            if (prepared.resident) residentTerrainPages_.insert(prepared.key);
+            else residentTerrainPages_.erase(prepared.key);
             const auto prior = terrainPages_.find(prepared.key);
             if (prior != terrainPages_.end()) {
                 triangles_ -= prior->second.triangles;
@@ -1090,7 +1154,7 @@ private:
             const double progress = std::chrono::duration<double>(Clock::now() - start).count() / 16;
             auto view = cloudFlightCamera(std::min(1.0, progress));
             view.timeSeconds = std::min(1.0, progress) * 16;
-            renderer_->draw(view, {});
+            drawTerrain(view, {});
             if (progress >= 1) return 0;
         }
     }
@@ -1113,13 +1177,13 @@ private:
                 configure(view.settings);
                 return view;
             };
-            for (int i = 0; i < 24; ++i) renderer_->draw(viewAt(0), {});
+            for (int i = 0; i < 24; ++i) drawTerrain(viewAt(0), {});
             for (int i = 0; i < orbitFrames + flightFrames; ++i) {
                 const bool orbit = i < orbitFrames;
                 const double progress = orbit ? 0 : double(i - orbitFrames) / (flightFrames - 1);
                 const auto view = viewAt(progress);
                 const auto stem = std::string(mode) + "-" + std::to_string(i);
-                renderer_->draw(view, {}, opts_.captures / (stem + ".bmp"));
+                drawTerrain(view, {}, opts_.captures / (stem + ".bmp"));
                 const auto timing = renderer_->cloudGpuTiming();
                 const double distance = length(view.eye - cloudFlightTarget(view.settings));
                 measurements << mode << ',' << i << ',' << (orbit ? "orbit" : progress <= 0.5 ? "descent" : "ascent") << ','
@@ -1136,16 +1200,16 @@ private:
         Camera view = cloudFlightCamera(0.5);
         view.settings.shadowsEnabled = false;
         renderer_->resetTemporalHistory();
-        for (int i = 0; i < 24; ++i) renderer_->draw(view, {});
+        for (int i = 0; i < 24; ++i) drawTerrain(view, {});
         for (int i = 0; i < orbitFrames; ++i)
-            renderer_->draw(view, {}, opts_.captures / ("inside-" + std::to_string(i) + ".bmp"));
+            drawTerrain(view, {}, opts_.captures / ("inside-" + std::to_string(i) + ".bmp"));
         view.settings.taaEnabled = false;
         for (int i = 0; i < 2; ++i) {
             view.sunDirection = i == 0 ? Vec{0.45, 0.25, 0.86} : Vec{-0.70, 0.25, 0.68};
             const auto stem = "sun-" + std::to_string(i);
-            renderer_->draw(view, {}, opts_.captures / (stem + "-on.bmp"), true);
+            drawTerrain(view, {}, opts_.captures / (stem + "-on.bmp"), true);
             Camera clear = view; clear.settings.cloudSelfShadowStrength = 0;
-            renderer_->draw(clear, {}, opts_.captures / (stem + "-off.bmp"), true);
+            drawTerrain(clear, {}, opts_.captures / (stem + "-off.bmp"), true);
         }
         std::ofstream report(opts_.captures / "cloud-flight.txt");
         RECT viewport{};
@@ -1171,7 +1235,7 @@ private:
         const auto baseCells = world_->lod0Cells(), expandedCells = baseCells * 2;
         if (!validLod0Cells(expandedCells)) throw std::runtime_error("Capture range is too large to double");
         buildObjects();
-        renderer_->draw(camera(), objects_, opts_.captures / "lod-range-before.bmp", true);
+        drawTerrain(camera(), objects_, opts_.captures / "lod-range-before.bmp", true);
         const auto before = world_->lodCounts();
         std::ofstream report(opts_.captures / "lod-range-validation.txt");
         const auto record = [&](const char* stage) {
@@ -1196,7 +1260,7 @@ private:
                 if (world_->lodCounts() != before || world_->lod0Cells() != baseCells)
                     throw std::runtime_error("Pending LOD range was published before GPU upload");
                 record("pending");
-                renderer_->draw(camera(), objects_, opts_.captures / "lod-range-pending.bmp", true);
+                drawTerrain(camera(), objects_, opts_.captures / "lod-range-pending.bmp", true);
             }
             const auto start = Clock::now();
             for (;;) {
@@ -1206,7 +1270,7 @@ private:
                     break;
                 }
                 if (milliseconds(start) > 120000) throw std::runtime_error("LOD range publication timed out");
-                renderer_->draw(camera(), objects_); // Executes staged GPU copies, as in the interactive loop.
+                drawTerrain(camera(), objects_); // Executes staged GPU copies, as in the interactive loop.
             }
             if (world_->lod0Cells() != cells || !renderer_->terrainUploadsReady())
                 throw std::runtime_error("LOD range did not publish together with its GPU meshes");
@@ -1214,11 +1278,11 @@ private:
         replace(expandedCells);
         if (world_->lodCounts()[0] <= before[0]) throw std::runtime_error("Expanded cell range did not expand resident LOD0 blocks");
         record("expanded");
-        renderer_->draw(camera(), objects_, opts_.captures / "lod-range-expanded.bmp", true);
+        drawTerrain(camera(), objects_, opts_.captures / "lod-range-expanded.bmp", true);
         replace(baseCells);
         if (world_->lodCounts() != before) throw std::runtime_error("Original cell range did not restore resident block counts");
         record("restored");
-        renderer_->draw(camera(), objects_, opts_.captures / "lod-range-restored.bmp", true);
+        drawTerrain(camera(), objects_, opts_.captures / "lod-range-restored.bmp", true);
         report << "scenarios=passed\n";
         return 0;
     }
@@ -1237,13 +1301,13 @@ private:
         local.settings.shadowResolution = 2048;
         local.settings.taaEnabled = false;
         local.settings.shadowNearDistanceM = 4096;
-        renderer_->draw(local, objects_, opts_.captures / "shadow-terrain-wide.bmp", true);
+        drawTerrain(local, objects_, opts_.captures / "shadow-terrain-wide.bmp", true);
         local.settings.shadowNearDistanceM = RenderSettings{}.shadowNearDistanceM;
-        renderer_->draw(local, objects_, opts_.captures / "shadow-terrain-near.bmp", true);
+        drawTerrain(local, objects_, opts_.captures / "shadow-terrain-near.bmp", true);
         local.settings.taaEnabled = true;
         renderer_->resetTemporalHistory();
-        for (int frame = 0; frame < 48; ++frame) renderer_->draw(local, objects_);
-        renderer_->draw(local, objects_, opts_.captures / "shadow-terrain-near-taa.bmp", true);
+        for (int frame = 0; frame < 48; ++frame) drawTerrain(local, objects_);
+        drawTerrain(local, objects_, opts_.captures / "shadow-terrain-near-taa.bmp", true);
         const Vec origin{0,0,planetRadius};
         std::vector<Vertex> ground, objects;
         Shape floor = sampleShape(3, {0,0,1}); floor.size = {150,150,0.1};
@@ -1260,7 +1324,7 @@ private:
         view.nearPlane = 0.05; view.farPlane = 20 * planetRadius;
         view.settings.atmosphereEnabled = view.settings.cloudsEnabled = view.settings.taaEnabled = false;
         const auto capture = [&](const std::string& name, Camera camera) {
-            renderer_->draw(camera, objects, opts_.captures / ("shadow-" + name + ".bmp"), true);
+            drawTerrain(camera, objects, opts_.captures / ("shadow-" + name + ".bmp"), true);
         };
         for (int edge : shadowResolutions) {
             view.settings.shadowResolution = edge;
@@ -1284,7 +1348,7 @@ private:
         renderer_->setTerrain(ground);
         view.settings.taaEnabled = true;
         renderer_->resetTemporalHistory();
-        for (int frame = 0; frame < 48; ++frame) renderer_->draw(view, objects);
+        for (int frame = 0; frame < 48; ++frame) drawTerrain(view, objects);
         capture("near-2048-taa", view);
         std::ofstream report(opts_.captures / "shadow-validation.txt");
         report << "renderer=" << (renderer_->isWarp() ? "WARP" : "hardware")
@@ -1302,9 +1366,9 @@ private:
         renderer_->setClipmapLines({});
         const auto sequence = [&](const std::string& name, const Camera& view) {
             renderer_->resetTemporalHistory();
-            for (int frame = 0; frame < 64; ++frame) renderer_->draw(view, {});
+            for (int frame = 0; frame < 64; ++frame) drawTerrain(view, {});
             for (int frame = 0; frame < 32; ++frame)
-                renderer_->draw(view, {}, opts_.captures / ("taa-stability-" + name + "-" + std::to_string(frame) + ".bmp"), true);
+                drawTerrain(view, {}, opts_.captures / ("taa-stability-" + name + "-" + std::to_string(frame) + ".bmp"), true);
         };
         Camera orbit = camera();
         orbit.timeSeconds = 0;
@@ -1354,7 +1418,7 @@ private:
         view.settings.cloudsEnabled = false; view.settings.atmosphereEnabled = false;
         view.settings.shadowsEnabled = false; view.settings.taaSharpen = 0;
         const auto capture = [&](const std::string& name, const Camera& camera, const std::vector<Vertex>& objects = std::vector<Vertex>{}) {
-            renderer_->draw(camera, objects, opts_.captures / (name + ".bmp"), true);
+            drawTerrain(camera, objects, opts_.captures / (name + ".bmp"), true);
         };
         Camera off = view; off.settings.taaEnabled = false;
         capture("taa-off", off);
@@ -1362,7 +1426,7 @@ private:
         Camera reference = view; reference.settings.taaHistoryWeight = 0;
         for (int i = 0; i < 16; ++i) capture("taa-reference-" + std::to_string(i), reference);
         renderer_->resetTemporalHistory();
-        for (int i = 0; i < 32; ++i) renderer_->draw(view, {});
+        for (int i = 0; i < 32; ++i) drawTerrain(view, {});
         capture("taa-static", view);
         if (!renderer_->diagnostics().temporalHistoryValid || renderer_->diagnostics().taaHistoryPixels < 1000)
             throw std::runtime_error("TAA did not accumulate a valid history");
@@ -1373,21 +1437,21 @@ private:
             appendBox(body, moving, origin + Vec{-32 + frame * 2.8,0,9}, color({0.8,0.045,0.02},254));
             for (auto& vertex : body) vertex.motionId = 123;
             if (frame == 23) capture("taa-moving", view, body);
-            else renderer_->draw(view, body);
+            else drawTerrain(view, body);
         }
         if (renderer_->diagnostics().movingObjectPixels < 100)
             throw std::runtime_error("Moving rigid-body vertices did not produce object motion vectors");
         capture("taa-moving-reference", off, body);
         renderer_->resetTemporalHistory();
         for (int frame = 0; frame < 16; ++frame) {
-            Camera pan = view; pan.eye = pan.eye + Vec{frame * 0.6,0,0}; renderer_->draw(pan, {});
+            Camera pan = view; pan.eye = pan.eye + Vec{frame * 0.6,0,0}; drawTerrain(pan, {});
             if (frame == 15) capture("taa-camera-pan", pan);
         }
         Camera cut = view; cut.eye = cut.eye + Vec{1000000,0,0};
         capture("taa-camera-cut", cut);
         if (renderer_->diagnostics().temporalHistoryValid) throw std::runtime_error("Camera cut retained stale TAA history");
         renderer_->resetTemporalHistory(); capture("taa-cut-reference", cut);
-        for (int i = 0; i < 16; ++i) renderer_->draw(view, {});
+        for (int i = 0; i < 16; ++i) drawTerrain(view, {});
         SetWindowPos(window_, nullptr, 0, 0, 1200, 850, SWP_NOMOVE | SWP_NOZORDER);
         capture("taa-resized", view);
         if (renderer_->diagnostics().temporalHistoryValid) throw std::runtime_error("Resize retained stale TAA history");
@@ -1403,7 +1467,7 @@ private:
         appendBox(precisionBody, moving, origin + Vec{32,0,9}, color({0.8,0.045,0.02},254));
         for (auto& vertex : precisionBody) vertex.motionId = 123;
         renderer_->setTerrain(precisionFloor);
-        for (int i = 0; i < 16; ++i) renderer_->draw(view, precisionBody);
+        for (int i = 0; i < 16; ++i) drawTerrain(view, precisionBody);
         capture("taa-precision-base", view, precisionBody);
         const Vec translation{1e12,-1e12,1e12};
         auto shiftedFloor = precisionFloor, shiftedBody = precisionBody;
@@ -1411,7 +1475,7 @@ private:
         for (auto& vertex : shiftedBody) vertex.position = vertex.position + translation;
         renderer_->setTerrain(shiftedFloor);
         Camera shifted = view; shifted.eye = shifted.eye + translation; shifted.planetCenter = translation;
-        for (int i = 0; i < 16; ++i) renderer_->draw(shifted, shiftedBody);
+        for (int i = 0; i < 16; ++i) drawTerrain(shifted, shiftedBody);
         capture("taa-precision-translated", shifted, shiftedBody);
 
         rebuild();
@@ -1425,7 +1489,7 @@ private:
         for (int pattern = 0; pattern < 3; ++pattern) {
             clouds.settings.cloudSampling = pattern;
             renderer_->resetTemporalHistory();
-            for (int i = 0; i < 32; ++i) renderer_->draw(clouds, {});
+            for (int i = 0; i < 32; ++i) drawTerrain(clouds, {});
             capture("taa-cloud-pattern-" + std::to_string(pattern), clouds);
             steps[std::size_t(pattern)] = renderer_->diagnostics().cloudRaySteps;
             if (pattern && renderer_->diagnostics().cloudSkippedPixels == 0)
@@ -1452,10 +1516,10 @@ private:
         Shape plate = sampleShape(3,{0,0,1}); plate.size = {20000,20000,5};
         appendBox(blocker, plate, foreground.eye + Vec{0,0,500}, color({0.65,0.08,0.025},254));
         for (auto& vertex : blocker) vertex.motionId = 888;
-        for (int i = 0; i < 16; ++i) renderer_->draw(foreground, {});
+        for (int i = 0; i < 16; ++i) drawTerrain(foreground, {});
         capture("taa-cloud-occluded", foreground, blocker);
         capture("taa-cloud-occluded-reference", [&] { auto v = foreground; v.settings.taaEnabled = false; return v; }(), blocker);
-        for (int i = 0; i < 16; ++i) renderer_->draw(foreground, blocker);
+        for (int i = 0; i < 16; ++i) drawTerrain(foreground, blocker);
         capture("taa-cloud-disoccluded", foreground);
         const auto disoccluded = renderer_->diagnostics();
         if (!disoccluded.cloudSkippedPixels || disoccluded.cloudFallbackPixels < disoccluded.cloudSkippedPixels * 0.9 ||
@@ -1466,7 +1530,7 @@ private:
         wind.eye.z = planetRadius + 18000; wind.forward = unit(Vec{1,0,-0.14});
         wind.right = {0,-1,0}; wind.up = cross(wind.right,wind.forward);
         wind.settings.cloudWindSpeed = 250; wind.settings.cloudFormationKm = 18;
-        for (int i = 0; i < 32; ++i) { wind.timeSeconds = i / 60.0; renderer_->draw(wind, {}); }
+        for (int i = 0; i < 32; ++i) { wind.timeSeconds = i / 60.0; drawTerrain(wind, {}); }
         wind.timeSeconds = 32 / 60.0; capture("taa-cloud-wind", wind);
         std::ofstream report(opts_.captures / "temporal-validation.txt");
         report << "renderer=" << (renderer_->isWarp() ? "WARP" : "hardware") << "\nfull_steps=" << steps[0]
@@ -1492,7 +1556,7 @@ private:
         orbit.settings.cloudsEnabled = true;
         orbit.timeSeconds = 0;
         const auto capture = [&](const char* name, const Camera& view) {
-            renderer_->draw(view, {}, opts_.captures / (std::string(name) + ".bmp"), true);
+            drawTerrain(view, {}, opts_.captures / (std::string(name) + ".bmp"), true);
         };
         capture("cloud-orbit", orbit);
         const auto orbitClouds = renderer_->diagnostics().cloudPixels;
@@ -1577,23 +1641,23 @@ private:
             surface_ = false;
             lodTint_ = false;
             buildObjects();
-            renderer_->draw(camera(), objects_, opts_.captures / (prefix + "-orbit.bmp"));
+            drawTerrain(camera(), objects_, opts_.captures / (prefix + "-orbit.bmp"));
             if (methods[i] == Method::Grid) {
                 Camera orbitClear = camera();
                 orbitClear.settings = referenceSettings();
                 orbitClear.settings.atmosphereEnabled = false;
                 orbitClear.settings.shadowsEnabled = false;
-                renderer_->draw(orbitClear, objects_, opts_.captures / (prefix + "-orbit-no-effects.bmp"));
+                drawTerrain(orbitClear, objects_, opts_.captures / (prefix + "-orbit-no-effects.bmp"));
                 Camera atmosphereCheck = orbitClear;
                 atmosphereCheck.settings.atmosphereEnabled = true;
-                renderer_->draw(atmosphereCheck, objects_, opts_.captures / "grid-atmosphere-100km.bmp");
+                drawTerrain(atmosphereCheck, objects_, opts_.captures / "grid-atmosphere-100km.bmp");
                 atmosphereCheck.settings.atmosphereHeightKm = 300;
-                renderer_->draw(atmosphereCheck, objects_, opts_.captures / "grid-atmosphere-300km.bmp");
+                drawTerrain(atmosphereCheck, objects_, opts_.captures / "grid-atmosphere-300km.bmp");
             }
             Camera orbitWire = camera();
             orbitWire.wireframe = true;
             orbitWire.settings.atmosphereEnabled = false;
-            renderer_->draw(orbitWire, objects_, opts_.captures / (prefix + "-orbit-wireframe.bmp"));
+            drawTerrain(orbitWire, objects_, opts_.captures / (prefix + "-orbit-wireframe.bmp"));
             int maxContacts = 0;
             for (int step = 0; step < 190; ++step) {
                 tick();
@@ -1606,7 +1670,7 @@ private:
             surface_ = true;
             updateTerrain(false);
             buildObjects();
-            renderer_->draw(camera(), objects_, opts_.captures / (prefix + "-surface.bmp"));
+            drawTerrain(camera(), objects_, opts_.captures / (prefix + "-surface.bmp"));
             const Camera anchored = camera();
             key('C', true);
             if (!freeView_ || length(camera().eye - anchored.eye) > 1e-8 ||
@@ -1621,7 +1685,7 @@ private:
             flight_.move(1, 1, 0.5, 1, flightSpeed_);
             updateTerrain(false);
             buildObjects();
-            renderer_->draw(camera(), objects_, opts_.captures / (prefix + "-free.bmp"));
+            drawTerrain(camera(), objects_, opts_.captures / (prefix + "-free.bmp"));
             key(VK_F2, true);
             if (wireframe_ == previousWireframe) throw std::runtime_error("F2 did not toggle wireframe");
             key(VK_F2, true);
@@ -1635,7 +1699,7 @@ private:
             buildObjects();
             Camera noAtmosphere = camera();
             noAtmosphere.settings.atmosphereEnabled = false;
-            renderer_->draw(noAtmosphere, objects_, opts_.captures / (prefix + "-surface-no-atmosphere.bmp"));
+            drawTerrain(noAtmosphere, objects_, opts_.captures / (prefix + "-surface-no-atmosphere.bmp"));
             Camera horizon = camera();
             const Vec up = unit(invokers_[selected_]);
             const auto axes = frameAt(up);
@@ -1644,7 +1708,7 @@ private:
             horizon.right = unit(cross(horizon.forward, up));
             horizon.up = cross(horizon.right, horizon.forward);
             horizon.nearPlane = 10;
-            renderer_->draw(horizon, objects_, opts_.captures / (prefix + "-horizon.bmp"));
+            drawTerrain(horizon, objects_, opts_.captures / (prefix + "-horizon.bmp"));
             Camera pullback = horizon;
             pullback.eye = up * (planetRadius + 100000);
             pullback.forward = up * -1;
@@ -1653,13 +1717,13 @@ private:
             pullback.wireframe = true;
             pullback.settings.atmosphereEnabled = false;
             pullback.lodTint = true;
-            renderer_->draw(pullback, objects_, opts_.captures / (prefix + "-global-lod-wireframe.bmp"));
+            drawTerrain(pullback, objects_, opts_.captures / (prefix + "-global-lod-wireframe.bmp"));
             action(Wireframe);
-            renderer_->draw(camera(), objects_, opts_.captures / (prefix + "-wireframe.bmp"));
+            drawTerrain(camera(), objects_, opts_.captures / (prefix + "-wireframe.bmp"));
             action(Wireframe);
             showRanges_ = true;
             refreshRanges();
-            renderer_->draw(camera(), objects_, opts_.captures / (prefix + "-ranges.bmp"));
+            drawTerrain(camera(), objects_, opts_.captures / (prefix + "-ranges.bmp"));
             showRanges_ = false;
             refreshRanges();
             report << prefix << " triangles=" << triangles_ << " invokers=" << opts_.invoker.count << " bodies=" << shapes_.size()
@@ -1683,13 +1747,13 @@ private:
         renderer_->setClipmapLines({});
         renderer_->setTerrain(precisionGeometry);
         Camera translated = camera();
-        renderer_->draw(translated, {}, opts_.captures / "precision-base.bmp");
+        drawTerrain(translated, {}, opts_.captures / "precision-base.bmp");
         const Vec translation{1e12, -1e12, 1e12};
         for (auto& v : precisionGeometry) v.position = v.position + translation;
         translated.eye = translated.eye + translation;
         translated.planetCenter = translation;
         renderer_->setTerrain(precisionGeometry);
-        renderer_->draw(translated, {}, opts_.captures / "precision-translated.bmp");
+        drawTerrain(translated, {}, opts_.captures / "precision-translated.bmp");
         report << "precision_translation=1000000000000m\n";
         // Known receiver + caster for validating actual CSM/HDR GPU output.
         const Vec origin{0,0,planetRadius + 2000};
@@ -1706,21 +1770,21 @@ private:
         validation.up = cross(validation.right, validation.forward);
         validation.nearPlane = 0.3; validation.farPlane = 100000;
         renderer_->setTerrain(ground);
-        renderer_->draw(validation, caster, opts_.captures / "pipeline-csm-on.bmp", true);
+        drawTerrain(validation, caster, opts_.captures / "pipeline-csm-on.bmp", true);
         const auto diagnostic = renderer_->diagnostics();
         std::size_t shadowPixels = 0;
         for (auto pixels : diagnostic.shadowPixels) shadowPixels += pixels;
         if (diagnostic.invalidValues || diagnostic.maxHdrComponent <= 1 || diagnostic.geometryPixels < 1000 || !shadowPixels)
             throw std::runtime_error("Deferred/HDR/CSM validation did not produce expected GPU buffers");
         validation.settings.shadowsEnabled = false;
-        renderer_->draw(validation, caster, opts_.captures / "pipeline-csm-off.bmp");
+        drawTerrain(validation, caster, opts_.captures / "pipeline-csm-off.bmp");
         validation.settings.exposureEV = 1;
-        renderer_->draw(validation, caster, opts_.captures / "pipeline-exposure-plus1.bmp");
+        drawTerrain(validation, caster, opts_.captures / "pipeline-exposure-plus1.bmp");
         RECT saved{}; GetWindowRect(window_, &saved);
         SetWindowPos(window_, nullptr, 0, 0, 1100, 700, SWP_NOMOVE | SWP_NOZORDER);
-        renderer_->draw(validation, caster, opts_.captures / "pipeline-resized.bmp", true);
+        drawTerrain(validation, caster, opts_.captures / "pipeline-resized.bmp", true);
         SetWindowPos(window_, nullptr, 0, 0, saved.right - saved.left, saved.bottom - saved.top, SWP_NOMOVE | SWP_NOZORDER);
-        renderer_->draw(validation, caster, opts_.captures / "pipeline-restored.bmp");
+        drawTerrain(validation, caster, opts_.captures / "pipeline-restored.bmp");
         report << "pipeline=deferred HDR_RGBA16F CSM4\nhdr_max_component=" << diagnostic.maxHdrComponent
                << "\nshadow_depth_pixels=" << shadowPixels << "\nd3d12_debug_layer=" << diagnostic.debugLayer << '\n';
 
@@ -1729,13 +1793,13 @@ private:
             if (edge == RenderSettings{}.shadowResolution) continue;
             validation.settings.shadowResolution = edge;
             const auto name = "pipeline-shadow-" + std::to_string(edge) + ".bmp";
-            renderer_->draw(validation, caster, opts_.captures / name, true);
+            drawTerrain(validation, caster, opts_.captures / name, true);
         }
         validation.settings = referenceSettings();
         validation.settings.toneMapping = ToneMapping::Reinhard;
-        renderer_->draw(validation, caster, opts_.captures / "pipeline-tone-reinhard.bmp");
+        drawTerrain(validation, caster, opts_.captures / "pipeline-tone-reinhard.bmp");
         validation.settings.toneMapping = ToneMapping::Linear;
-        renderer_->draw(validation, caster, opts_.captures / "pipeline-tone-linear.bmp");
+        drawTerrain(validation, caster, opts_.captures / "pipeline-tone-linear.bmp");
         validation.settings = referenceSettings();
         validation.settings.atmosphereHeightKm = 18;
         validation.settings.rayleighHeightKm = 4;
@@ -1743,7 +1807,7 @@ private:
         validation.settings.rayleighStrength = 5;
         validation.settings.mieStrength = 3;
         validation.settings.mieAnisotropy = 0.55;
-        renderer_->draw(validation, caster, opts_.captures / "pipeline-atmosphere-tuned.bmp");
+        drawTerrain(validation, caster, opts_.captures / "pipeline-atmosphere-tuned.bmp");
         captureInvokerControls();
         report << "invoker_controls=passed\n";
         if (opts_.terrain == TerrainPreset::Classic) {
@@ -1763,6 +1827,11 @@ private:
 
     int captureInvokerStress() {
         selectCaptureItem(TerrainStyle, int(TerrainPreset::Mars));
+        // A detached near-surface view exercises GPU page residency without
+        // making camera attachment responsible for any actor's CPU requests.
+        const Vec cameraGround = invokerLodSources_.front(), cameraUp = unit(cameraGround);
+        freeView_ = true;
+        flight_.reset(cameraGround + cameraUp * 12, unit(frameAt(cameraUp)[0] - cameraUp * 0.4), cameraUp);
         auto settings = opts_.invoker;
         settings.count = opts_.clipmapCaptureCount;
         applyInvokerSettings(settings);
@@ -1808,26 +1877,52 @@ private:
         if (opts_.invokerContractCaptures) return 0;
 
         std::ofstream progress(opts_.captures / "stress-progress.csv");
-        progress << "phase,elapsed_ms,moving,invokers,lod0_ready,working_set_mib,private_commit_mib,triangles\n";
+        progress << "phase,elapsed_ms,moving,invokers,lod0_ready,working_set_mib,private_commit_mib,triangles,full_ranges\n";
         const auto checkpoint = [&](const char* phase, double elapsed) {
             PROCESS_MEMORY_COUNTERS_EX memory{};
             GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
-            const bool simulating = std::strcmp(phase, "moving") == 0 || std::strcmp(phase, "before_warmup") == 0;
+            const bool simulating = (opts_.invokerMovingLoadCaptures && std::strcmp(phase, "warmup") == 0) ||
+                std::strcmp(phase, "moving") == 0 || std::strcmp(phase, "before_warmup") == 0;
             progress << phase << ',' << elapsed << ',' << (simulating ? movingInvokerCount_ : 0) << ',' << invokers_.size() << ','
                      << fineCount() << ',' << memory.WorkingSetSize / (1024.0 * 1024.0) << ','
-                     << memory.PrivateUsage / (1024.0 * 1024.0) << ',' << triangles_ << '\n';
+                     << memory.PrivateUsage / (1024.0 * 1024.0) << ',' << triangles_ << ',' << world_->streamingStatus().fullRanges << '\n';
             progress.flush();
         };
         checkpoint("before_warmup", 0);
+        bool verifiedCenters = false;
+        std::ofstream loadReport(opts_.captures / "load-publications.csv");
+        loadReport << "phase,elapsed_ms,centers,full_ranges,built,removed,update_ms,select_ms,sample_cpu_ms,mesh_cpu_ms,storage_cpu_ms,physics_ms,reused_triangles\n";
         const auto waitForTerrain = [&](const char* phase) {
             const auto start = Clock::now();
             double lastReport = -1000;
+            auto lastFrame = start;
+            double accumulator = 0;
             for (;;) {
+                if (opts_.invokerMovingLoadCaptures && std::strcmp(phase, "warmup") == 0) {
+                    const auto now = Clock::now();
+                    const double elapsed = std::clamp(std::chrono::duration<double>(now - lastFrame).count(), 0.0, 0.1);
+                    lastFrame = now;
+                    accumulator += elapsed;
+                    while (accumulator >= dt) { advance(); accumulator -= dt; }
+                    trackClipmapMotion(camera().eye, elapsed);
+                }
                 if (const auto published = world_->pollUpdate([&] { return stagePreparedTerrain(false); })) {
                     applyTerrain(*published, false);
-                    break;
+                    const auto status = world_->streamingStatus();
+                    loadReport << phase << ',' << milliseconds(start) << ',' << status.centers << ',' << status.fullRanges << ','
+                        << published->build.built << ',' << published->build.removed << ',' << published->updateMs << ','
+                        << published->selectMs << ',' << published->build.sampleMs << ',' << published->build.meshMs << ','
+                        << published->build.storageMs << ',' << published->physicsLoadMs << ',' << published->build.reusedTriangles << '\n';
+                    loadReport.flush();
+                    checkpoint(phase, milliseconds(start));
+                    if (!verifiedCenters && fineCount() == invokers_.size()) {
+                        verifyInvokerCenters();
+                        verifiedCenters = true;
+                    }
+                    if (!world_->streamingStatus().pending() && fineCount() == invokers_.size()) break;
+                    requestTerrainUpdate(camera().eye);
                 }
-                renderer_->draw(camera(), {});
+                drawTerrain(camera(), {});
                 const double elapsed = milliseconds(start);
                 if (elapsed - lastReport >= 1000) { checkpoint(phase, elapsed); lastReport = elapsed; }
             }
@@ -1837,8 +1932,10 @@ private:
         };
         // Warm-up holds the entire population at once, only in this benchmark.
         // Normal operation never pauses actors to wait for terrain.
+        const double warmupSimulationStart = simulationTime_;
         if (!requestTerrainUpdate(camera().eye)) throw std::runtime_error("Could not start full-population warm-up");
         const double warmupMs = waitForTerrain("warmup");
+        const double warmupSimulationSeconds = simulationTime_ - warmupSimulationStart;
         if (fineCount() != invokers_.size()) throw std::runtime_error("Warm-up did not load every requested Invoker LOD0");
         const auto motionStart = invokerLodSources_;
         std::ofstream frames(opts_.captures / "stress-frames.csv");
@@ -1874,7 +1971,7 @@ private:
             trackClipmapMotion(view.eye, elapsed);
             checkRequest();
             requestTerrainUpdate(view.eye);
-            renderer_->draw(view, {});
+            drawTerrain(view, {});
             const double frameMs = milliseconds(frameStart);
             frameTimes.push_back(frameMs);
             const auto ready = fineCount();
@@ -1895,6 +1992,7 @@ private:
             throw std::runtime_error("Could not request the final stress snapshot");
         drainMs += waitForTerrain("final_snapshot");
         if (fineCount() != invokers_.size()) throw std::runtime_error("Final snapshot did not load every moving Invoker");
+        verifyInvokerCenters();
         double minDistance = std::numeric_limits<double>::infinity();
         for (std::size_t i = 0; i < invokers_.size(); ++i) {
             const Vec a = unit(motionStart[i]), b = unit(invokerLodSources_[i]);
@@ -1913,7 +2011,7 @@ private:
                << "\nlod0_cells_per_edge=" << lod0Cells_ << "\nvoxel_spacing_m=" << opts_.voxelDensity
                << "\nmode=" << (settings.mode == InvokerCruiseMode::Area ? "area" : "great-circle")
                << "\ncruise_speed_mps=" << settings.cruiseSpeed << "\nprewarmup_all_advance=passed"
-               << "\nwarmup_simulation_paused=1\ndrain_simulation_paused=1"
+               << "\nwarmup_simulation_paused=" << !opts_.invokerMovingLoadCaptures << "\ndrain_simulation_paused=1"
                << "\nwarmup_ms=" << warmupMs << "\nwarmup_lod0_ready=" << invokers_.size()
                << "\nsteady_simulation_s=" << ticks * dt << "\nsteady_wall_ms=" << steadyMs
                << "\nsteady_ticks=" << ticks << "\nall_ticks_moving=" << expectedMoving
@@ -1923,6 +2021,8 @@ private:
                << "\nframe_p50_ms=" << percentile(frameTimes, 0.5) << "\nframe_p95_ms=" << percentile(frameTimes, 0.95)
                << "\ntick_p95_ms=" << percentile(tickTimes, 0.95) << "\nchanged_update_p95_ms=" << percentile(updateTimes, 0.95)
                << "\nfinal_lod0_ready=" << fineCount() << "\ntriangles=" << triangles_
+               << "\nwarmup_moving=" << opts_.invokerMovingLoadCaptures
+               << "\nwarmup_simulation_s=" << warmupSimulationSeconds
                << "\nworking_set_mib=" << memory.WorkingSetSize / (1024.0 * 1024.0)
                << "\npeak_working_set_mib=" << memory.PeakWorkingSetSize / (1024.0 * 1024.0)
                << "\nprivate_commit_mib=" << memory.PrivateUsage / (1024.0 * 1024.0)
@@ -1930,6 +2030,37 @@ private:
                << "\nshadows=" << opts_.render.shadowsEnabled << "\ntaa=" << opts_.render.taaEnabled
                << "\nscenarios=passed\n";
         return 0;
+    }
+
+    void verifyInvokerCenters() {
+        std::ofstream report(opts_.captures / "center-meshes.csv");
+        report << "invoker,attached,lod0,ground_lod,error_m,collision\n";
+        for (std::size_t i = 0; i < invokers_.size(); ++i) {
+            const Vec point = invokerLodSources_[i], up = unit(point);
+            Key owner;
+            const auto ground = meshRay(world_->chunks, point + up * 2, point - up * 2, nullptr, &owner);
+            const auto collision = world_->physics.ray(point + up * 2, point - up * 2);
+            const bool fine = world_->hasFinestLod(point);
+            const double error = ground.state == Hit::State::Contact ? length(ground.position - point) : -1;
+            report << i + 1 << ',' << controlling_ << ',' << fine << ',' << owner.level << ',' << error << ','
+                   << (collision.state == Hit::State::Contact) << '\n';
+            if (!fine || ground.state != Hit::State::Contact || owner.level != 0 || error > 0.03 ||
+                collision.state != Hit::State::Contact)
+                throw std::runtime_error("Invoker " + std::to_string(i + 1) + " did not publish actual LOD0 mesh and collision");
+        }
+        report.close();
+        for (int number : {8, 9, 12, 32, 64}) {
+            if (number > int(invokers_.size())) continue;
+            const Vec point = invokerLodSources_[std::size_t(number - 1)], up = unit(point);
+            auto view = camera();
+            view.eye = point + up * (2 * world_->voxelDensity() * world_->lod0Cells());
+            view.forward = up * -1;
+            view.right = frameAt(up)[0];
+            view.up = cross(view.right, view.forward);
+            view.settings.taaEnabled = view.settings.cloudsEnabled = view.settings.atmosphereEnabled = view.settings.shadowsEnabled = false;
+            view.wireframe = view.lodTint = true;
+            drawTerrain(view, {}, opts_.captures / ("fine-invoker-" + std::to_string(number) + ".bmp"));
+        }
     }
 
     int captureInvokerLoading() {
@@ -1969,7 +2100,7 @@ private:
                 const auto view = camera();
                 trackClipmapMotion(view.eye, dt);
                 requestTerrainUpdate(view.eye);
-                renderer_->draw(view, {});
+                drawTerrain(view, {});
                 if (milliseconds(targetStart) > 180000)
                     throw std::runtime_error("Following Invoker " + std::to_string(number) + " did not publish its clipmap within three minutes");
             }
@@ -1996,8 +2127,12 @@ private:
         for (;;) {
             if (const auto published = world_->pollUpdate([&] { return stagePreparedTerrain(true); })) {
                 applyTerrain(*published, false);
-                break;
+                bool fine = true;
+                for (Vec source : invokerLodSources_) fine &= world_->hasFinestLod(source);
+                if (!world_->streamingStatus().pending() && fine) break;
+                requestTerrainUpdate(camera().eye);
             }
+            drawTerrain(camera(), {});
             Sleep(1);
         }
         const double pendingPhase = invokers_.size() > 2 ? invokerRoutes_[2].phase() : 0;
@@ -2023,9 +2158,9 @@ private:
                 std::size_t count = 0, triangles = 0;
                 for (Key key : intersectingLeaves(layout, box)) {
                     const auto& chunk = *world_->chunks.at(key);
-                    if (chunk.lod != lod || chunk.mesh.empty()) continue;
+                    if (chunk.lod != lod || chunk.meshEmpty()) continue;
                     ++count;
-                    triangles += chunk.mesh.size();
+                    triangles += chunk.triangleCount();
                 }
                 report << i + 1 << ',' << lod << ',' << count << ',' << triangles << ','
                        << (leaf ? leaf->level : -1) << ','
@@ -2048,9 +2183,9 @@ private:
             view.settings.taaEnabled = false;
             view.lodTint = true;
             view.wireframe = false;
-            renderer_->draw(view, {}, opts_.captures / ("invoker-" + std::to_string(i + 1) + "-lod.bmp"));
+            drawTerrain(view, {}, opts_.captures / ("invoker-" + std::to_string(i + 1) + "-lod.bmp"));
             view.wireframe = true;
-            renderer_->draw(view, {}, opts_.captures / ("invoker-" + std::to_string(i + 1) + "-wire.bmp"));
+            drawTerrain(view, {}, opts_.captures / ("invoker-" + std::to_string(i + 1) + "-wire.bmp"));
         }
         return 0;
     }
@@ -2062,12 +2197,12 @@ private:
             if (number > int(invokers_.size())) continue;
             selectCaptureItem(CameraTarget, number);
             auto view = camera();
-            for (int frame = 0; frame < 4; ++frame) renderer_->draw(view, {});
+            for (int frame = 0; frame < 4; ++frame) drawTerrain(view, {});
             const auto stem = std::string(stage) + "-invoker-" + std::to_string(number);
-            renderer_->draw(view, {}, opts_.captures / (stem + "-actual.bmp"));
+            drawTerrain(view, {}, opts_.captures / (stem + "-actual.bmp"));
             auto actualWire = view;
             actualWire.lodTint = actualWire.wireframe = true;
-            renderer_->draw(actualWire, {}, opts_.captures / (stem + "-actual-wire.bmp"));
+            drawTerrain(actualWire, {}, opts_.captures / (stem + "-actual-wire.bmp"));
             const auto& ground = invokerGround_[selected_];
             report << number << ',' << invokers_.size() << ',' << name(planet_.preset()) << ','
                    << world_->hasFinestLod(invokerLodSources_[selected_]) << ',' << (ground.ready ? ground.owner.level : -1) << ','
@@ -2082,7 +2217,7 @@ private:
             view.sunDirection = unit(up + view.right * 0.4);
             view.settings.atmosphereEnabled = view.settings.cloudsEnabled = view.settings.shadowsEnabled = view.settings.taaEnabled = false;
             view.lodTint = view.wireframe = true;
-            renderer_->draw(view, {}, opts_.captures / (stem + "-wire.bmp"));
+            drawTerrain(view, {}, opts_.captures / (stem + "-wire.bmp"));
             report.flush();
         }
     }
@@ -2103,7 +2238,7 @@ private:
             if (!world_->hasFinestLod(target) ||
                 world_->physics.ray(target + direction * 300, target - direction * 300).state != Hit::State::Contact)
                 throw std::runtime_error("Remote Mars terrain did not publish fine collision coverage");
-            renderer_->draw(remote, {}, opts_.captures / ("grid-mars-remote-" + std::to_string(i + 1) + ".bmp"));
+            drawTerrain(remote, {}, opts_.captures / ("grid-mars-remote-" + std::to_string(i + 1) + ".bmp"));
         }
     }
 
@@ -2222,7 +2357,7 @@ private:
         driven = invokers_[1];
         if (!world_->hasFinestLod(invokerLodSources_[1])) throw std::runtime_error("Controlled Invoker did not drive terrain LOD");
         buildObjects();
-        renderer_->draw(camera(), objects_, opts_.captures / "invoker-control.bmp");
+        drawTerrain(camera(), objects_, opts_.captures / "invoker-control.bmp");
 
         if (!key(VK_ESCAPE, true) || controlling_ || !returning_[1] || length(invokers_[1] - driven) != 0)
             throw std::runtime_error("Detaching did not start the Invoker's return from its current position");
@@ -2530,6 +2665,7 @@ private:
     void updateFooter() {
         updateCameraInfo(camera());
         const auto counts = world_->lodCounts();
+        const auto streaming = world_->streamingStatus();
         int coarse = 0;
         for (int lod = 4; lod < lodCount; ++lod) coarse += counts[lod];
         std::size_t fineReady = 0;
@@ -2639,6 +2775,8 @@ private:
                 << L" m step | " << world_->lod0Cells() * world_->voxelDensity() << L" m side\r\n"
                 << L"Requested: " << lod0Cells_ << L" cells/edge | " << opts_.voxelDensity
                 << L" m step | " << lod0Cells_ * opts_.voxelDensity << L" m side";
+        lodInfo << L"\r\nFull ranges published " << streaming.fullRanges << L"/" << invokers_.size();
+        if (streaming.pending() || streaming.invokers != invokers_.size()) lodInfo << L" | Fine centers first, outer rings expanding";
         footerPages_[FooterLod] = lodInfo.str();
 
         std::wostringstream memoryInfo;
@@ -2944,6 +3082,8 @@ private:
     std::vector<VisibleBody> shapes_;
     std::vector<Vertex> objects_;
     std::map<Key, TerrainPage> terrainPages_;
+    std::set<Key> residentTerrainPages_;
+    Camera terrainBakeCamera_{};
     std::vector<PreparedTerrainPage> preparedTerrain_;
     std::size_t nextTerrainUpload_{};
     bool fullTerrainBuild_{};

@@ -648,7 +648,7 @@ Hit triangleRay(const Triangle& triangle, Vec from, Vec to) {
 Hit meshRay(const Chunks& chunks, Vec from, Vec to, Triangle* support, Key* owner) {
     Hit hit;
     forChunks(chunks, from, to, {}, [&](const Chunk& chunk) {
-        for (const auto& triangle : chunk.mesh) {
+        for (const auto& triangle : chunk.triangles()) {
             const auto candidate = triangleRay(triangle, from, to);
             if (candidate.state != Hit::State::Contact ||
                 (hit.state == Hit::State::Contact && candidate.fraction >= hit.fraction)) continue;
@@ -940,7 +940,7 @@ Physics::Physics(Method method, const Chunks& chunks) : impl_(std::make_unique<I
 Physics::~Physics() = default;
 
 Physics::Terrain Physics::prepareTerrain(const Chunk& chunk, Method method) {
-    if (method == Method::Mesh ? chunk.mesh.empty() : !chunk.surfaceBounds) return {};
+    if (method == Method::Mesh ? chunk.meshEmpty() : !chunk.surfaceBounds) return {};
     auto terrain = std::make_shared<PreparedTerrain>();
     auto& fixed = *terrain;
     btTransform transform;
@@ -948,14 +948,14 @@ Physics::Terrain Physics::prepareTerrain(const Chunk& chunk, Method method) {
     if (method == Method::Mesh) {
         fixed.triangles = std::make_unique<btTriangleMesh>();
         const Vec origin = chunk.box.center();
-        for (const auto& triangle : chunk.mesh) {
+        for (const auto& triangle : chunk.triangles()) {
             const auto& p = triangle.vertices;
             fixed.triangles->addTriangle(bullet(p[0] - origin), bullet(p[1] - origin), bullet(p[2] - origin), false);
         }
         auto bvh = std::make_unique<btBvhTriangleMeshShape>(fixed.triangles.get(), true);
         bvh->setMargin(btScalar(contactMargin));
         fixed.bytes = sizeof(btTriangleMesh) + sizeof(btBvhTriangleMeshShape)
-                    + chunk.mesh.size() * (3 * sizeof(btVector3) + 3 * sizeof(int))
+                    + chunk.triangleCount() * (3 * sizeof(btVector3) + 3 * sizeof(int))
                     + bvh->getOptimizedBvh()->calculateSerializeBufferSize();
         fixed.shape = std::move(bvh);
         transform.setOrigin(bullet(origin));

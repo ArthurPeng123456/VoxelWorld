@@ -11,6 +11,7 @@ namespace voxel {
 struct WorldStats {
     BuildStats build;
     double selectMs{}, updateMs{}, physicsLoadMs{};
+    double retireMs{}, buildMs{}, prepareMs{};
     std::size_t windowVisits{}, changedOwners{}, stagingBytes{};
     bool windowsChanged{};
 };
@@ -19,6 +20,14 @@ struct ClipmapForecast {
     std::vector<Vec> displacement;
     std::size_t primary{};
     std::vector<int> minimumLod; // Omitted sources request every level; coarse sources can refine later.
+    // Internal streaming plan: publish the full requested LOD0 footprint before
+    // expanding outer levels. Neither spacing nor the LOD0 range is reduced.
+    std::vector<bool> centerOnly;
+};
+
+struct TerrainStreamingStatus {
+    std::size_t invokers{}, centers{}, fullRanges{};
+    bool pending() const { return fullRanges < invokers; }
 };
 
 class Clipmap {
@@ -67,6 +76,8 @@ public:
     void setLod0Cells(std::uint32_t cells);
     std::uint32_t lod0Cells() const { return publishedLod0Cells_; }
     bool hasFinestLod(Vec point) const;
+    void setProgressiveStreaming(bool enabled) { progressiveStreaming_ = enabled; }
+    TerrainStreamingStatus streamingStatus() const;
     WorldStats update(const std::vector<Vec>& invokers, bool global, std::optional<Vec> camera = {}, ClipmapForecast forecast = {});
     bool updatePending() const { return building_.valid() || ready_.has_value(); }
     bool requestUpdate(const std::vector<Vec>& invokers, bool global, Vec camera, bool rolling = false,
@@ -80,15 +91,26 @@ public:
     Chunks chunks;
     Physics physics;
 private:
+    struct StreamingState {
+        // Camera is deliberately not stored here: its source index changes
+        // whenever the actor count changes.
+        std::vector<unsigned char> stages; // 0 queued, 1 center, 2 complete range
+        std::uint32_t cells{};
+        int densityShift{};
+    };
     struct Batch {
         Clock::time_point start;
         WorldStats stats;
         std::vector<Key> build, remove;
         Chunks staged;
         std::map<Key, Physics::Terrain> colliders;
+        StreamingState streaming;
     };
     Batch prepareUpdate(const std::vector<Vec>& sources, bool global, int densityShift,
-                        std::uint32_t lod0Cells, Clock::time_point start, bool rolling, const ClipmapForecast& forecast);
+                        std::uint32_t lod0Cells, Clock::time_point start, bool rolling, const ClipmapForecast& forecast,
+                        std::size_t invokerCount);
+    StreamingState streamingPlan(ClipmapForecast& forecast, std::size_t invokerCount,
+                                 bool global, int densityShift, std::uint32_t cells) const;
     Batch planUpdate(const std::vector<Vec>& sources, bool global, int densityShift,
                      std::uint32_t lod0Cells, Clock::time_point start, bool rolling, const ClipmapForecast& forecast);
     void build(Batch& batch, const Layout& layout);
@@ -105,6 +127,9 @@ private:
     std::size_t fieldBytes_{}, meshBytes_{};
     std::uint64_t terrainRevision_{};
     bool recoverPlan_{};
+    bool progressiveStreaming_{};
+    double lastUpdateMs_{};
+    StreamingState streaming_;
     Clipmap clipmap_;
     std::vector<ClipmapWindow> publishedWindows_;
     TerrainPreparation prepareTerrain_;

@@ -1300,6 +1300,7 @@ struct Dx12Renderer::Impl {
     std::map<Key, TerrainPage> terrainPages;
     std::map<Key, TerrainPage> stagedTerrainPages;
     bool terrainCopiesPending{};
+    bool pagedTerrain{true};
     ComPtr<ID3D12Resource> motion;
     std::array<ComPtr<ID3D12Resource>, 2> taaColor, taaDepth, cloudColor, cloudMetadata;
     ComPtr<ID3D12PipelineState> cloudResolvePipeline, temporalPipeline;
@@ -1315,16 +1316,20 @@ Dx12Renderer::Dx12Renderer(HWND target, bool forceWarp, bool debug) : impl_(std:
 Dx12Renderer::~Dx12Renderer() = default;
 void Dx12Renderer::setTerrain(const std::vector<Vertex>& terrain) {
     clearTerrain();
+    impl_->pagedTerrain = false;
     impl_->upload(impl_->terrain, terrain);
 }
+bool Dx12Renderer::usingTerrainPages() const { return impl_->pagedTerrain; }
 void Dx12Renderer::clearTerrain() {
     impl_->resetHistory();
     impl_->terrainPages.clear();
     impl_->stagedTerrainPages.clear();
     impl_->terrainCopiesPending = false;
+    impl_->pagedTerrain = true;
     impl_->terrain = {};
 }
 void Dx12Renderer::stageTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices) {
+    impl_->pagedTerrain = true;
     auto& entry = impl_->stagedTerrainPages[page];
     impl_->upload(entry.staging, vertices);
     entry.bounds = bounds;
@@ -1332,6 +1337,15 @@ void Dx12Renderer::stageTerrainPage(Key page, Box bounds, const std::vector<GpuV
     impl_->terrainCopiesPending |= entry.dirty;
 }
 bool Dx12Renderer::terrainUploadsReady() const { return !impl_->terrainCopiesPending; }
+void Dx12Renderer::setResidentTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices) {
+    impl_->terrainPages.erase(page);
+    if (vertices.empty()) return;
+    auto& entry = impl_->terrainPages[page];
+    impl_->upload(entry.staging, vertices);
+    entry.bounds = bounds;
+    entry.dirty = true;
+    impl_->terrainCopiesPending = true;
+}
 void Dx12Renderer::publishTerrainPages() {
     auto& staged = impl_->stagedTerrainPages;
     while (!staged.empty()) {

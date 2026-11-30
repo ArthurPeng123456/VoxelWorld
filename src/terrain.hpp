@@ -148,7 +148,7 @@ private:
     struct Impact { Vec axis, along; double width, depth, rim, peak; };
     template<bool withGradient> double sampleElevation(Vec direction, Vec& gradient) const;
     template<bool withGradient> double sampleGeology(Vec direction, Vec& gradient, double* craterMaterial, double spacing) const;
-    template<bool withGradient> double geologyNoise(Vec p, Vec& gradient) const;
+    template<bool withGradient> double geologyNoise(Vec p, Vec& gradient, unsigned layer) const;
     void buildGeology(std::uint64_t seed);
     TerrainPreset preset_;
     std::vector<Crater> craters_;
@@ -158,6 +158,7 @@ private:
     std::vector<unsigned> impactOffsets_, impactIndices_;
     std::vector<float> noise_;
     std::uint32_t craterSeed_{};
+    std::uint64_t geologyGeneration_{};
 };
 
 
@@ -186,6 +187,7 @@ struct Cell {
 
 struct Triangle { std::array<Vec, 3> vertices; };
 struct CellRow { std::uint32_t surface{}, solid{}; };
+struct InteriorMeshSpan { std::uint32_t row{}, first{}, count{}; };
 struct Chunk {
     Key key;
     int lod;
@@ -194,12 +196,42 @@ struct Chunk {
     double spacing;
     std::array<int, 27> neighborhood;
     std::unique_ptr<Storage> field;
+    // Mutable construction buffer; published geometry is read through
+    // triangles()/triangleAt(), which also support lossless indexed storage.
     std::vector<Triangle> mesh;
     std::optional<Box> surfaceBounds;
     std::vector<CellRow> rows;
     std::size_t fieldBytes{};
     double certifiedDistance{};
     std::uint64_t revision{}; // Published geometry generation for cached ground queries.
+    std::vector<InteriorMeshSpan> interiorMesh{};
+    bool interiorMeshValid{};
+    std::vector<Vec> meshVertices{};
+    std::vector<std::array<std::uint32_t, 3>> meshIndices{};
+    std::size_t triangleCount() const { return meshIndices.empty() ? mesh.size() : meshIndices.size(); }
+    bool meshEmpty() const { return triangleCount() == 0; }
+    Triangle triangleAt(std::size_t i) const {
+        if (meshIndices.empty()) return mesh[i];
+        const auto& index = meshIndices[i];
+        return {{meshVertices[index[0]], meshVertices[index[1]], meshVertices[index[2]]}};
+    }
+    struct TriangleRange {
+        const Chunk* chunk;
+        struct Iterator {
+            const Chunk* chunk; std::size_t index;
+            Triangle operator*() const { return chunk->triangleAt(index); }
+            Iterator& operator++() { ++index; return *this; }
+            bool operator!=(const Iterator& other) const { return chunk != other.chunk || index != other.index; }
+        };
+        Iterator begin() const { return {chunk, 0}; }
+        Iterator end() const { return {chunk, chunk->triangleCount()}; }
+    };
+    TriangleRange triangles() const { return {this}; }
+    std::size_t meshMemoryBytes() const {
+        return mesh.capacity() * sizeof(Triangle) + meshVertices.capacity() * sizeof(Vec)
+            + meshIndices.capacity() * sizeof(std::array<std::uint32_t, 3>);
+    }
+    void indexMesh();
     const CellRow& row(int y, int z) const { return rows[rows.size() == 1 ? 0 : std::size_t(z) * cells + y]; }
     Cell cell(Key index) const;
     Cell cellAt(Vec p) const;
@@ -209,6 +241,7 @@ struct Chunk {
 struct BuildStats {
     double sampleMs{}, storageMs{}, meshMs{};
     int built{}, removed{};
+    std::size_t reusedTriangles{};
 };
 
 using Layout = std::map<Key, int>;
@@ -229,8 +262,12 @@ std::optional<Key> leafAt(const Layout& layout, Vec point);
 std::vector<Key> intersectingLeaves(const Layout& layout, Box box);
 Layout selectChunks(const std::vector<Vec>& invokers, bool global, int densityShift = 0);
 std::array<int, 27> neighborhood(const Layout& layout, Key key);
+std::uint64_t newTerrainSamplingEpoch();
+// A nonzero epoch may only be shared with the same immutable planet, layout
+// and density. Zero gives an isolated cache generation for standalone builds.
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
-                                  Method method, bool morton, BuildStats& stats, const Chunk* previous = nullptr);
-void meshChunk(Chunk& chunk, bool indexField = true);
+                                  Method method, bool morton, BuildStats& stats, const Chunk* previous = nullptr,
+                                  std::uint64_t samplingEpoch = 0);
+void meshChunk(Chunk& chunk, bool indexField = true, const Chunk* previous = nullptr);
 
 }  // namespace voxel

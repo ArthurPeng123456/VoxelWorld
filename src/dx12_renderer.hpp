@@ -61,8 +61,12 @@ public:
     Dx12Renderer(HWND window, bool forceWarp, bool debug = false);
     ~Dx12Renderer();
     void setTerrain(const std::vector<Vertex>& terrain);
+    bool usingTerrainPages() const;
     void clearTerrain();
     void stageTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices);
+    // Recreate a visible page from the already published CPU generation. This
+    // must not publish any pending replacement terrain/collision generation.
+    void setResidentTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices);
     bool terrainUploadsReady() const;
     void publishTerrainPages();
     void setClipmapLines(const std::vector<Vertex>& lines);

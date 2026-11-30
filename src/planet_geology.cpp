@@ -1,17 +1,23 @@
 #include "terrain.hpp"
+#include <atomic>
 
 namespace voxel {
 namespace {
 
 constexpr int cells = 32;
 constexpr int cellCount = cells * cells * cells;
+// Impact candidate bins are independent of the periodic noise lattice. A
+// 32-cell direction grid made every sample test many unrelated small craters.
+constexpr int impactCells = 128;
+constexpr int impactCellCount = impactCells * impactCells * impactCells;
 constexpr double ejectaReach = 1.55;
 constexpr double shieldReach = 3.25;
 
 int gridIndex(int x, int y, int z) { return (z * cells + y) * cells + x; }
 int directionCell(double coordinate) {
-    return std::clamp(int((coordinate + 1) * (cells / 2)), 0, cells - 1);
+    return std::clamp(int((coordinate + 1) * (impactCells / 2)), 0, impactCells - 1);
 }
+int impactIndex(int x, int y, int z) { return (z * impactCells + y) * impactCells + x; }
 
 template<bool withGradient>
 double ramp(double lower, double upper, double value, double& slope) {
@@ -39,6 +45,13 @@ Vec unrotateCraterGradient(Vec p) {
 template<bool withGradient, std::size_t n>
 double craterTiles(Vec direction, const std::array<int, n>& resolutions, std::uint32_t seed,
                    Vec& gradient, double* material, double spacing) {
+    struct Tile {
+        int column{}, row{}, resolution{};
+        std::uint32_t seed{};
+        double radius{}, supportSquared{}, centerX{}, centerY{}, age{}, radiusScale{}, depthScale{}, rimScale{};
+        bool valid{}, present{};
+    };
+    static thread_local std::array<Tile, n> tiles{};
     const Vec magnitude = abs(direction);
     int faceAxis = magnitude.x >= magnitude.y ? 0 : 1;
     if (magnitude.z > magnitude[faceAxis]) faceAxis = 2;
@@ -48,30 +61,38 @@ double craterTiles(Vec direction, const std::array<int, n>& resolutions, std::ui
     const double faceSign = direction[faceAxis] < 0 ? -1.0 : 1.0;
     const auto faceSeed = seed ^ (std::uint32_t(faceAxis * 2 + (faceSign < 0)) * 0x94d049bbU);
     double height = 0;
-    for (const int resolution : resolutions) {
+    for (std::size_t layer = 0; layer < n; ++layer) {
+        const int resolution = resolutions[layer];
         const double scale = 0.5 * resolution;
         const double x = std::clamp((faceU + 1) * scale, 0.0, double(resolution));
         const double y = std::clamp((faceV + 1) * scale, 0.0, double(resolution));
         const int column = std::min(int(x), resolution - 1), row = std::min(int(y), resolution - 1);
-        const auto key = std::uint32_t(column) * 0x9e3779b9U ^ std::uint32_t(row) * 0x85ebca77U;
-        const auto h = craterHash(key ^ faceSeed ^ (std::uint32_t(resolution) * 0xc2b2ae3dU));
-        if (h % 13 < 2) continue;
-        const double size = double(h & 255) / 255;
-        const double radius = 0.145 + 0.225 * size * size;
-        const double support = 1.28 * radius;
-        const double freeWidth = 1 - 2 * support;
-        const double dx = x - column - (support + freeWidth * (double((h >> 8) & 255) / 255));
-        const double dy = y - row - (support + freeWidth * (double((h >> 16) & 255) / 255));
+        auto& tile = tiles[layer];
+        if (!tile.valid || tile.seed != faceSeed || tile.column != column || tile.row != row || tile.resolution != resolution) {
+            const auto key = std::uint32_t(column) * 0x9e3779b9U ^ std::uint32_t(row) * 0x85ebca77U;
+            const auto h = craterHash(key ^ faceSeed ^ (std::uint32_t(resolution) * 0xc2b2ae3dU));
+            const double size = double(h & 255) / 255;
+            const double radius = 0.145 + 0.225 * size * size;
+            const double support = 1.28 * radius, freeWidth = 1 - 2 * support;
+            const double age = double(h >> 24) / 255;
+            tile = {column, row, resolution, faceSeed, radius, support * support,
+                support + freeWidth * (double((h >> 8) & 255) / 255),
+                support + freeWidth * (double((h >> 16) & 255) / 255), age,
+                radius * planetRadius / scale, 0.065 + 0.085 * age, 0.018 + 0.024 * age, true, h % 13 >= 2};
+        }
+        if (!tile.present) continue;
+        const double radius = tile.radius;
+        const double dx = x - column - tile.centerX, dy = y - row - tile.centerY;
         const double d2 = dx * dx + dy * dy;
-        if (d2 >= support * support) continue;
+        if (d2 >= tile.supportSquared) continue;
 
         // Each crater's rim fits entirely inside its tile. This also gives the
         // faces of the cube a continuous, zero-height boundary for this layer.
         const double r = std::sqrt(d2) / radius;
-        const double radiusMeters = radius * planetRadius / scale * (0.55 + 0.45 * magnitude[faceAxis]);
-        const double age = double(h >> 24) / 255;
-        const double depth = std::min(128.0, radiusMeters * (0.065 + 0.085 * age));
-        const double rim = std::min(53.0, radiusMeters * (0.018 + 0.024 * age));
+        const double radiusMeters = tile.radiusScale * (0.55 + 0.45 * magnitude[faceAxis]);
+        const double age = tile.age;
+        const double depth = std::min(128.0, radiusMeters * tile.depthScale);
+        const double rim = std::min(53.0, radiusMeters * tile.rimScale);
         double bowlSlope{}, wallSlope{};
         const double bowl = 1 - ramp<withGradient>(0.18, 1.0, r, bowlSlope);
         const double wall = 1 - ramp<withGradient>(0.02, 0.28, std::abs(r - 1), wallSlope);
@@ -90,8 +111,8 @@ double craterTiles(Vec direction, const std::array<int, n>& resolutions, std::ui
                            (r * radius * radius);
             gradient[u] += visibility * dx * strength;
             gradient[v] += visibility * dy * strength;
-            const double depthSlope = depth < 128 ? 0.45 * (radius * planetRadius / scale) * (0.065 + 0.085 * age) : 0;
-            const double rimSlope = rim < 53 ? 0.45 * (radius * planetRadius / scale) * (0.018 + 0.024 * age) : 0;
+            const double depthSlope = depth < 128 ? 0.45 * tile.radiusScale * tile.depthScale : 0;
+            const double rimSlope = rim < 53 ? 0.45 * tile.radiusScale * tile.rimScale : 0;
             gradient[faceAxis] += visibility * faceSign *
                                   (rimSlope * wall - depthSlope * bowl - (dx * faceU + dy * faceV) * strength);
         }
@@ -102,6 +123,8 @@ double craterTiles(Vec direction, const std::array<int, n>& resolutions, std::ui
 }  // namespace
 
 void Planet::buildGeology(std::uint64_t seed) {
+    static std::atomic<std::uint64_t> generation{0};
+    geologyGeneration_ = generation.fetch_add(1, std::memory_order_relaxed) + 1;
     auto random = [&seed] {
         seed += 0x9e3779b97f4a7c15ULL;
         auto value = seed;
@@ -183,7 +206,7 @@ void Planet::buildGeology(std::uint64_t seed) {
         }
     }
 
-    std::vector<std::vector<unsigned>> buckets(cellCount);
+    std::vector<std::vector<unsigned>> buckets(impactCellCount);
     for (unsigned i = 0; i < impacts_.size(); ++i) {
         const auto& impact = impacts_[i];
         const double support = !mars && impact.rim >= 45 ? shieldReach : ejectaReach;
@@ -192,9 +215,9 @@ void Planet::buildGeology(std::uint64_t seed) {
         for (int z = directionCell(lo.z); z <= directionCell(hi.z); ++z)
             for (int y = directionCell(lo.y); y <= directionCell(hi.y); ++y)
                 for (int x = directionCell(lo.x); x <= directionCell(hi.x); ++x)
-                    buckets[gridIndex(x, y, z)].push_back(i);
+                    buckets[impactIndex(x, y, z)].push_back(i);
     }
-    impactOffsets_.reserve(cellCount + 1);
+    impactOffsets_.reserve(impactCellCount + 1);
     for (const auto& bucket : buckets) {
         impactOffsets_.push_back(unsigned(impactIndices_.size()));
         impactIndices_.insert(impactIndices_.end(), bucket.begin(), bucket.end());
@@ -205,7 +228,7 @@ void Planet::buildGeology(std::uint64_t seed) {
 }
 
 template<bool withGradient>
-double Planet::geologyNoise(Vec p, Vec& gradient) const {
+double Planet::geologyNoise(Vec p, Vec& gradient, unsigned layer) const {
     const Vec origin{std::floor(p.x), std::floor(p.y), std::floor(p.z)};
     const Vec fraction = p - origin;
     const Vec t{fraction.x * fraction.x * (3 - 2 * fraction.x),
@@ -216,8 +239,16 @@ double Planet::geologyNoise(Vec p, Vec& gradient) const {
                                        (int(origin.y) + dy) & (cells - 1),
                                        (int(origin.z) + dz) & (cells - 1))]);
     };
-    const double a = at(0, 0, 0), b = at(1, 0, 0), c = at(0, 1, 0), d = at(1, 1, 0);
-    const double e = at(0, 0, 1), f = at(1, 0, 1), g = at(0, 1, 1), h = at(1, 1, 1);
+    struct Lattice { std::uint64_t generation{}; Vec origin; std::array<double, 8> values; };
+    static thread_local std::array<Lattice, 6> lattices{};
+    auto& lattice = lattices[layer];
+    if (lattice.generation != geologyGeneration_ || lattice.origin.x != origin.x ||
+        lattice.origin.y != origin.y || lattice.origin.z != origin.z) {
+        lattice = {geologyGeneration_, origin, {at(0,0,0), at(1,0,0), at(0,1,0), at(1,1,0),
+                                             at(0,0,1), at(1,0,1), at(0,1,1), at(1,1,1)}};
+    }
+    const auto& values = lattice.values;
+    const double a=values[0], b=values[1], c=values[2], d=values[3], e=values[4], f=values[5], g=values[6], h=values[7];
     const auto mix = [](double a, double b, double t) { return a + (b - a) * t; };
     const double x00 = mix(a, b, t.x), x10 = mix(c, d, t.x);
     const double x01 = mix(e, f, t.x), x11 = mix(g, h, t.x);
@@ -234,15 +265,15 @@ double Planet::geologyNoise(Vec p, Vec& gradient) const {
 
 template<bool withGradient>
 double Planet::sampleGeology(Vec d, Vec& gradient, double* craterMaterial, double spacing) const {
-    const auto layer = [&](double frequency, Vec offset, double amplitude) {
+    const auto layer = [&](unsigned index, double frequency, Vec offset, double amplitude) {
         Vec slope;
-        const double value = geologyNoise<withGradient>(d * frequency + offset, slope);
+        const double value = geologyNoise<withGradient>(d * frequency + offset, slope, index);
         if constexpr (withGradient) gradient = gradient + slope * (frequency * amplitude);
         return value * amplitude;
     };
-    const auto ridge = [&](double frequency, Vec offset, double amplitude) {
+    const auto ridge = [&](unsigned index, double frequency, Vec offset, double amplitude) {
         Vec slope;
-        const double value = geologyNoise<withGradient>(d * frequency + offset, slope);
+        const double value = geologyNoise<withGradient>(d * frequency + offset, slope, index);
         const double crest = 1 - std::abs(value);
         if constexpr (withGradient) {
             const double sign = value > 0 ? -1 : value < 0 ? 1 : 0;
@@ -253,9 +284,9 @@ double Planet::sampleGeology(Vec d, Vec& gradient, double* craterMaterial, doubl
     const bool mars = preset_ == TerrainPreset::Mars;
     double relief;
     if (mars) {
-        relief = layer(11.5, {13, 56, 3}, 1250) + layer(47, {61, 15, 27}, 610)
-               + layer(planetRadius / 9500, {7, 9, 20}, 200) + layer(planetRadius / 1500, {49, 19, 72}, 95)
-               + layer(planetRadius / 310, {86, 19, 52}, 32);
+        relief = layer(0, 11.5, {13, 56, 3}, 1250) + layer(1, 47, {61, 15, 27}, 610)
+               + layer(2, planetRadius / 9500, {7, 9, 20}, 200) + layer(3, planetRadius / 1500, {49, 19, 72}, 95)
+               + layer(4, planetRadius / 310, {86, 19, 52}, 32);
         constexpr std::array first{337, 5381, 55291};
         constexpr std::array second{1627, 17123};
         Vec rotatedSlope;
@@ -263,14 +294,14 @@ double Planet::sampleGeology(Vec d, Vec& gradient, double* craterMaterial, doubl
         relief += craterTiles<withGradient>(rotateCraterGrid(d), second, craterSeed_, rotatedSlope, craterMaterial, spacing);
         if constexpr (withGradient) gradient = gradient + unrotateCraterGradient(rotatedSlope);
     } else {
-        relief = layer(12, {17, 20, 31}, 860) + ridge(38, {59, 10, 4}, 2250)
-               + ridge(planetRadius / 12800, {16, 40, 57}, 610) + ridge(planetRadius / 2950, {42, 13, 93}, -310)
-               + ridge(planetRadius / 1320, {93, 19, 57}, -235) + layer(planetRadius / 330, {24, 28, 75}, 55);
+        relief = layer(0, 12, {17, 20, 31}, 860) + ridge(1, 38, {59, 10, 4}, 2250)
+               + ridge(2, planetRadius / 12800, {16, 40, 57}, 610) + ridge(3, planetRadius / 2950, {42, 13, 93}, -310)
+               + ridge(4, planetRadius / 1320, {93, 19, 57}, -235) + layer(5, planetRadius / 330, {24, 28, 75}, 55);
     }
 
     double deepest = 0, highest = 0, basinMaterial = 0;
     Vec bowlSlope, rimSlope;
-    const int bucket = gridIndex(directionCell(d.x), directionCell(d.y), directionCell(d.z));
+    const int bucket = impactIndex(directionCell(d.x), directionCell(d.y), directionCell(d.z));
     for (unsigned i = impactOffsets_[bucket]; i < impactOffsets_[bucket + 1]; ++i) {
         const auto& impact = impacts_[impactIndices_[i]];
         const double transverse = dot(d, impact.along);
