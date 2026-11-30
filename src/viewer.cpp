@@ -358,6 +358,56 @@ void appendShapeLines(std::vector<Vertex>& lines, const Shape& shape, Vec center
     }
 }
 
+// Minimal stroke font: 7-segment digits plus '-' and '.', which is everything a
+// coordinate label needs. Glyphs are laid out in the camera plane at the anchor,
+// so the numbers stay readable from any viewing angle.
+void appendStrokeText(std::vector<Vertex>& lines, Vec anchor, const std::wstring& text, double height,
+                      Vec right, Vec up, std::uint32_t material) {
+    const double width = height * 0.55;
+    const double advance = width + height * 0.26;
+    const double h2 = height * 0.5;
+    const auto cell = [&](double x, double y) { return anchor + right * x + up * y; };
+    double x = 0;
+    for (const wchar_t c : text) {
+        if (c == L' ') { x += advance * 0.7; continue; }
+        if (c == L'.') {
+            appendLine(lines, cell(x, 0), cell(x + width * 0.3, height * 0.06), material);
+            x += advance * 0.45;
+            continue;
+        }
+        int mask = 0;  // 1:A top, 2:B upper-right, 4:C lower-right, 8:D bottom,
+                       // 16:E lower-left, 32:F upper-left, 64:G middle
+        switch (c) {
+            case L'0': mask = 63; break;
+            case L'1': mask = 6; break;
+            case L'2': mask = 91; break;
+            case L'3': mask = 79; break;
+            case L'4': mask = 102; break;
+            case L'5': mask = 109; break;
+            case L'6': mask = 125; break;
+            case L'7': mask = 7; break;
+            case L'8': mask = 127; break;
+            case L'9': mask = 111; break;
+            case L'-': mask = 64; break;
+            default: x += advance * 0.4; continue;
+        }
+        if (mask & 1) appendLine(lines, cell(x, height), cell(x + width, height), material);
+        if (mask & 2) appendLine(lines, cell(x + width, height), cell(x + width, h2), material);
+        if (mask & 4) appendLine(lines, cell(x + width, h2), cell(x + width, 0), material);
+        if (mask & 8) appendLine(lines, cell(x, 0), cell(x + width, 0), material);
+        if (mask & 16) appendLine(lines, cell(x, h2), cell(x, 0), material);
+        if (mask & 32) appendLine(lines, cell(x, height), cell(x, h2), material);
+        if (mask & 64) appendLine(lines, cell(x, h2), cell(x + width, h2), material);
+        x += advance;
+    }
+}
+
+void appendNumberLabel(std::vector<Vertex>& lines, Vec point, const std::wstring& text, double height, Vec right,
+                       Vec up, std::uint32_t material) {
+    const double width = double(text.size()) * height * 0.81;
+    appendStrokeText(lines, point - right * (width * 0.5) + up * height * 0.35, text, height, right, up, material);
+}
+
 Vec moveOnPlanet(const Planet& planet, Vec position, Vec tangent, double meters) {
     const double angle = meters / length(position);
     return planet.surface(unit(unit(position) * std::cos(angle) + tangent * std::sin(angle)));
@@ -1027,52 +1077,47 @@ private:
                 if (contact) appendLine(lines, point, point + query.hit.normal * (size * 3), color({0.3, 1, 0.35}, 255));
             }
         }
-        if (sweepComparison_) appendSweepOverlay(lines, *sweepComparison_);
+        if (sweepComparison_) appendSweepOverlay(lines, *sweepComparison_, camera());
         renderer_->setClipmapLines(lines);
     }
 
-    // Sweep test overlay: for every cast of the comparison the start pose is drawn
-    // in cyan and the end pose in orange; the two reported contact points carry
-    // their own backend colour and are joined by a bright gap segment whose length
-    // is exactly the distance shown in the footer/CSV.
-    void appendSweepOverlay(std::vector<Vertex>& lines, const SweepComparison& comparison) const {
-        const auto startTint = color({0.15, 0.72, 1.0}, 255);
-        const auto endTint = color({1.0, 0.62, 0.10}, 255);
-        const auto meshTint = color({1.0, 0.16, 0.16}, 255);
-        const auto fieldTint = color({0.92, 0.20, 1.0}, 255);
-        const auto pathTint = color({0.42, 0.48, 0.56}, 255);
-        const auto gapTint = color({0.85, 1.0, 0.30}, 255);
-        const int sides = 12;  // coarse circles keep 1008 casts × 2 poses affordable
-        const double marker = std::max(0.6, 0.8 * comparison.density);
-        for (const SweepCastSample& cast : comparison.casts) {
-            appendShapeLines(lines, cast.shape, cast.from, startTint, sides);
-            appendShapeLines(lines, cast.shape, cast.to, endTint, sides);
-            appendLine(lines, cast.from, cast.to, pathTint);
-            if (cast.mesh.state == Hit::State::Contact)
-                appendContactMarker(lines, cast.mesh.position, marker, meshTint, cast.mesh.normal);
-            if (cast.field.state == Hit::State::Contact)
-                appendContactMarker(lines, cast.field.position, marker, fieldTint, {});
-            if (cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact)
-                appendLine(lines, cast.mesh.position, cast.field.position, gapTint);
+    // Sweep test overlay: exactly one cast is shown at a time. The start pose is a
+    // muted steel shape, the mesh answer is orange and the active backend's answer
+    // is cyan - each as a shape at its reported contact plus a floating world
+    // coordinate label, which is how this mode is read in practice.
+    void appendSweepOverlay(std::vector<Vertex>& lines, const SweepComparison& comparison,
+                            const Camera& view) const {
+        if (sweepRanked_.empty()) return;
+        const SweepCastSample& cast = comparison.casts[focusedSweepCast()];
+        const int sides = 24;
+        const double marker = std::max(1.0, 1.4 * comparison.density);
+        const auto startTint = color({0.42, 0.50, 0.66}, 255);
+        const auto meshTint = color({1.0, 0.55, 0.12}, 255);
+        const auto fieldTint = color({0.15, 0.85, 1.0}, 255);
+        const Vec right = unit(view.right), up = unit(view.up);
+        appendLine(lines, cast.from, cast.to, color({0.88, 0.90, 0.95}, 255));
+        appendShapeLines(lines, cast.shape, cast.from, startTint, sides);
+        appendContactMarker(lines, cast.from, marker, startTint, {});
+        const double labelHeight = std::max(0.6, 0.030 * length(cast.to - cast.from));
+        std::wostringstream text;
+        text << std::fixed << std::setprecision(0);
+        if (cast.mesh.state == Hit::State::Contact) {
+            appendShapeLines(lines, cast.shape, cast.mesh.position, meshTint, sides);
+            appendContactMarker(lines, cast.mesh.position, marker, meshTint, cast.mesh.normal);
+            text.str(L"");
+            text << cast.mesh.position.x << L" " << cast.mesh.position.y << L" " << cast.mesh.position.z;
+            appendNumberLabel(lines, cast.mesh.position, text.str(), labelHeight, right, up, meshTint);
         }
-        // The focused cast is redrawn brighter and larger, together with its two
-        // contact poses, so the start pose, the end pose and the shape at both
-        // reported contacts are all visible around the selected gap.
-        if (!sweepRanked_.empty()) {
-            const SweepCastSample& cast = comparison.casts[focusedSweepCast()];
-            appendShapeLines(lines, cast.shape, cast.from, color({0.1, 1.0, 1.0}, 255), 24);
-            appendShapeLines(lines, cast.shape, cast.to, color({1.0, 0.92, 0.15}, 255), 24);
-            if (cast.mesh.state == Hit::State::Contact)
-                appendShapeLines(lines, cast.shape, cast.mesh.position, color({1.0, 0.1, 0.1}, 255), 24);
-            if (cast.field.state == Hit::State::Contact)
-                appendShapeLines(lines, cast.shape, cast.field.position, color({1.0, 0.1, 1.0}, 255), 24);
-            if (cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact) {
-                const Vec midpoint = (cast.mesh.position + cast.field.position) * 0.5;
-                appendContactMarker(lines, midpoint, std::max(1.2, 2.0 * comparison.density),
-                                    color({0.1, 1.0, 0.4}, 255), {});
-                appendLine(lines, cast.mesh.position, cast.field.position, color({1.0, 1.0, 1.0}, 255));
-            }
+        if (cast.field.state == Hit::State::Contact) {
+            appendShapeLines(lines, cast.shape, cast.field.position, fieldTint, sides);
+            appendContactMarker(lines, cast.field.position, marker, fieldTint, cast.field.normal);
+            text.str(L"");
+            text << cast.field.position.x << L" " << cast.field.position.y << L" " << cast.field.position.z;
+            appendNumberLabel(lines, cast.field.position + up * (labelHeight * 2.4), text.str(), labelHeight, right,
+                              up, fieldTint);
         }
+        if (cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact)
+            appendLine(lines, cast.mesh.position, cast.field.position, color({1.0, 0.90, 0.20}, 255));
     }
 
     static void appendContactMarker(std::vector<Vertex>& lines, Vec point, double size, std::uint32_t material,
@@ -1144,22 +1189,42 @@ private:
         updateFooter();
     }
 
+    static const wchar_t* sweepStateText(Hit::State state) {
+        return state == Hit::State::Contact ? L"hit"
+               : state == Hit::State::Unresolved ? L"unresolved" : L"miss";
+    }
+
+    // Where the backend's contact sits against the mesh surface: EA stopped short
+    // and floats above, PT pushed through, OK agrees within the slack.
+    static const wchar_t* sweepVerdict(const SweepCastSample& cast, double tolerance) {
+        if (cast.mesh.state != Hit::State::Contact || cast.field.state != Hit::State::Contact) return L"--";
+        const double normal = length(cast.mesh.normal);
+        if (normal < 1e-9) return L"OK";
+        const double gap = dot(cast.field.position - cast.mesh.position, cast.mesh.normal / normal);
+        if (std::abs(gap) <= tolerance) return L"OK";
+        return gap > 0 ? L"EA" : L"PT";
+    }
+
     // Pairs of casts are ranked by the distance between the two reported contact
-    // points, largest first; the arrow keys walk down that list.
+    // points, largest first; the arrow keys walk down that list. Unpaired casts
+    // (mismatch / unresolved) land at the tail so browsing covers every result.
     void rankSweepCasts() {
         sweepRanked_.clear();
         sweepFocus_ = 0;
         if (!sweepComparison_) return;
         const auto& casts = sweepComparison_->casts;
+        std::vector<std::size_t> paired, rest;
         for (std::size_t i = 0; i < casts.size(); ++i) {
             const auto& cast = casts[i];
-            if (cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact)
-                sweepRanked_.push_back(i);
+            (cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact ? paired : rest)
+                .push_back(i);
         }
-        std::sort(sweepRanked_.begin(), sweepRanked_.end(), [&](std::size_t a, std::size_t b) {
+        std::sort(paired.begin(), paired.end(), [&](std::size_t a, std::size_t b) {
             return length(casts[a].field.position - casts[a].mesh.position) >
                    length(casts[b].field.position - casts[b].mesh.position);
         });
+        sweepRanked_ = paired;
+        sweepRanked_.insert(sweepRanked_.end(), rest.begin(), rest.end());
     }
 
     std::size_t focusedSweepCast() const {
@@ -2528,7 +2593,11 @@ private:
         if (command >= Mesh && command <= Vdb) {
             if (method_ != command - Mesh) {
                 method_ = command - Mesh;
+                // Switching backend invalidates the old answer set: rerun the sweep
+                // against the newly selected field once the world is rebuilt.
+                const bool revalidate = sweepComparison_ || sweepJob_;
                 rebuild();
+                if (revalidate) startSweepTest();
             }
         } else if (command == Density) {
             const auto selected = SendMessageW(combo(Density), CB_GETCURSEL, 0, 0);
@@ -2700,6 +2769,94 @@ private:
         for (auto button : buttons_) InvalidateRect(button, nullptr, TRUE);
     }
 
+    // Three-line readout in the shape of the reference sweep UI: the pass header
+    // with the inspected cast, the geometry of that cast (start, mesh answer,
+    // backend answer), and the aggregate verdict over every cast.
+    void buildSweepInfo() {
+        sweepHead_.clear();
+        sweepStart_.clear();
+        sweepMesh_.clear();
+        sweepField_.clear();
+        sweepTail_.clear();
+        sweepTotals_.clear();
+        if (!sweepComparison_) return;
+        const auto& sweep = *sweepComparison_;
+        const auto& casts = sweep.casts;
+        const double tol = 0.75 * sweep.density;
+        double maxToi = 0, sumToi = 0;
+        int toiCount = 0, early = 0, penetrating = 0, exact = 0, init = 0;
+        for (const auto& cast : casts) {
+            if (cast.mesh.initial || cast.field.initial) ++init;
+            if (cast.mesh.state != Hit::State::Contact || cast.field.state != Hit::State::Contact) continue;
+            const double toi = std::abs(cast.mesh.fraction - cast.field.fraction) * length(cast.to - cast.from);
+            maxToi = std::max(maxToi, toi);
+            sumToi += toi;
+            ++toiCount;
+            const auto verdict = sweepVerdict(cast, tol);
+            if (verdict[0] == L'E') ++early;
+            else if (verdict[0] == L'P') ++penetrating;
+            else ++exact;
+        }
+        const double meanToi = toiCount ? sumToi / toiCount : 0.0;
+
+        std::wostringstream head;
+        head << methodLabels[int(sweep.other)] << L" vs mesh   |   " << sweep.frames << L" frames x "
+             << sweep.invokers * sweep.shapesPerInvoker << L" = " << int(casts.size()) << L" casts";
+        if (!sweepRanked_.empty()) {
+            const auto& cast = casts[focusedSweepCast()];
+            const int perInvoker = std::max(1, sweep.shapesPerInvoker);
+            head << L"   |   cast " << sweepFocus_ + 1 << L"/" << sweepRanked_.size() << L" (frame " << cast.frame
+                 << L", invoker " << cast.index / perInvoker + 1 << L", shape " << cast.index % perInvoker + 1 << L", "
+                 << queryLabels[int(cast.shape.kind) + 1] << L")";
+        }
+        head << L"   WORST toi " << std::fixed << std::setprecision(3) << maxToi << L" m   |   " << triangles_
+             << L" triangles   |   " << std::setprecision(0) << fps_ << L" FPS";
+        sweepHead_ = head.str();
+
+        if (sweepRanked_.empty()) {
+            sweepStart_ = L"none of the casts could be paired";
+            sweepTotals_ = L"all " + std::to_wstring(casts.size()) + L"   |   no contact pairs";
+            return;
+        }
+        const auto& cast = casts[focusedSweepCast()];
+        const double span = length(cast.to - cast.from);
+        std::wostringstream start;
+        start << std::fixed << std::setprecision(0) << L"start (" << cast.from.x << L" " << cast.from.y << L" "
+              << cast.from.z << L") length " << span << L" m   |   ";
+        sweepStart_ = start.str();
+        std::wostringstream meshPart, fieldPart, tail;
+        if (cast.mesh.state == Hit::State::Contact)
+            meshPart << std::setprecision(0) << L"M (" << cast.mesh.position.x << L" " << cast.mesh.position.y
+                     << L" " << cast.mesh.position.z << L") f " << std::setprecision(3) << cast.mesh.fraction;
+        else
+            meshPart << L"M " << sweepStateText(cast.mesh.state);
+        meshPart << L"   |   ";
+        sweepMesh_ = meshPart.str();
+        if (cast.field.state == Hit::State::Contact)
+            fieldPart << std::setprecision(0) << L"S (" << cast.field.position.x << L" " << cast.field.position.y
+                      << L" " << cast.field.position.z << L") f " << std::setprecision(3) << cast.field.fraction;
+        else
+            fieldPart << L"S " << sweepStateText(cast.field.state);
+        fieldPart << L"   |   ";
+        sweepField_ = fieldPart.str();
+        if (cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact)
+            tail << std::setprecision(3) << L"toi " << std::abs(cast.mesh.fraction - cast.field.fraction) * span
+                 << L"  point " << length(cast.field.position - cast.mesh.position) << L" m   |   "
+                 << sweepVerdict(cast, tol);
+        else
+            tail << L"unpaired cast   |   " << sweepStateText(cast.mesh.state) << L" / "
+                 << sweepStateText(cast.field.state);
+        sweepTail_ = tail.str();
+
+        std::wostringstream totals;
+        totals << L"all " << int(casts.size()) << L"   |   contacts mesh/backend " << sweep.meshContact << L"/"
+               << sweep.otherContact << L", conf " << sweep.mismatch << L", refuse " << sweep.refusal << L", init "
+               << init << L", paired " << sweep.paired << L"   |   toi max " << std::fixed << std::setprecision(3)
+               << maxToi << L" m   |   mean path/point " << meanToi << L"/" << sweep.meanPointDistance
+               << L" m   |   EA " << early << L"  PT " << penetrating << L"  OK " << exact;
+        sweepTotals_ = totals.str();
+    }
+
     void updateFooter() {
         updateCameraInfo(camera());
         const auto counts = world_->lodCounts();
@@ -2739,20 +2896,7 @@ private:
         if (renderer_->isWarp()) info << L"   |   WARP";
         if (sweepJob_) info << L"   |   Sweep test running ("
                             << methodLabels[method_ == 0 ? 1 : method_] << L" vs mesh)";
-        else if (sweepComparison_) {
-            const auto& sweep = *sweepComparison_;
-            info << L"   |   Sweep " << methodLabels[int(sweep.other)] << L" vs mesh: mismatch " << sweep.mismatch
-                 << L", unresolved " << sweep.refusal << L", contact gap mean/p95/max " << std::fixed
-                 << std::setprecision(2) << sweep.meanPointDistance << L"/" << sweep.p95PointDistance << L"/"
-                 << sweep.maxPointDistance << L" m";
-            if (!sweepRanked_.empty()) {
-                const SweepCastSample& cast = sweep.casts[focusedSweepCast()];
-                const double gap = length(cast.field.position - cast.mesh.position);
-                info << L"   |   focus " << sweepFocus_ + 1 << L"/" << sweepRanked_.size() << L" gap "
-                     << std::fixed << std::setprecision(3) << gap << L" m (cast " << cast.frame << L"#" << cast.index
-                     << L", left/right step)";
-            }
-        }
+        else if (sweepComparison_) buildSweepInfo();
         if (queryResult_) {
             const auto& q = *queryResult_;
             info << L"   |   Query " << queryLabels[q.kind] << L": ";
@@ -2845,8 +2989,39 @@ private:
         SetTextColor(dc, RGB(220, 231, 243));
         const auto panel = cameraPanelRect();
         RECT row{13, client.bottom - footerHeight + 9, client.right - 10, client.bottom - footerHeight + 30};
-        DrawTextW(dc, status_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         row.right = panel.left - 16;
+        if (sweepComparison_) {
+            // Sweep mode owns the three text lines: pass header, inspected cast
+            // geometry (M orange, S cyan), and the aggregate tally.
+            SetTextColor(dc, RGB(220, 231, 243));
+            DrawTextW(dc, sweepHead_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            row.top += 22;
+            row.bottom += 22;
+            int x = row.left;
+            const auto run = [&](const std::wstring& text, COLORREF tint) {
+                if (text.empty()) return;
+                SetTextColor(dc, tint);
+                SIZE size{};
+                GetTextExtentPoint32W(dc, text.c_str(), int(text.size()), &size);
+                RECT part{x, row.top, x + size.cx + 3, row.bottom};
+                DrawTextW(dc, text.c_str(), -1, &part, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+                x += size.cx + 3;
+            };
+            run(sweepStart_, RGB(220, 231, 243));
+            run(sweepMesh_, RGB(255, 168, 72));
+            run(sweepField_, RGB(96, 214, 238));
+            run(sweepTail_, RGB(220, 231, 243));
+            row.top += 22;
+            row.bottom += 22;
+            SetTextColor(dc, RGB(152, 170, 193));
+            DrawTextW(dc, sweepTotals_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            row.top += 22;
+            row.bottom = client.bottom - 6;
+            SetTextColor(dc, RGB(152, 170, 193));
+            DrawTextW(dc, L"Sweep [G]: <- / -> step through casts (gap descending) / 1-4 switch backend and revalidate / G rerun",
+                      -1, &row, DT_WORDBREAK | DT_NOPREFIX);
+        } else {
+        DrawTextW(dc, status_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         row.top += 22;
         row.bottom += 22;
         DrawTextW(dc, processMemory_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -2869,6 +3044,7 @@ private:
             : L"Drag to orbit / Wheel zoom / Tab Invoker / Space pause / B drop / J shadows / [ ] exposure / Q query type / E cast / X clear";
         row.bottom = client.bottom - 6;
         DrawTextW(dc, controls, -1, &row, DT_WORDBREAK | DT_NOPREFIX);
+        }
         RECT cameraRow{panel.left, panel.top, panel.right, panel.top + 18};
         SetTextColor(dc, RGB(117, 211, 231));
         DrawTextW(dc, cameraTitle_.c_str(), -1, &cameraRow, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -3028,6 +3204,7 @@ private:
     std::filesystem::path sweepReport_;
     std::vector<std::size_t> sweepRanked_;
     std::size_t sweepFocus_{};
+    std::wstring sweepHead_, sweepStart_, sweepMesh_, sweepField_, sweepTail_, sweepTotals_;
     int queryKind_{0};
     std::map<Key, TerrainPage> terrainPages_;
     std::vector<PreparedTerrainPage> preparedTerrain_;
