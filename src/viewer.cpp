@@ -29,6 +29,11 @@ constexpr wchar_t viewportClass[] = L"VoxelWorldViewport";
 constexpr int footerHeight = 128;
 constexpr int cameraPanelWidth = 340;
 constexpr int cameraPanelHeight = 90;
+enum FooterPage { FooterOverview, FooterLod, FooterMemory, FooterRendering, FooterControls, FooterPageCount };
+constexpr int footerCommandFirst = 400;
+constexpr std::array<const wchar_t*, FooterPageCount> footerPageLabels{
+    L"Overview", L"LOD", L"Memory", L"Rendering", L"Controls"};
+constexpr std::array<int, FooterPageCount> footerPageWidths{88, 52, 82, 100, 88};
 constexpr double pi = 3.14159265358979323846;
 constexpr double dt = 1.0 / 60.0;
 constexpr double defaultSurfaceDistance = 12.0;
@@ -389,6 +394,7 @@ public:
             addComboItem(Density, label.str());
             if (voxelDensities[i] == opts_.voxelDensity) SendMessageW(combo(Density), CB_SETCURSEL, WPARAM(i), 0);
         }
+        createFooter(instance);
         arrange();
         ShowWindow(window_, show);
         UpdateWindow(window_);
@@ -566,6 +572,7 @@ private:
     }
 
     bool comboOwnsKeyboard(HWND window) const {
+        if (window == footerText_) return true;
         for (const auto& control : combos_)
             if (window == control.field || SendMessageW(control.field, CB_GETDROPPEDSTATE, 0, 0)) return true;
         return false;
@@ -2376,6 +2383,7 @@ private:
         const int toolbarHeight = y + 43;
         const int height = std::max(0L, client.bottom - toolbarHeight - footerHeight);
         MoveWindow(viewport_, 0, toolbarHeight, client.right, height, TRUE);
+        arrangeFooter();
         InvalidateRect(window_, nullptr, TRUE);
     }
 
@@ -2383,6 +2391,82 @@ private:
         SetWindowTextW(buttons_[View - 1], surface_ ? L"Orbit [F]" : L"Surface [F]");
         SetWindowTextW(buttons_[Pause - 1], paused_ ? L"Resume" : L"Pause");
         for (auto button : buttons_) InvalidateRect(button, nullptr, TRUE);
+    }
+
+    void createFooter(HINSTANCE instance) {
+        for (int page = 0; page < FooterPageCount; ++page) {
+            footerButtons_[page] = CreateWindowExW(0, L"BUTTON", footerPageLabels[page],
+                WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 1, 1, window_,
+                reinterpret_cast<HMENU>(INT_PTR(footerCommandFirst + page)), instance, nullptr);
+            if (!footerButtons_[page]) throw std::runtime_error("Create status page button failed");
+            SendMessageW(footerButtons_[page], WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE);
+        }
+        footerText_ = CreateWindowExW(0, L"EDIT", L"Starting renderer...",
+            WS_VISIBLE | WS_CHILD | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY |
+            ES_AUTOVSCROLL | ES_NOHIDESEL, 0, 0, 1, 1, window_, nullptr, instance, nullptr);
+        if (!footerText_) throw std::runtime_error("Create status detail panel failed");
+        SendMessageW(footerText_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), FALSE);
+        SendMessageW(footerText_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(1, 4));
+        SetWindowLongPtrW(footerText_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        footerTextProcedure_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(footerText_, GWLP_WNDPROC,
+            reinterpret_cast<LONG_PTR>(footerTextProcedure)));
+        if (!footerTextProcedure_) throw std::runtime_error("Create status text input handler failed");
+    }
+
+    void arrangeFooter() {
+        if (!footerText_) return;
+        RECT client{};
+        GetClientRect(window_, &client);
+        const auto panel = cameraPanelRect();
+        const int top = std::max(0L, client.bottom - footerHeight);
+        int x = 12;
+        for (int page = 0; page < FooterPageCount; ++page) {
+            MoveWindow(footerButtons_[page], x, top + 4, footerPageWidths[page], 24, TRUE);
+            x += footerPageWidths[page] + 4;
+        }
+        MoveWindow(footerText_, 12, top + 33, std::max(1L, panel.left - 28),
+                   std::max(1L, client.bottom - top - 39), TRUE);
+    }
+
+    void refreshFooterText(bool resetScroll = false) {
+        if (!footerText_) return;
+        // A live update must not destroy a selected range while it is copied.
+        DWORD selectionStart = 0, selectionEnd = 0;
+        SendMessageW(footerText_, EM_GETSEL, reinterpret_cast<WPARAM>(&selectionStart), reinterpret_cast<LPARAM>(&selectionEnd));
+        if (!resetScroll && GetFocus() == footerText_ && selectionStart != selectionEnd) return;
+        const auto& text = footerPages_[footerPage_];
+        if (!resetScroll && text == displayedFooterText_) return;
+        const auto firstLine = resetScroll ? 0 : SendMessageW(footerText_, EM_GETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(footerText_, WM_SETREDRAW, FALSE, 0);
+        SetWindowTextW(footerText_, text.c_str());
+        if (!resetScroll) SendMessageW(footerText_, EM_SETSEL, selectionStart, selectionEnd);
+        SendMessageW(footerText_, EM_LINESCROLL, 0, firstLine - SendMessageW(footerText_, EM_GETFIRSTVISIBLELINE, 0, 0));
+        SendMessageW(footerText_, WM_SETREDRAW, TRUE, 0);
+        displayedFooterText_ = text;
+        InvalidateRect(footerText_, nullptr, TRUE);
+    }
+
+    void selectFooterPage(int page) {
+        if (page < 0 || page >= FooterPageCount) return;
+        footerPage_ = page;
+        refreshFooterText(true);
+        for (auto button : footerButtons_) InvalidateRect(button, nullptr, TRUE);
+        SetFocus(footerText_);
+    }
+
+    static LRESULT CALLBACK footerTextProcedure(HWND window, UINT message, WPARAM w, LPARAM l) {
+        auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (message == WM_KEYDOWN) {
+            if (w == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                SendMessageW(window, EM_SETSEL, 0, -1);
+                return 0;
+            }
+            if (w == VK_ESCAPE) {
+                SetFocus(app->viewport_);
+                return 0;
+            }
+        }
+        return CallWindowProcW(app->footerTextProcedure_, window, message, w, l);
     }
 
     void updateFooter() {
@@ -2393,8 +2477,8 @@ private:
         std::size_t fineReady = 0;
         for (const Vec point : invokerLodSources_) fineReady += world_->hasFinestLod(point);
         std::wostringstream info;
-        // Keep the applied/requested range and resident counts visible even
-        // when the remaining diagnostic text is ellipsized on narrow windows.
+        // Preserve the complete diagnostic summary for capture reports. The UI
+        // groups these values into scrollable pages instead of truncating it.
         info << L"Moving " << (paused_ ? 0 : movingInvokerCount_) << L"/" << invokers_.size()
              << L"   |   Invoker LOD0 " << fineReady << L"/" << invokers_.size();
         if (fineReady < invokers_.size()) info << (world_->updatePending() ? L" loading" : L" queued");
@@ -2435,8 +2519,9 @@ private:
         process.cb = sizeof(process);
         std::wostringstream processInfo;
         processInfo << std::fixed << std::setprecision(1) << L"Process MiB: ";
-        if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process),
-                                 DWORD(sizeof(process)))) {
+        const bool haveProcessMemory = GetProcessMemoryInfo(GetCurrentProcess(),
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process), DWORD(sizeof(process))) != FALSE;
+        if (haveProcessMemory) {
             processInfo << L"RAM " << process.WorkingSetSize / mib
                         << L"   |   Private commit " << process.PrivateUsage / mib
                         << L"   |   Peak RAM " << process.PeakWorkingSetSize / mib;
@@ -2461,15 +2546,80 @@ private:
                     << L"   |   Metadata " << memory.metadata / mib;
         terrainMemory_ = terrainInfo.str();
         const auto gpu=renderer_->materialGpuTiming();
-        std::wostringstream materialInfo;
-        materialInfo<<terrainMaterialLabels[int(opts_.render.terrainMaterial)]<<L" | "
-            <<materialAtlasLabels[int(opts_.render.materialAtlas)];
-        if(gpu.graphErrors||gpu.packFailures)materialInfo<<L" | DIRECT FALLBACK";
-        materialInfo<<std::fixed<<std::setprecision(3)
-            <<L" | GPU ms: atlas "<<gpu.atlasMs<<L", material "<<gpu.materialMs
-            <<L" | Charts "<<gpu.charts<<L" | Scale "<<gpu.atlasScale
-            <<std::setprecision(1)<<L" | GPU MiB: detail "<<gpu.materialBytes/mib<<L", atlas "<<gpu.atlasBytes/mib;
-        materialInfo_=materialInfo.str();
+        std::wostringstream fpsInfo;
+        if (fps_ > 0) fpsInfo << std::fixed << std::setprecision(0) << fps_ << L" FPS";
+        else fpsInfo << L"-- FPS";
+        footerFps_ = fpsInfo.str();
+
+        std::wostringstream overview;
+        overview << methodLabels[method_] << L" | " << terrainLabels[std::size_t(opts_.terrain)]
+                 << (paused_ ? L" | Paused" : L" | Running") << (renderer_->isWarp() ? L" | WARP" : L"") << L"\r\n"
+                 << L"Invoker " << selected_ + 1 << L"/" << opts_.invoker.count;
+        if (freeView_) overview << L" | Free camera " << std::fixed << std::setprecision(0) << flightSpeed_ << L" m/s";
+        else if (controlling_) overview << (manualControl_ ? L" (manual)" : L" (following cruise)");
+        else overview << L" | Camera detached";
+        overview << L" | Moving " << (paused_ ? 0 : movingInvokerCount_) << L"/" << invokers_.size()
+                 << L" | LOD0 ready " << fineReady << L"/" << invokers_.size() << L"\r\n"
+                 << L"Geometry " << triangles_ << L" triangles | " << shapes_.size() << L" bodies | LOD update "
+                 << std::fixed << std::setprecision(1) << streamMs_ << L" ms (" << streamBuilt_ << L" built)\r\n"
+                 << std::defaultfloat << std::setprecision(6)
+                 << L"Voxel step " << world_->voxelDensity() << L" m | LOD0 " << world_->lod0Cells()
+                 << L" cells/edge (" << world_->lod0Cells() * world_->voxelDensity() << L" m side)";
+        if (world_->lod0Cells() != lod0Cells_ || world_->voxelDensity() != opts_.voxelDensity)
+            overview << L" | New range/step building (see LOD)";
+        footerPages_[FooterOverview] = overview.str();
+
+        std::wostringstream lodInfo;
+        lodInfo << L"LOD blocks 0 / 1 / 2 / 3 / 4+: " << counts[0] << L" / " << counts[1] << L" / "
+                << counts[2] << L" / " << counts[3] << L" / " << coarse << L"\r\n"
+                << L"Invoker LOD0 ready " << fineReady << L"/" << invokers_.size()
+                << L" | Surface pending " << pendingGround << L" | LOD0 data pending " << pendingFine;
+        if (pendingFine) lodInfo << (world_->updatePending() ? L" (loading)" : L" (queued)");
+        lodInfo << L"\r\nApplied: " << world_->lod0Cells() << L" cells/edge | " << world_->voxelDensity()
+                << L" m step | " << world_->lod0Cells() * world_->voxelDensity() << L" m side\r\n"
+                << L"Requested: " << lod0Cells_ << L" cells/edge | " << opts_.voxelDensity
+                << L" m step | " << lod0Cells_ * opts_.voxelDensity << L" m side";
+        footerPages_[FooterLod] = lodInfo.str();
+
+        std::wostringstream memoryInfo;
+        memoryInfo << std::fixed << std::setprecision(1) << L"Process MiB: ";
+        if (haveProcessMemory)
+            memoryInfo << L"RAM " << process.WorkingSetSize / mib << L" | Private commit " << process.PrivateUsage / mib
+                       << L" | Peak RAM " << process.PeakWorkingSetSize / mib;
+        else memoryInfo << L"N/A";
+        memoryInfo << L"\r\nTerrain est. MiB: Total " << memory.total() / mib
+                   << L" | Fields " << memory.fields / mib << L" | Meshes " << memory.meshes / mib
+                   << L"\r\nTerrain est. MiB: Collision " << memory.physics / mib << L" | Metadata " << memory.metadata / mib
+                   << L"\r\nGPU allocations MiB: Material detail " << gpu.materialBytes / mib << L" | Atlas " << gpu.atlasBytes / mib;
+        footerPages_[FooterMemory] = memoryInfo.str();
+
+        std::wostringstream rendering;
+        rendering << terrainMaterialLabels[int(opts_.render.terrainMaterial)] << L" | " << materialAtlasLabels[int(opts_.render.materialAtlas)];
+        if (gpu.graphErrors || gpu.packFailures) rendering << L" | DIRECT FALLBACK";
+        rendering << std::fixed << std::setprecision(3)
+                  << L"\r\nGPU ms: GBuffer " << gpu.geometryMs << L" | Atlas " << gpu.atlasMs
+                  << L" | Material " << gpu.materialMs << L" | Light " << gpu.lightingMs << L" | Pipeline " << gpu.frameMs
+                  << L"\r\nCharts " << gpu.charts << L" | Scale " << gpu.atlasScale
+                  << L" | Graph errors " << gpu.graphErrors << L" | Pack failures " << gpu.packFailures
+                  << std::setprecision(1) << L"\r\nHDR EV " << opts_.render.exposureEV << L" | CSM ";
+        if (opts_.render.shadowsEnabled) rendering << opts_.render.shadowResolution << L" x " << opts_.render.shadowResolution;
+        else rendering << L"Off";
+        rendering << L" | Atmosphere " << (opts_.render.atmosphereEnabled ? L"On" : L"Off")
+                  << L" | Clouds " << (opts_.render.cloudsEnabled ? L"On" : L"Off")
+                  << L" | TAA " << (opts_.render.taaEnabled ? L"On" : L"Off");
+        footerPages_[FooterRendering] = rendering.str();
+
+        std::wostringstream controls;
+        if (freeView_) controls << L"WASD: move | Q/E: down/up | Shift: x5 | Wheel: speed\r\nDrag: look | C: free camera";
+        else if (controlling_)
+            controls << (manualControl_ ? L"Manual: " : L"Cruise follow; WASD takes control: ")
+                     << std::setprecision(5) << opts_.invoker.controlSpeed << L" m/s | Numpad +/-: speed | Shift: x3\r\n"
+                     << L"WASD: move | Drag: look | Wheel: zoom | Tab: next Invoker | Esc: detach | C: free camera";
+        else controls << L"Drag: orbit | Wheel: zoom | Tab: next Invoker | Space: pause | B: drop | C: free camera";
+        controls << L"\r\nF2: wireframe | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure\r\n" << lodLegend_
+                 << L"\r\nStatus panel: wheel to scroll | Ctrl+A/C: select/copy | Esc: return to viewport";
+        footerPages_[FooterControls] = controls.str();
+        refreshFooterText();
         RECT footer{};
         GetClientRect(window_, &footer);
         footer.top = std::max(0L, footer.bottom - footerHeight);
@@ -2512,33 +2662,9 @@ private:
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(220, 231, 243));
         const auto panel = cameraPanelRect();
-        RECT row{13, client.bottom - footerHeight + 8, client.right - 10, client.bottom - footerHeight + 26};
-        DrawTextW(dc, status_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        row.right = panel.left - 16;
-        row.top += 20;
-        row.bottom += 20;
-        DrawTextW(dc, processMemory_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        row.top += 20;
-        row.bottom += 20;
-        DrawTextW(dc, terrainMemory_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        row.top+=20;row.bottom+=20;
-        DrawTextW(dc,materialInfo_.c_str(),-1,&row,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
-        SetTextColor(dc, RGB(152, 170, 193));
-        row.top += 20;
-        row.bottom += 20;
-        std::wostringstream controlledHelp;
-        controlledHelp << (manualControl_ ? L"Manual " : L"Cruise follow; WASD takes control. ") << std::setprecision(5) << opts_.invoker.controlSpeed
-                       << L" m/s / Numpad +/- speed / WASD / Shift x3 / Drag to look / Tab target / Esc detach";
-        const auto controlledText = controlledHelp.str();
-        const wchar_t* controls = freeView_
-            ? L"Free [C]: WASD move / Q-E down-up / Drag to look / Shift x5 / Wheel speed / F2 wireframe / H atmosphere"
-            : controlling_
-            ? controlledText.c_str()
-            : lodTint_ || showRanges_
-            ? lodLegend_.c_str()
-            : L"Drag to orbit / Wheel zoom / Tab Invoker / Space pause / B drop / J shadows / [ ] exposure -/+0.5 EV";
-        row.bottom = client.bottom - 6;
-        DrawTextW(dc, controls, -1, &row, DT_WORDBREAK | DT_NOPREFIX);
+        RECT fpsRow{panel.left - 116, client.bottom - footerHeight + 5, panel.left - 16, client.bottom - footerHeight + 27};
+        SetTextColor(dc, RGB(117, 211, 231));
+        DrawTextW(dc, footerFps_.c_str(), -1, &fpsRow, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         RECT cameraRow{panel.left, panel.top, panel.right, panel.top + 18};
         SetTextColor(dc, RGB(117, 211, 231));
         DrawTextW(dc, cameraTitle_.c_str(), -1, &cameraRow, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -2557,7 +2683,8 @@ private:
 
     void paintButton(const DRAWITEMSTRUCT& item) const {
         const int button = int(item.CtlID);
-        const bool active = button == method_ + Mesh || (button == View && surface_) ||
+        const bool active = (button >= footerCommandFirst && button < footerCommandFirst + FooterPageCount &&
+                             button - footerCommandFirst == footerPage_) || button == method_ + Mesh || (button == View && surface_) ||
                             (button == Tint && lodTint_) || (button == Ranges && showRanges_) ||
                             (button == Wireframe && wireframe_) || (button == Pause && paused_) ||
                             (button == Atmosphere && opts_.render.atmosphereEnabled) || (button == FreeView && freeView_) ||
@@ -2602,15 +2729,22 @@ private:
             }
             case WM_COMMAND: {
                 const int command = LOWORD(w), notification = HIWORD(w);
-                if (command >= Density && command <= TerrainStyle) {
+                if (command >= footerCommandFirst && command < footerCommandFirst + FooterPageCount && notification == BN_CLICKED) {
+                    app->selectFooterPage(command - footerCommandFirst);
+                } else if (command >= Density && command <= TerrainStyle) {
                     if (notification == CBN_SELENDOK || (notification == CBN_SELCHANGE &&
                         !SendMessageW(app->combo(command), CB_GETDROPPEDSTATE, 0, 0))) app->pending_ = command;
                 } else if (command >= Mesh && command <= InvokerOptions && notification == BN_CLICKED) app->pending_ = command;
                 return 0;
             }
+            case WM_CTLCOLOREDIT:
             case WM_CTLCOLORSTATIC:
+                if (message == WM_CTLCOLOREDIT && reinterpret_cast<HWND>(l) != app->footerText_)
+                    return DefWindowProcW(window, message, w, l);
                 SetTextColor(reinterpret_cast<HDC>(w), RGB(220, 231, 243));
-                SetBkMode(reinterpret_cast<HDC>(w), TRANSPARENT);
+                SetBkMode(reinterpret_cast<HDC>(w), reinterpret_cast<HWND>(l) == app->footerText_ ? OPAQUE : TRANSPARENT);
+                if (reinterpret_cast<HWND>(l) == app->footerText_)
+                    SetBkColor(reinterpret_cast<HDC>(w), RGB(17, 23, 33));
                 return reinterpret_cast<LRESULT>(app->background_);
             case WM_DRAWITEM: app->paintButton(*reinterpret_cast<DRAWITEMSTRUCT*>(l)); return TRUE;
             case WM_PAINT:
@@ -2676,6 +2810,12 @@ private:
     HWND window_{}, viewport_{};
     std::array<HWND, toolbarButtons.size()> buttons_{};
     std::array<ToolbarCombo, TerrainStyle - Density + 1> combos_{};
+    std::array<HWND, FooterPageCount> footerButtons_{};
+    HWND footerText_{};
+    WNDPROC footerTextProcedure_{};
+    int footerPage_{FooterOverview};
+    std::array<std::wstring, FooterPageCount> footerPages_;
+    std::wstring displayedFooterText_, footerFps_;
     HFONT font_{};
     HBRUSH background_{};
     std::unique_ptr<Dx12Renderer> renderer_;
@@ -2697,7 +2837,7 @@ private:
     std::size_t nextTerrainUpload_{};
     bool fullTerrainBuild_{};
     std::size_t selected_{}, triangles_{};
-    std::wstring status_, processMemory_, terrainMemory_, materialInfo_, lodLegend_;
+    std::wstring status_, processMemory_, terrainMemory_, lodLegend_;
     std::wstring cameraTitle_;
     std::array<std::wstring, 4> cameraValues_;
     bool closed_{}, dragging_{}, surface_{}, lodTint_{}, showRanges_{}, wireframe_{}, paused_{};
