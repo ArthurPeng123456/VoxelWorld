@@ -57,7 +57,7 @@ set(VCPKG_HOOK_OPENPACKAGE_OpenVDB OFF CACHE INTERNAL "")
 set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ON)
 
 # ========== 自动选择 Debug / Release OpenVDB 路径 ==========
-set(VOXEL_OPENVDB_INSTALL_ROOT "G:/VoxelWorl/openvdb-14.0.0/out/install" CACHE PATH "OpenVDB installation root containing x64-Debug and x64-Release")
+set(VOXEL_OPENVDB_INSTALL_ROOT "G:/VoxelWorld/openvdb-14.0.0/out/install" CACHE PATH "OpenVDB installation root containing x64-Debug and x64-Release")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(_voxel_openvdb_default_root "${VOXEL_OPENVDB_INSTALL_ROOT}/x64-Debug")
 else()
