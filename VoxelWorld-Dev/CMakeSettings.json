@@ -7,10 +7,18 @@
       "inheritEnvironments": [ "msvc_x64_x64" ],
       "buildRoot": "${projectDir}\\out\\build\\${name}",
       "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": "",
       "variables": [
         {
+          "name": "VOXEL_OPENVDB_INSTALL_ROOT",
+          "value": "G:/VoxelWorld/openvdb-14.0.0/out/install",
+          "type": "PATH"
+        },
+        {
           "name": "TBB_DIR",
-          "value": "C:\\Program Files (x86)\\Intel\\oneAPI\\tbb\\latest\\lib\\cmake\\tbb",
+          "value": "C:/Program Files (x86)/Intel/oneAPI/tbb/latest/lib/cmake/tbb",
           "type": "PATH"
         }
       ]
@@ -18,14 +26,55 @@
     {
       "name": "x64-Release",
       "generator": "Ninja",
-      "configurationType": "Release",
+      "configurationType": "RelWithDebInfo",
       "inheritEnvironments": [ "msvc_x64_x64" ],
       "buildRoot": "${projectDir}\\out\\build\\${name}",
       "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": "",
       "variables": [
         {
+          "name": "VOXEL_OPENVDB_INSTALL_ROOT",
+          "value": "G:/VoxelWorld/openvdb-14.0.0/out/install",
+          "type": "PATH"
+        },
+        {
           "name": "TBB_DIR",
-          "value": "C:\\Program Files (x86)\\Intel\\oneAPI\\tbb\\latest\\lib\\cmake\\tbb",
+          "value": "C:/Program Files (x86)/Intel/oneAPI/tbb/latest/lib/cmake/tbb",
+          "type": "PATH"
+        }
+      ]
+    },
+    {
+      "name": "x64-RelWithDebInfo-VTune",
+      "generator": "Ninja",
+      "configurationType": "RelWithDebInfo",
+      "inheritEnvironments": [ "msvc_x64_x64" ],
+      "buildRoot": "${projectDir}\\out\\build\\${name}",
+      "installRoot": "${projectDir}\\out\\install\\${name}",
+      "cmakeCommandArgs": "",
+      "buildCommandArgs": "",
+      "ctestCommandArgs": "",
+      "variables": [
+        {
+          "name": "VOXEL_OPENVDB_INSTALL_ROOT",
+          "value": "G:/VoxelWorld/openvdb-14.0.0/out/install",
+          "type": "PATH"
+        },
+        {
+          "name": "TBB_DIR",
+          "value": "C:/Program Files (x86)/Intel/oneAPI/tbb/latest/lib/cmake/tbb",
+          "type": "PATH"
+        },
+        {
+          "name": "VOXEL_ENABLE_ITT",
+          "value": "True",
+          "type": "BOOL"
+        },
+        {
+          "name": "VOXEL_ITT_ROOT",
+          "value": "C:/Program Files (x86)/Intel/oneAPI/vtune/latest",
           "type": "PATH"
         }
       ]

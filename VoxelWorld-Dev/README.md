@@ -355,8 +355,6 @@ CLI 的 `settings.txt` 保存采样间隔、range 单元数、名义边长与半
 
 Viewer 在构建时使用 Windows SDK 的 `fxc.exe` 预编译着色器并嵌入可执行文件；如未自动找到，可用 `-DVOXEL_FXC_EXECUTABLE=<fxc.exe路径>` 指定。
 
-直接在 Visual Studio 中打开 CMake 项目时，默认从 `G:\VoxelWorld\openvdb-14.0.0\out\install` 下的 `x64-Debug` 或 `x64-Release` 查找 OpenVDB。其他安装位置可通过 `VOXEL_OPENVDB_INSTALL_ROOT` 指定包含这两个目录的根目录，或通过 `OPENVDB_ROOT` 指定单个配置的安装前缀。更改默认路径后，如已有 CMake 缓存仍指向旧位置，请在 Visual Studio 中删除缓存并重新配置。
-
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
 .\build-windows-native\dist\VoxelWorldViewer.exe
