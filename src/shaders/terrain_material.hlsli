@@ -48,7 +48,7 @@ float3 geologyMaterial(float3 radial, float3 relative, float3 profile, float met
         roughness = lerp(0.82, 0.58, rock);
     }
 
-    [branch] if (metersPerPixel < 42) {
+    [branch] if (metersPerPixel < 42 && materialMode.x < 0.5) {
         // Wrap the high part before adding the nearby relative position. The
         // hash period matches the 4096 m wrap at every scale, including negative coordinates.
         float3 local = fmod(planetEyeHi.xyz, 4096.0) + planetEyeLo.xyz + relative;

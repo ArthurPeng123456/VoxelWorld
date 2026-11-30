@@ -7,13 +7,14 @@
 namespace voxel {
 namespace {
 
-enum Page { ShadowPage, AtmospherePage, CloudPage, TaaPage, HdrPage, PageCount };
+enum Page { ShadowPage, AtmospherePage, CloudPage, TaaPage, HdrPage, TerrainPage, PageCount };
 enum Field {
     ShadowEnabled = 1200, Resolution, ShadowMemory, AtmosphereEnabled, ToneMapper, Status, Defaults,
     Tabs = 1210, ShadowFirst = 1220, AtmosphereFirst = 1230, HdrFirst = 1240,
     CloudEnabled = 1245, CloudQuality, CloudFirst = 1250,
     CloudTemporalEnabled = 1265, CloudPattern, CloudTemporalFirst = 1270,
-    TaaEnabled = 1280, TaaSamples, TaaFirst = 1290
+    TaaEnabled = 1280, TaaSamples, TaaFirst = 1290,
+    TerrainSampling=1310, TerrainAtlas, TerrainAtlasResolution, TerrainFirst=1320
 };
 struct DialogState {
     RenderSettings* settings;
@@ -109,6 +110,10 @@ void writeSettings(HWND dialog, const RenderSettings& settings) {
         SendDlgItemMessageW(dialog, TaaSamples, CB_SETCURSEL, WPARAM(i), 0);
     SendDlgItemMessageW(dialog, CloudPattern, CB_SETCURSEL, WPARAM(settings.cloudSampling), 0);
     SendDlgItemMessageW(dialog, ToneMapper, CB_SETCURSEL, WPARAM(settings.toneMapping), 0);
+    SendDlgItemMessageW(dialog,TerrainSampling,CB_SETCURSEL,WPARAM(settings.terrainMaterial),0);
+    SendDlgItemMessageW(dialog,TerrainAtlas,CB_SETCURSEL,WPARAM(settings.materialAtlas),0);
+    SendDlgItemMessageW(dialog,TerrainAtlasResolution,CB_SETCURSEL,settings.materialAtlasResolution==1024?0:settings.materialAtlasResolution==2048?1:2,0);
+    writeFields(dialog,terrainMaterialParameters,TerrainFirst,settings);
     writeFields(dialog, shadowParameters, ShadowFirst, settings);
     writeFields(dialog, atmosphereParameters, AtmosphereFirst, settings);
     writeFields(dialog, cloudParameters, CloudFirst, settings);
@@ -125,7 +130,7 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         SetWindowTextW(dialog, L"Render settings");
         addControl(dialog, WC_TABCONTROLW, L"", WS_TABSTOP, Tabs, 8, 7, 428, 242);
         int index = 0;
-        for (const auto* label : {L"CSM", L"Atmosphere", L"Clouds", L"TAA", L"HDR"}) {
+        for (const auto* label : {L"CSM", L"Atmosphere", L"Clouds", L"TAA", L"HDR", L"Terrain"}) {
             TCITEMW item{}; item.mask = TCIF_TEXT; item.pszText = const_cast<wchar_t*>(label);
             TabCtrl_InsertItem(GetDlgItem(dialog, Tabs), index++, &item);
         }
@@ -181,6 +186,18 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
             SendDlgItemMessageW(dialog, ToneMapper, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
         addControl(dialog, L"STATIC", L"Temporal filtering operates on linear HDR before exposure and tone mapping. Display output remains sRGB/SDR.", 0, -1, 18, 111, 380, 45);
 
+        state(dialog).buildingPage=TerrainPage;
+        addControl(dialog,L"STATIC",L"Material sampling",0,-1,18,40,179,11);
+        addControl(dialog,L"COMBOBOX",L"",dropdown,TerrainSampling,18,55,190,100);
+        for(const auto* label:terrainMaterialLabels)SendDlgItemMessageW(dialog,TerrainSampling,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
+        addFields(dialog,terrainMaterialParameters,TerrainFirst,18,82);
+        addControl(dialog,L"STATIC",L"Material atlas",0,-1,220,40,190,11);
+        addControl(dialog,L"COMBOBOX",L"",dropdown,TerrainAtlas,220,55,190,100);
+        for(const auto* label:materialAtlasLabels)SendDlgItemMessageW(dialog,TerrainAtlas,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
+        addControl(dialog,L"STATIC",L"Atlas resolution",0,-1,220,83,190,11);
+        addControl(dialog,L"COMBOBOX",L"",dropdown,TerrainAtlasResolution,220,98,190,70);
+        for(const auto* label:{L"1024 x 1024",L"2048 x 2048",L"4096 x 4096"})SendDlgItemMessageW(dialog,TerrainAtlasResolution,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
+        addControl(dialog,L"STATIC",L"All modes share a deterministic detail source.\n\nStochastic sampling uses TAA; disabling TAA restores full projection blending.\n\nMip bias changes texture LOD independently of voxel spacing. Atlas generation and shading are timed separately.",0,-1,220,128,190,105);
         state(dialog).buildingPage = -1;
         addControl(dialog, L"STATIC", L"", 0, Status, 10, 255, 422, 11);
         addControl(dialog, L"BUTTON", L"Defaults", WS_TABSTOP | BS_PUSHBUTTON, Defaults, 10, 273, 58, 15);
@@ -202,6 +219,12 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     if ((id == TaaEnabled || id == CloudEnabled || id == CloudTemporalEnabled) && HIWORD(w) == BN_CLICKED) { dependencies(dialog); return TRUE; }
     if (id != IDOK) return FALSE;
     RenderSettings next = *state(dialog).settings;
+    next.terrainMaterial=TerrainMaterial(SendDlgItemMessageW(dialog,TerrainSampling,CB_GETCURSEL,0,0));
+    next.materialAtlas=MaterialAtlas(SendDlgItemMessageW(dialog,TerrainAtlas,CB_GETCURSEL,0,0));
+    const auto atlasResolution=SendDlgItemMessageW(dialog,TerrainAtlasResolution,CB_GETCURSEL,0,0);
+    if(int(next.terrainMaterial)<0 || int(next.terrainMaterial)>=int(terrainMaterialLabels.size()) ||
+       int(next.materialAtlas)<0 || int(next.materialAtlas)>=int(materialAtlasLabels.size()) || atlasResolution<0 || atlasResolution>2)return TRUE;
+    next.materialAtlasResolution=1024<<atlasResolution;
     next.shadowsEnabled = IsDlgButtonChecked(dialog, ShadowEnabled) == BST_CHECKED;
     next.atmosphereEnabled = IsDlgButtonChecked(dialog, AtmosphereEnabled) == BST_CHECKED;
     next.cloudsEnabled = IsDlgButtonChecked(dialog, CloudEnabled) == BST_CHECKED;
@@ -216,7 +239,8 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         samples < 0 || samples >= LRESULT(taaSampleCounts.size()) || pattern < 0 || pattern > 2 || tone < 0 || tone > int(ToneMapping::Linear)) return TRUE;
     next.cloudSteps = cloudStepCounts[std::size_t(quality)]; next.shadowResolution = shadowResolutions[std::size_t(resolution)];
     next.taaSamples = taaSampleCounts[std::size_t(samples)]; next.cloudSampling = int(pattern); next.toneMapping = ToneMapping(tone);
-    if (!readFields(dialog, shadowParameters, ShadowFirst, ShadowPage, next) ||
+    if (!readFields(dialog,terrainMaterialParameters,TerrainFirst,TerrainPage,next) ||
+        !readFields(dialog, shadowParameters, ShadowFirst, ShadowPage, next) ||
         !readFields(dialog, atmosphereParameters, AtmosphereFirst, AtmospherePage, next) ||
         !readFields(dialog, cloudParameters, CloudFirst, CloudPage, next) ||
         !readFields(dialog, cloudTemporalParameters, CloudTemporalFirst, CloudPage, next) ||

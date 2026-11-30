@@ -23,8 +23,12 @@ cbuffer Camera : register(b0) {
     float4 cloudTemporal; // enabled, history valid, feedback, sparse sampling pattern
     float4 cloudTemporalFilter; // depth rejection, ray jitter strength
     float4 cloudWindDelta; // inverse wind rotation between this frame and the previous one
+    float4 materialMode; // sampling method, atlas method, variance compensation, shading rate
+    float4 materialDetail; // period meters, normal strength, contrast, mip bias
+    float4 materialAtlas; // atlas width/height and runtime packing state
+    float4 materialOrigin; // CPU double modulo of the planet-local camera position
 };
-cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; };
+cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);
 
 // Rodrigues' formula as a displacement to retain small wind movements when
@@ -149,6 +153,7 @@ struct Surface {
     float4 material : COLOR;
     float3 relative : TEXCOORD0;
     float4 previous : TEXCOORD1;
+    nointerpolation uint chart : TEXCOORD2;
     float farClip : SV_ClipDistance0;
 };
 Surface surfaceVS(float3 hi : POSITION0, float3 lo : POSITION1, float3 normal : NORMAL, float4 material : COLOR, uint id : SV_VertexID) {
@@ -171,6 +176,7 @@ Surface surfaceVS(float3 hi : POSITION0, float3 lo : POSITION1, float3 normal : 
     result.farClip = projection.w - depth;
     result.normal = normal;
     result.material = material;
+    result.chart = 0;
     return result;
 }
 struct Sky { float4 clip : SV_Position; float2 position : TEXCOORD; };

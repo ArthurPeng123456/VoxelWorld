@@ -2,6 +2,8 @@
 #include "shaders.hpp"
 #include "shadow_cascades.hpp"
 #include "cloud_noise.hpp"
+#include "terrain_material_data.hpp"
+#include "atlas_layout.hpp"
 #include "temporal_math.hpp"
 
 #include <d3d12.h>
@@ -34,8 +36,9 @@ struct FrameConstants {
     float cloudLayer[4]{}, cloudShape[4]{}, cloudRender[4]{}, cloudWind[4]{};
     float previousRight[4]{}, previousUp[4]{}, previousForward[4]{}, eyeDeltaHi[4]{}, eyeDeltaLo[4]{};
     float jitter[4]{}, taa[4]{}, taaFilter[4]{}, cloudTemporal[4]{}, cloudTemporalFilter[4]{}, windDelta[4]{};
+    float materialMode[4]{}, materialDetail[4]{}, materialAtlas[4]{}, materialOrigin[4]{};
 };
-static_assert(sizeof(FrameConstants) == 176 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 192 * sizeof(float));
 
 struct RelativeBounds {
     Vec center, extent;
@@ -106,6 +109,7 @@ D3D12_RESOURCE_DESC buffer(UINT64 size) {
 
 void transition(ID3D12GraphicsCommandList& list, ID3D12Resource* resource,
                 D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    if(before==after)return;
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
@@ -192,15 +196,15 @@ struct Dx12Renderer::Impl {
 
         D3D12_DESCRIPTOR_HEAP_DESC desc{};
         desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        desc.NumDescriptors = buffers + 14;
+        desc.NumDescriptors = buffers + 19;
         require(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(rtv.GetAddressOf())), "Create render target descriptor heap");
         rtvSize = device->GetDescriptorHandleIncrementSize(desc.Type);
         desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-        desc.NumDescriptors = 1 + shadowCascadeCount;
+        desc.NumDescriptors = 2 + shadowCascadeCount;
         require(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(dsv.GetAddressOf())), "Create depth descriptor heap");
         dsvSize = device->GetDescriptorHandleIncrementSize(desc.Type);
         desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        desc.NumDescriptors = 18;
+        desc.NumDescriptors = 64;
         desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         require(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(srv.GetAddressOf())), "Create shader resource heap");
         srvSize = device->GetDescriptorHandleIncrementSize(desc.Type);
@@ -213,6 +217,14 @@ struct Dx12Renderer::Impl {
         completed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!completed) throw std::runtime_error("Create frame event failed");
         createCloudNoise();
+        createTerrainMaterials();
+        D3D12_QUERY_HEAP_DESC materialQueries{};
+        materialQueries.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;materialQueries.Count=6;
+        require(device->CreateQueryHeap(&materialQueries,IID_PPV_ARGS(&materialTimestamps)),"Create material timing queries");
+        const auto readHeap=heap(D3D12_HEAP_TYPE_READBACK);const auto queryBytes=buffer(6*sizeof(UINT64));
+        require(device->CreateCommittedResource(&readHeap,D3D12_HEAP_FLAG_NONE,&queryBytes,D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr,IID_PPV_ARGS(&materialTimestampReadback)),"Create material timing readback");
+        require(queue->GetTimestampFrequency(&timestampFrequency),"Get GPU timestamp frequency");
     }
 
     ~Impl() {
@@ -276,6 +288,19 @@ struct Dx12Renderer::Impl {
         device->CreateShaderResourceView(hdr.Get(), &shader, shaderView(4));
         shader.Format = DXGI_FORMAT_R32_FLOAT;
         device->CreateShaderResourceView(depth.Get(), &shader, shaderView(2));
+        clear.Format=hdrFormat;
+        texture(materialColor,width,height,1,hdrFormat,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
+        texture(materialNormal,width,height,1,hdrFormat,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
+        device->CreateRenderTargetView(materialColor.Get(),nullptr,target(buffers+14));
+        device->CreateRenderTargetView(materialNormal.Get(),nullptr,target(buffers+15));
+        shader.Format=hdrFormat;
+        device->CreateShaderResourceView(materialColor.Get(),&shader,shaderView(22));
+        device->CreateShaderResourceView(materialNormal.Get(),&shader,shaderView(23));
+        clear.Format=DXGI_FORMAT_R32_UINT;
+        texture(triangleIds,width,height,1,DXGI_FORMAT_R32_UINT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
+        device->CreateRenderTargetView(triangleIds.Get(),nullptr,target(buffers+16));
+        shader.Format=DXGI_FORMAT_R32_UINT;
+        device->CreateShaderResourceView(triangleIds.Get(),&shader,shaderView(25));
         texture(cloudLight, (width + 1) / 2, (height + 1) / 2, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                 D3D12_CLEAR_VALUE{hdrFormat, {0, 0, 0, 1}});
         device->CreateRenderTargetView(cloudLight.Get(), nullptr, target(buffers + 3));
@@ -409,6 +434,9 @@ struct Dx12Renderer::Impl {
         device->CreateShaderResourceView(cloudNoise.Get(), &view, shaderView(6));
     }
 
+    #include "renderer_materials.inl"
+    #include "renderer_atlas.inl"
+
     void setShadowResolution(int resolution) {
         if (!validShadowResolution(resolution)) throw std::invalid_argument("Shadow resolution must be 1024, 2048 or 4096");
         if (shadowResolution == UINT(resolution)) return;
@@ -439,15 +467,19 @@ struct Dx12Renderer::Impl {
     }
 
     void createPipelines() {
-        D3D12_DESCRIPTOR_RANGE range{};
-        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; range.NumDescriptors = 18;
-        D3D12_ROOT_PARAMETER parameters[3]{};
+        D3D12_DESCRIPTOR_RANGE ranges[2]{};
+        ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[0].NumDescriptors=29;
+        ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;ranges[1].NumDescriptors=1;
+        ranges[1].OffsetInDescriptorsFromTableStart=32;
+        D3D12_ROOT_PARAMETER parameters[5]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[0].Descriptor.ShaderRegister = 0;
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        parameters[1].Constants.ShaderRegister = 1; parameters[1].Constants.Num32BitValues = 2;
+        parameters[1].Constants.ShaderRegister = 1; parameters[1].Constants.Num32BitValues = 4;
         parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        parameters[2].DescriptorTable.NumDescriptorRanges = 1; parameters[2].DescriptorTable.pDescriptorRanges = &range;
+        parameters[2].DescriptorTable.NumDescriptorRanges = 2; parameters[2].DescriptorTable.pDescriptorRanges = ranges;
+        parameters[3].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;parameters[3].Descriptor.ShaderRegister=29;
+        parameters[4].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;parameters[4].Descriptor.ShaderRegister=2;
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
@@ -457,13 +489,15 @@ struct Dx12Renderer::Impl {
         sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_ROOT_SIGNATURE_DESC desc{};
         desc.NumParameters = UINT(std::size(parameters)); desc.pParameters = parameters;
-        D3D12_STATIC_SAMPLER_DESC samplers[]{sampler, sampler, sampler};
+        D3D12_STATIC_SAMPLER_DESC samplers[]{sampler, sampler, sampler, sampler};
         samplers[1].ShaderRegister = 1;
         samplers[1].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
         samplers[1].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
         samplers[2] = samplers[1]; samplers[2].ShaderRegister = 2;
         samplers[2].AddressU = samplers[2].AddressV = samplers[2].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplers[3]=samplers[1];samplers[3].ShaderRegister=3;
+        samplers[3].Filter=D3D12_FILTER_ANISOTROPIC;samplers[3].MaxAnisotropy=8;
         desc.NumStaticSamplers = UINT(std::size(samplers)); desc.pStaticSamplers = samplers;
         desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
         ComPtr<ID3DBlob> data;
@@ -493,6 +527,7 @@ struct Dx12Renderer::Impl {
             D3D12_BLEND_ONE,D3D12_BLEND_ZERO,D3D12_BLEND_OP_ADD,D3D12_LOGIC_OP_NOOP,D3D12_COLOR_WRITE_ENABLE_ALL};
         state.BlendState.RenderTarget[1] = state.BlendState.RenderTarget[0];
         state.BlendState.RenderTarget[2] = state.BlendState.RenderTarget[0];
+        state.BlendState.RenderTarget[3] = state.BlendState.RenderTarget[0];
         state.DepthStencilState.DepthEnable = TRUE;
         state.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
         state.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
@@ -500,8 +535,9 @@ struct Dx12Renderer::Impl {
         state.DepthStencilState.BackFace = state.DepthStencilState.FrontFace;
         state.InputLayout = {inputs, UINT(std::size(inputs))};
         state.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        state.NumRenderTargets = 3; state.RTVFormats[0] = pixelFormat; state.RTVFormats[1] = hdrFormat;
+        state.NumRenderTargets = 4; state.RTVFormats[0] = pixelFormat; state.RTVFormats[1] = hdrFormat;
         state.RTVFormats[2] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        state.RTVFormats[3] = DXGI_FORMAT_R32_UINT;
         state.DSVFormat = depthFormat; state.SampleDesc.Count = 1;
         auto create = [&](const D3D12_GRAPHICS_PIPELINE_STATE_DESC& pso, ComPtr<ID3D12PipelineState>& output, const char* name) {
             require(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(output.ReleaseAndGetAddressOf())), name);
@@ -536,6 +572,12 @@ struct Dx12Renderer::Impl {
         overlay.VS = {screenVS->GetBufferPointer(), screenVS->GetBufferSize()};
         overlay.PS = {lightingPS->GetBufferPointer(), lightingPS->GetBufferSize()};
         create(overlay, lightingPipeline, "Create deferred HDR lighting pipeline");
+        auto materialState=overlay;
+        const auto materialPS=compile("materialPS","ps_5_0");
+        materialState.PS={materialPS->GetBufferPointer(),materialPS->GetBufferSize()};
+        materialState.NumRenderTargets=2;materialState.RTVFormats[0]=materialState.RTVFormats[1]=hdrFormat;
+        create(materialState,materialPipeline,"Create terrain material comparison pipeline");
+        createAtlasPipelines(state,materialState);
         auto clouds = overlay;
         const auto cloudPS = compile("cloudPS", "ps_5_0");
         clouds.PS = {cloudPS->GetBufferPointer(), cloudPS->GetBufferSize()};
@@ -564,6 +606,10 @@ struct Dx12Renderer::Impl {
         }
         require(device->GetDeviceRemovedReason(), "Direct3D 12 device was removed");
         submitted = false;
+        checkValidation();
+    }
+
+    void checkValidation() {
         if (infoQueue) {
             for (UINT64 i = 0; i < infoQueue->GetNumStoredMessagesAllowedByRetrievalFilter(); ++i) {
                 SIZE_T length = 0; infoQueue->GetMessage(i, nullptr, &length);
@@ -860,6 +906,12 @@ struct Dx12Renderer::Impl {
         frame.terrain[0] = float(camera.terrain);
         frame.terrain[1] = float(camera.terrainSeed);
         frame.terrain[2] = float(elevationRange(camera.terrain).lower);
+        frame.materialMode[0]=float(settings.terrainMaterial);frame.materialMode[1]=float(settings.materialAtlas);
+        frame.materialMode[2]=float(settings.materialVariance);frame.materialMode[3]=float(settings.materialShadingRate);
+        frame.materialDetail[0]=float(settings.materialPeriodM);frame.materialDetail[1]=float(settings.materialNormalStrength);
+        frame.materialDetail[2]=float(settings.materialContrast);frame.materialDetail[3]=float(settings.materialLodBias);
+        frame.materialAtlas[0]=frame.materialAtlas[1]=float(settings.materialAtlasResolution);
+        for(int axis=0;axis<3;++axis)frame.materialOrigin[axis]=float(std::fmod(planetEye[axis],settings.materialPeriodM));
         frame.cloudLayer[0] = float(planetRadius + 1000 * settings.cloudBaseKm);
         frame.cloudLayer[1] = float(planetRadius + 1000 * (settings.cloudBaseKm + settings.cloudThicknessKm));
         frame.cloudLayer[2] = float(settings.cloudCoverage);
@@ -928,8 +980,11 @@ struct Dx12Renderer::Impl {
                 if (box.visible(csm.cascades[i])) casters[i].push_back(&item.second);
         }
         auto geometry = [&](const std::vector<const TerrainPage*>& pages) {
+            UINT primitiveBase=0;
             const auto drawBatch = [&](const D3D12_VERTEX_BUFFER_VIEW& view, UINT count) {
                 if (!count) return;
+                const UINT primitiveData[]{primitiveBase,count/3};
+                list->SetGraphicsRoot32BitConstants(1,2,primitiveData,2);primitiveBase+=count/3;
                 list->IASetVertexBuffers(0, 1, &view);
                 list->DrawInstanced(count, 1, 0, 0);
             };
@@ -958,27 +1013,55 @@ struct Dx12Renderer::Impl {
         const D3D12_VIEWPORT viewport{0,0,float(width),float(height),0,1};
         const D3D12_RECT scissor{0,0,LONG(width),LONG(height)};
         list->RSSetViewports(1, &viewport); list->RSSetScissorRects(1, &scissor);
+        list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
         // Geometry/material pass.
         transition(*list.Get(), albedo.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         transition(*list.Get(), normal.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         transition(*list.Get(), motion.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         transition(*list.Get(), depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-        const D3D12_CPU_DESCRIPTOR_HANDLE targets[]{target(buffers), target(buffers + 1), target(buffers + 5)};
+        transition(*list.Get(),triangleIds.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const D3D12_CPU_DESCRIPTOR_HANDLE targets[]{target(buffers), target(buffers + 1), target(buffers + 5),target(buffers+16)};
         const auto sceneDsv = depthTarget(0); const float zero[4]{};
         list->ClearRenderTargetView(targets[0], zero, 0, nullptr);
         list->ClearRenderTargetView(targets[1], zero, 0, nullptr);
         list->ClearRenderTargetView(targets[2], zero, 0, nullptr);
+        list->ClearRenderTargetView(targets[3], zero, 0, nullptr);
         list->ClearDepthStencilView(sceneDsv, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
         if (camera.wireframe) {
             list->OMSetRenderTargets(0, nullptr, FALSE, &sceneDsv);
             list->SetPipelineState(depthPipeline.Get()); geometry(visible);
         }
-        list->OMSetRenderTargets(3, targets, FALSE, &sceneDsv);
+        list->OMSetRenderTargets(4, targets, FALSE, &sceneDsv);
         list->SetPipelineState(camera.wireframe ? wireframePipeline.Get() : surfacePipeline.Get()); geometry(visible);
         transition(*list.Get(), albedo.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(), normal.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(), motion.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(), depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        transition(*list.Get(),triangleIds.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
+        std::vector<AtlasBatch> atlasBatches;
+        if(settings.materialAtlas!=MaterialAtlas::Off) {
+            UINT base=0;
+            const auto append=[&](D3D12_VERTEX_BUFFER_VIEW view,UINT count,ID3D12Resource* resource,bool deviceBuffer) {
+                if(!count)return;view.SizeInBytes=count*sizeof(GpuVertex);
+                atlasBatches.push_back({view,base,resource,deviceBuffer});base+=count/3;
+            };
+            append(terrain.view,terrain.count,terrain.resource.Get(),false);
+            for(const auto* page:visible)append(page->view,page->staging.count,page->vertices.Get(),true);
+            append(objects.view,objects.count,objects.resource.Get(),false);
+            prepareMaterialAtlas(atlasBatches,settings);
+        }
+        list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2);
+        if(settings.materialAtlas!=MaterialAtlas::Off)shadeMaterialAtlas(atlasBatches);
+        list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&scissor);
+        transition(*list.Get(),materialColor.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        transition(*list.Get(),materialNormal.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const D3D12_CPU_DESCRIPTOR_HANDLE materialTargets[]{target(buffers+14),target(buffers+15)};
+        list->OMSetRenderTargets(2,materialTargets,FALSE,nullptr);
+        list->SetPipelineState(settings.materialAtlas==MaterialAtlas::Off?materialPipeline.Get():atlasResolvePipeline.Get());list->DrawInstanced(3,1,0,0);
+        transition(*list.Get(),materialColor.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        transition(*list.Get(),materialNormal.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,3);
         if (settings.cloudsEnabled) {
             if (cloudTimestamps) list->EndQuery(cloudTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
             transition(*list.Get(), cloudLight.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -1012,6 +1095,7 @@ struct Dx12Renderer::Impl {
         const auto hdrTarget = target(buffers + 2);
         list->OMSetRenderTargets(1, &hdrTarget, FALSE, nullptr);
         list->SetPipelineState(lightingPipeline.Get()); list->DrawInstanced(3, 1, 0, 0);
+        list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,4);
         if (clipmapLines.count) {
             list->SetGraphicsRoot32BitConstant(1, 0, 1);
             list->SetPipelineState(linePipeline.Get());
@@ -1051,10 +1135,13 @@ struct Dx12Renderer::Impl {
             for (UINT i = 0; i < shadowCascadeCount; ++i)
                 shadowRead[i] = copyReadback(shadows.Get(), i, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
+        list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,5);
+        list->ResolveQueryData(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,6,materialTimestampReadback.Get(),0);
         transition(*list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
-        require(list->Close(), "Close draw command list");
+        const auto closeResult=list->Close();checkValidation();
+        require(closeResult, "Close draw command list");
         ID3D12CommandList* commands[]{list.Get()}; queue->ExecuteCommandLists(1, commands); submitted = true;
-        const HRESULT presented = swap->Present(1,0); wait(); require(presented, "Present frame");
+        const HRESULT presented = swap->Present(syncPresent?1:0,0); wait(); require(presented, "Present frame");
         if (copiedTerrain) {
             // The fence has completed every copy. Keep the draw buffer, release
             // the upload heap instead of retaining a second copy of all terrain.
@@ -1064,6 +1151,23 @@ struct Dx12Renderer::Impl {
             }
         }
         lastCloudTiming = {};
+        if(settings.materialAtlas!=MaterialAtlas::Off) {
+            void* data=nullptr;const D3D12_RANGE read{0,256},noWrites{0,0};
+            require(atlasReadback->Map(0,&read,&data),"Read atlas statistics");const auto* words=static_cast<const UINT*>(data);
+            lastMaterialTiming.charts=words[1];float scale;std::memcpy(&scale,words+5,sizeof(scale));
+            lastMaterialTiming.atlasScale=scale;lastMaterialTiming.graphErrors=words[2];lastMaterialTiming.packFailures=words[3];
+            lastMaterialTiming.packingFeatures=words[9];atlasReadback->Unmap(0,&noWrites);
+        }else{lastMaterialTiming.charts=lastMaterialTiming.graphErrors=lastMaterialTiming.packFailures=lastMaterialTiming.packingFeatures=0;lastMaterialTiming.atlasScale=1;}
+        lastMaterialTiming.atlasBytes=atlasCapacity+UINT64(atlasResolution)*atlasResolution*20;
+        lastMaterialTiming.materialBytes=terrainMaterialBytes;
+        {
+            void* data=nullptr;const D3D12_RANGE read{0,6*sizeof(UINT64)},noWrites{0,0};
+            require(materialTimestampReadback->Map(0,&read,&data),"Read material timestamps");
+            const auto* ticks=static_cast<const UINT64*>(data);const double ms=1000.0/double(timestampFrequency);
+            lastMaterialTiming.geometryMs=(ticks[1]-ticks[0])*ms;lastMaterialTiming.atlasMs=(ticks[2]-ticks[1])*ms;
+            lastMaterialTiming.materialMs=(ticks[3]-ticks[2])*ms;lastMaterialTiming.lightingMs=(ticks[4]-ticks[3])*ms;
+            lastMaterialTiming.frameMs=(ticks[5]-ticks[0])*ms;materialTimestampReadback->Unmap(0,&noWrites);
+        }
         if (cloudTimestamps && settings.cloudsEnabled) {
             const D3D12_RANGE read{0, 3 * sizeof(UINT64)}, noWrites{0, 0};
             void* timestampData{};
@@ -1087,9 +1191,21 @@ struct Dx12Renderer::Impl {
     }
 
     HWND window;
-    bool warp{}, submitted{}, debugLayer{};
+    bool warp{}, submitted{}, debugLayer{},syncPresent{true};
     RenderDiagnostics lastDiagnostics;
     CloudGpuTiming lastCloudTiming;
+    MaterialGpuTiming lastMaterialTiming;
+    ComPtr<ID3D12QueryHeap> materialTimestamps;
+    ComPtr<ID3D12Resource> materialTimestampReadback,materialColor,materialNormal;
+    std::array<ComPtr<ID3D12Resource>,4> terrainMaterials;
+    ComPtr<ID3D12PipelineState> materialPipeline;
+    std::array<ComPtr<ID3D12PipelineState>,std::size_t(AtlasKernel::Count)> atlasCompute;
+    ComPtr<ID3D12PipelineState> atlasBakePipeline,atlasResolvePipeline;
+    AtlasLayout currentAtlasLayout;
+    UINT64 terrainMaterialBytes{};
+    UINT64 atlasCapacity{};UINT atlasResolution{};
+    D3D12_RESOURCE_STATES atlasScratchState{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> atlasScratch,atlasConstants,atlasReadback,atlasColor,atlasNormal,atlasDepth,triangleIds;
     UINT64 timestampFrequency{};
     ComPtr<ID3D12QueryHeap> cloudTimestamps;
     ComPtr<ID3D12Resource> cloudTimestampReadback;
@@ -1155,12 +1271,14 @@ void Dx12Renderer::publishTerrainPages() {
 void Dx12Renderer::setClipmapLines(const std::vector<Vertex>& lines) { impl_->upload(impl_->clipmapLines, lines); }
 void Dx12Renderer::setShadowResolution(int resolution) { impl_->setShadowResolution(resolution); }
 void Dx12Renderer::resetTemporalHistory() { impl_->resetHistory(); }
+void Dx12Renderer::setVsync(bool enabled) { impl_->syncPresent=enabled; }
 void Dx12Renderer::enableCloudGpuTiming() { impl_->enableCloudGpuTiming(); }
 void Dx12Renderer::draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture, bool inspectPipeline) {
     impl_->draw(camera, objects, capture, inspectPipeline);
 }
 RenderDiagnostics Dx12Renderer::diagnostics() const { return impl_->lastDiagnostics; }
 CloudGpuTiming Dx12Renderer::cloudGpuTiming() const { return impl_->lastCloudTiming; }
+MaterialGpuTiming Dx12Renderer::materialGpuTiming() const { return impl_->lastMaterialTiming; }
 bool Dx12Renderer::isWarp() const { return impl_->warp; }
 
 }  // namespace voxel

@@ -39,6 +39,12 @@ struct RenderDiagnostics {
 struct CloudGpuTiming {
     double integrationMs{}, reconstructionMs{};
 };
+struct MaterialGpuTiming {
+    double geometryMs{}, atlasMs{}, materialMs{}, lightingMs{}, frameMs{};
+    unsigned charts{}, graphErrors{}, packFailures{}, packingFeatures{};
+    double atlasScale{1};
+    std::uint64_t atlasBytes{}, materialBytes{};
+};
 
 class Dx12Renderer {
 public:
@@ -53,9 +59,11 @@ public:
     void setShadowResolution(int resolution);
     void resetTemporalHistory();
     void enableCloudGpuTiming();
+    void setVsync(bool enabled);
     void draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture = {}, bool inspectPipeline = false);
     RenderDiagnostics diagnostics() const;
     CloudGpuTiming cloudGpuTiming() const;
+    MaterialGpuTiming materialGpuTiming() const;
     bool isWarp() const;
 private:
     struct Impl;

@@ -62,7 +62,7 @@ struct Options {
     int method{1};
     std::uint64_t seed{42};
     InvokerSettings invoker;
-    bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{};
+    bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{};
     int clipmapCaptureCount{};
     double voxelDensity{1};
@@ -164,6 +164,7 @@ Options readOptions() {
         else if (option == L"--capture-temporal") { result.captures = next(); result.temporalCaptures = true; }
         else if (option == L"--capture-stability") { result.captures = next(); result.stabilityCaptures = true; }
         else if (option == L"--capture-shadows") { result.captures = next(); result.shadowCaptures = true; }
+        else if (option == L"--capture-materials") {result.captures=next();result.materialCaptures=true;}
         else if (option == L"--replay-cloud-flight") result.cloudFlight = true;
         else if (option == L"--capture-cloud-flight") { result.captures = next(); result.cloudFlightCaptures = true; }
         else if (option == L"--capture-lod-ranges") { result.captures = next(); result.lodRangeCaptures = true; }
@@ -208,7 +209,25 @@ Options readOptions() {
             else if (value == L"dag" || value == L"3") result.method = 2;
             else if (value == L"vdb" || value == L"4") result.method = 3;
             else throw std::invalid_argument("Choose mesh, grid, dag or vdb");
-        } else if (!renderOption(shadowParameters) && !renderOption(atmosphereParameters) &&
+        } else if (option == L"--terrain-material") {
+            const auto text=next(); bool found=false;
+            for(std::size_t mode=0;mode<terrainMaterialNames.size();++mode) {
+                const std::string name=terrainMaterialNames[mode];
+                if(text==std::wstring(name.begin(),name.end())) {result.render.terrainMaterial=TerrainMaterial(mode);found=true;break;}
+            }
+            if(!found)throw std::invalid_argument("Choose legacy, triplanar, biplanar, stochastic or solid");
+        } else if (option == L"--material-atlas") {
+            const auto text=next();bool found=false;
+            for(std::size_t mode=0;mode<materialAtlasNames.size();++mode) {
+                const std::string name=materialAtlasNames[mode];
+                if(text==std::wstring(name.begin(),name.end())) {result.render.materialAtlas=MaterialAtlas(mode);found=true;break;}
+            }
+            if(!found)throw std::invalid_argument("Choose off, grid, fastatlas or tabi");
+        } else if (option == L"--material-atlas-resolution") {
+            const auto value=integer();
+            if(value!=1024 && value!=2048 && value!=4096)throw std::invalid_argument("Atlas resolution must be 1024, 2048 or 4096");
+            result.render.materialAtlasResolution=int(value);
+        } else if (!renderOption(terrainMaterialParameters) && !renderOption(shadowParameters) && !renderOption(atmosphereParameters) &&
                    !renderOption(cloudParameters) && !renderOption(taaParameters) &&
                    !renderOption(cloudTemporalParameters) && !renderOption(hdrParameters))
             throw std::invalid_argument("Unknown viewer option");
@@ -379,6 +398,7 @@ public:
     }
 
     int run() {
+        if(opts_.materialCaptures)return captureMaterials();
         if (opts_.shadowCaptures) return captureShadows();
         if (opts_.invokerStressCaptures) return captureInvokerStress();
         if (opts_.clipmapLoadingCaptures) return captureInvokerLoading();
@@ -1155,6 +1175,8 @@ private:
         report << "scenarios=passed\n";
         return 0;
     }
+
+    #include "viewer_materials.inl"
 
     int captureShadows() {
         std::filesystem::create_directories(opts_.captures);
@@ -2438,6 +2460,16 @@ private:
                     << L"   |   Collision " << memory.physics / mib
                     << L"   |   Metadata " << memory.metadata / mib;
         terrainMemory_ = terrainInfo.str();
+        const auto gpu=renderer_->materialGpuTiming();
+        std::wostringstream materialInfo;
+        materialInfo<<terrainMaterialLabels[int(opts_.render.terrainMaterial)]<<L" | "
+            <<materialAtlasLabels[int(opts_.render.materialAtlas)];
+        if(gpu.graphErrors||gpu.packFailures)materialInfo<<L" | DIRECT FALLBACK";
+        materialInfo<<std::fixed<<std::setprecision(3)
+            <<L" | GPU ms: atlas "<<gpu.atlasMs<<L", material "<<gpu.materialMs
+            <<L" | Charts "<<gpu.charts<<L" | Scale "<<gpu.atlasScale
+            <<std::setprecision(1)<<L" | GPU MiB: detail "<<gpu.materialBytes/mib<<L", atlas "<<gpu.atlasBytes/mib;
+        materialInfo_=materialInfo.str();
         RECT footer{};
         GetClientRect(window_, &footer);
         footer.top = std::max(0L, footer.bottom - footerHeight);
@@ -2480,18 +2512,20 @@ private:
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(220, 231, 243));
         const auto panel = cameraPanelRect();
-        RECT row{13, client.bottom - footerHeight + 9, client.right - 10, client.bottom - footerHeight + 30};
+        RECT row{13, client.bottom - footerHeight + 8, client.right - 10, client.bottom - footerHeight + 26};
         DrawTextW(dc, status_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         row.right = panel.left - 16;
-        row.top += 22;
-        row.bottom += 22;
+        row.top += 20;
+        row.bottom += 20;
         DrawTextW(dc, processMemory_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        row.top += 22;
-        row.bottom += 22;
+        row.top += 20;
+        row.bottom += 20;
         DrawTextW(dc, terrainMemory_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        row.top+=20;row.bottom+=20;
+        DrawTextW(dc,materialInfo_.c_str(),-1,&row,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
         SetTextColor(dc, RGB(152, 170, 193));
-        row.top += 22;
-        row.bottom += 22;
+        row.top += 20;
+        row.bottom += 20;
         std::wostringstream controlledHelp;
         controlledHelp << (manualControl_ ? L"Manual " : L"Cruise follow; WASD takes control. ") << std::setprecision(5) << opts_.invoker.controlSpeed
                        << L" m/s / Numpad +/- speed / WASD / Shift x3 / Drag to look / Tab target / Esc detach";
@@ -2663,7 +2697,7 @@ private:
     std::size_t nextTerrainUpload_{};
     bool fullTerrainBuild_{};
     std::size_t selected_{}, triangles_{};
-    std::wstring status_, processMemory_, terrainMemory_, lodLegend_;
+    std::wstring status_, processMemory_, terrainMemory_, materialInfo_, lodLegend_;
     std::wstring cameraTitle_;
     std::array<std::wstring, 4> cameraValues_;
     bool closed_{}, dragging_{}, surface_{}, lodTint_{}, showRanges_{}, wireframe_{}, paused_{};

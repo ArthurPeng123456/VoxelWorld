@@ -3,14 +3,17 @@ Texture2D<float4> gNormal : register(t1);
 Texture2DArray<float> shadowMaps : register(t3);
 Texture2D<float4> hdrScene : register(t4);
 SamplerComparisonState shadowSampler : register(s0);
+Texture2D<float4> resolvedMaterialColor : register(t22);
+Texture2D<float4> resolvedMaterialNormal : register(t23);
 
-struct GBuffer { float4 albedo : SV_Target0; float4 normal : SV_Target1; float4 motion : SV_Target2; };
-GBuffer surfacePS(Surface input) {
+struct GBuffer { float4 albedo : SV_Target0; float4 normal : SV_Target1; float4 motion : SV_Target2; uint primitiveRecord : SV_Target3; };
+GBuffer surfacePS(Surface input,uint primitive:SV_PrimitiveID) {
     GBuffer result;
     result.albedo = input.material;
     int code = int(round(input.material.a * 255));
     result.normal = float4(normalize(input.normal), code == 253 ? 0.35 : code == 254 ? 0.5 : 0.85);
     result.motion = float4(clipUv(input.previous), input.previous.z > 0.5 ? input.previous.w : -1, code);
+    result.primitiveRecord=primitiveBase+primitive+1;
     return result;
 }
 
@@ -26,6 +29,33 @@ float3 terrainAlbedo(int lod, float2 profile, float detail) {
     return float3(0.35, 0.41, 0.47) + float3(0.31, 0.18, 0.06) * height +
            float3(0.09, 0.04, 0.03) * (profile.y * detail);
 }
+
+struct MaterialTargets { float4 color : SV_Target0; float4 normal : SV_Target1; };
+MaterialTargets evaluateSurfaceGrad(float3 relative,float3 derivativeX,float3 derivativeY,float4 normalData,float4 source,float2 screenPixel) {
+    MaterialTargets result;
+    result.color=source;result.normal=normalData;
+    uint code=(uint)round(source.a*255);
+    if(code>=253 || normalData.w<=0)return result;
+    float distance=length(relative),metersPerPixel=distance/max(1,0.5*renderParams.y*projection.y);
+    float detail=1-smoothstep(32,256,metersPerPixel);
+    float3 radial=normalize(planetEyeHi.xyz+(planetEyeLo.xyz+relative));
+    float3 normal=normalize(lerp(radial,normalData.xyz,detail));
+    float roughness=normalData.w,footprint=metersPerPixel/max(0.24,dot(normal,-normalize(relative)));
+    float3 albedo;
+    if(terrainParams.x>0.5 && sunlight.w<0.5)
+        albedo=geologyMaterial(radial,relative,source.rgb,footprint,detail,normal,roughness);
+    else albedo=terrainAlbedo(code,source.rg,detail);
+    if(sunlight.w<0.5)applyMaterialDetail(relative,derivativeX,derivativeY,screenPixel,albedo,normal,roughness);
+    result.color=float4(albedo,source.a);result.normal=float4(normal,roughness);return result;
+}
+MaterialTargets evaluateMaterial(float2 screenPixel) {
+    int2 pixel=int2(screenPixel);
+    float4 source=gAlbedo.Load(int3(pixel,0)),normalData=gNormal.Load(int3(pixel,0));
+    float depth=gDepth.Load(int3(pixel,0));
+    float3 relative=cameraRay(screenPixel/renderParams.xy)*(projection.z/max(1e-12,depth));
+    return evaluateSurfaceGrad(relative,ddx(relative),ddy(relative),normalData,source,screenPixel);
+}
+MaterialTargets materialPS(Sky input) { return evaluateMaterial(input.clip.xy); }
 
 float4 shadowVS(float3 hi : POSITION0, float3 lo : POSITION1) : SV_Position {
     DF3 translated = df3Sub(df3(hi, lo), df3(cameraEyeHi.xyz, cameraEyeLo.xyz));
@@ -105,11 +135,10 @@ float4 deferredPS(Sky input) : SV_Target {
             }
         }
         shadowNormal = normal;
-        [branch] if (terrainParams.x > 0.5 && sunlight.w < 0.5) {
-            float footprint = metersPerPixel / max(0.24, dot(normal, -viewDirection));
-            albedo = geologyMaterial(radial, relative, material.rgb, footprint, detail, normal, roughness);
-        } else albedo = terrainAlbedo(code, material.rg, detail);
     }
+    float4 shadedNormal=resolvedMaterialNormal.Load(int3(pixel,0));
+    normal=normalize(shadedNormal.xyz);roughness=shadedNormal.w;
+    albedo=resolvedMaterialColor.Load(int3(pixel,0)).rgb;
     float diffuse = max(0, dot(normal, sunlight.xyz));
     float shadow = visibility(relative, shadowNormal, viewDepth);
     if (code < 253) shadow *= cloudGroundShadow(planetEyeHi.xyz + (planetEyeLo.xyz + relative));

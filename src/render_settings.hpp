@@ -18,8 +18,21 @@ constexpr bool validShadowResolution(int resolution) {
 }
 
 enum class ToneMapping { Aces, Reinhard, Linear };
+enum class TerrainMaterial { Legacy, Triplanar, Biplanar, Stochastic, Solid };
+enum class MaterialAtlas { Off, Grid, FastAtlas, Tabi };
+inline constexpr std::array<const wchar_t*,5> terrainMaterialLabels{
+    L"Legacy procedural", L"Triplanar (3 projections)", L"Biplanar (2 projections)",
+    L"Stochastic (1 projection + TAA)", L"Solid 3D + surface gradient"};
+inline constexpr std::array<const char*,5> terrainMaterialNames{"legacy","triplanar","biplanar","stochastic","solid"};
+inline constexpr std::array<const wchar_t*,4> materialAtlasLabels{L"Direct shading",L"Grid atlas baseline",L"FastAtlas (2025)",L"TABI (2026)"};
+inline constexpr std::array<const char*,4> materialAtlasNames{"off","grid","fastatlas","tabi"};
 
 struct RenderSettings {
+    TerrainMaterial terrainMaterial{TerrainMaterial::Legacy};
+    MaterialAtlas materialAtlas{MaterialAtlas::Off};
+    double materialPeriodM{2}, materialNormalStrength{1}, materialContrast{1};
+    double materialLodBias{}, materialVariance{1}, materialShadingRate{1};
+    int materialAtlasResolution{2048};
     bool shadowsEnabled{true};
     int shadowResolution{shadowResolutions.front()};
     double shadowDistanceKm{200}, shadowSplitBlend{0.85};
@@ -65,6 +78,14 @@ inline constexpr std::array shadowParameters{
     RenderParameter{L"--shadow-normal-bias", L"Normal bias multiplier", &RenderSettings::shadowNormalBias, 0, 8},
     RenderParameter{L"--shadow-depth-bias", L"Depth bias multiplier", &RenderSettings::shadowDepthBias, 0, 8}
 };
+inline constexpr std::array terrainMaterialParameters{
+    RenderParameter{L"--material-period-m",L"Detail period (m)",&RenderSettings::materialPeriodM,0.125,64},
+    RenderParameter{L"--material-normal",L"Normal strength",&RenderSettings::materialNormalStrength,0,4},
+    RenderParameter{L"--material-contrast",L"Color contrast",&RenderSettings::materialContrast,0,3},
+    RenderParameter{L"--material-lod-bias",L"Mip bias",&RenderSettings::materialLodBias,-3,4},
+    RenderParameter{L"--material-variance",L"Normal variance to roughness",&RenderSettings::materialVariance,0,3},
+    RenderParameter{L"--material-shading-rate",L"Atlas shading rate",&RenderSettings::materialShadingRate,0.25,2}
+};
 inline constexpr std::array atmosphereParameters{
     RenderParameter{L"--atmosphere-height-km", L"Thickness (km)", &RenderSettings::atmosphereHeightKm, 1, 1000},
     RenderParameter{L"--rayleigh-height-km", L"Rayleigh scale (km at 100 km)", &RenderSettings::rayleighHeightKm, 0.1, 100},
@@ -104,6 +125,8 @@ inline constexpr std::array cloudTemporalParameters{
 };
 
 inline bool sameHistorySettings(const RenderSettings& a, const RenderSettings& b) {
+    if (a.terrainMaterial != b.terrainMaterial || a.materialAtlas != b.materialAtlas ||
+        a.materialAtlasResolution != b.materialAtlasResolution) return false;
     if (a.shadowsEnabled != b.shadowsEnabled || a.shadowResolution != b.shadowResolution ||
         a.atmosphereEnabled != b.atmosphereEnabled || a.cloudsEnabled != b.cloudsEnabled ||
         a.cloudSteps != b.cloudSteps || a.taaEnabled != b.taaEnabled || a.taaSamples != b.taaSamples ||
@@ -113,7 +136,7 @@ inline bool sameHistorySettings(const RenderSettings& a, const RenderSettings& b
         return true;
     };
     // Histories store unexposed linear HDR; exposure and tone mapping are post effects.
-    return equal(shadowParameters) && equal(atmosphereParameters) && equal(cloudParameters) &&
+    return equal(terrainMaterialParameters) && equal(shadowParameters) && equal(atmosphereParameters) && equal(cloudParameters) &&
            equal(taaParameters) && equal(cloudTemporalParameters);
 }
 

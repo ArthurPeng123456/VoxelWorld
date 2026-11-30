@@ -46,7 +46,7 @@ GPU 测试包含 166 组数据，覆盖 df64 运算、毫米高度、地平线�
 
 DX12 地形顶点按空间分组缓存到 GPU。主视图和每级阴影各自剔除落在绘制范围外的分组。
 
-原生查看器的 RGBA8 G-buffer 保存地形高度、坡度与坑缘材质权重、其他物体的线性材质颜色及材质标记。RGBA16F G-buffer 保存世界法线与粗糙度，RGBA32F 保存前帧屏幕位置、前帧视图深度和材质标记，另有可读取的 D32 反向深度。全屏光照阶段从深度重建相机相对位置，计算方向光、环境光、镜面高光、级联阴影和大气空气透视。天空和调试线框也在线性 HDR 空间合成，经过 TAA 后统一处理曝光、ACES filmic 近似曲线和 sRGB 输出转换。场景颜色使用 `R16G16B16A16_FLOAT`，可以保留大于 1 的亮度；当前显示输出为色调映射后的 sRGB/SDR。[HDR 渲染参考](https://github.com/microsoft/DirectXTK12/wiki/Using-HDR-rendering) · [色调映射曲线来源](https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/)
+原生查看器的 RGBA8 G-buffer 保存地形高度、坡度与坑缘材质权重、其他物体的线性材质颜色及材质标记。RGBA16F G-buffer 保存世界法线与粗糙度，RGBA32F 保存前帧屏幕位置、前帧视图深度和材质标记，另有可读取的 D32 反向深度和 R32_UINT 三角形标识。独立材质阶段写入两张 RGBA16F 颜色、法线/粗糙度缓冲，可选择直接求值或按需图集。全屏光照阶段从深度重建相机相对位置，计算方向光、环境光、镜面高光、级联阴影和大气空气透视。天空和调试线框也在线性 HDR 空间合成，经过 TAA 后统一处理曝光、ACES filmic 近似曲线和 sRGB 输出转换。场景颜色使用 `R16G16B16A16_FLOAT`，可以保留大于 1 的亮度；当前显示输出为色调映射后的 sRGB/SDR。[HDR 渲染参考](https://github.com/microsoft/DirectXTK12/wiki/Using-HDR-rendering) · [色调映射曲线来源](https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/)
 
 地形着色使用程序化海拔与其梯度生成的平滑法线。随着网格采样间距和每像素覆盖面积增大，细节逐步过渡到星球径向法线和基准颜色。远景大气光程也平滑过渡到参考球面深度。截图验证在关闭大气和阴影的轨道画面中检查环纹及块边界。
 
@@ -102,7 +102,7 @@ python scripts/validate-cloud-flight.py results-cloud-flight
 
 ### TAA 与体积云时域重建
 
-默认开启 TAA，流程为 G-buffer → 云积分与云时域重建 → 延迟 HDR 光照 → 场景 TAA → 输出锐化、曝光与色调映射。投影采用 Halton(2,3) 亚像素抖动，可选择 8 / 16 / 32 帧周期，默认 16 帧、1 像素范围。场景历史在未曝光的线性 HDR 空间累积，使用深度和材质拒绝、YCoCg 邻域与方差裁剪、亮度加权混合，以及随运动降低的历史权重。锐化仅作用于最终输出，不反馈到历史。
+默认开启 TAA，流程为 G-buffer → 地表材质/可选图集 → 云积分与云时域重建 → 延迟 HDR 光照 → 场景 TAA → 输出锐化、曝光与色调映射。投影采用 Halton(2,3) 亚像素抖动，可选择 8 / 16 / 32 帧周期，默认 16 帧、1 像素范围。场景历史在未曝光的线性 HDR 空间累积，使用深度和材质拒绝、YCoCg 邻域与方差裁剪、亮度加权混合，以及随运动降低的历史权重。锐化仅作用于最终输出，不反馈到历史。
 
 场景 TAA 的输出与历史统一保存在不抖动的像素网格上：用当前投影偏移重建抖动后的 HDR 输入，再从运动数据中扣除上一帧投影偏移，并补偿选中深度样本的亚像素位置。天空也使用同一套坐标约定。直接把抖动后的栅格颜色输出到固定屏幕，会使整个画面跟随 Halton 序列高频晃动，即使历史重投影本身是正确的。这里保留投影抖动的抗锯齿采样作用，在重建阶段去掉它对最终画面位置的影响。
 
@@ -126,7 +126,7 @@ python scripts/validate-temporal-captures.py results-temporal
 python scripts/validate-temporal-captures.py results-temporal-warp
 ```
 
-`--capture-temporal` 生成 36 个视图及 GPU 报告。它用 16 个独立抖动样本的线性 HDR 均值验证静态边缘误差，检查移动刚体的运动数据与色彩拖影、平移视角、相机切换、窗口缩放、10¹² 米公共平移、云采样档位、关闭／重启 TAA、前景遮挡出现和移除后的补采样，以及风驱动重投影。测试也输出中央 256² 像素的原始与累积 HDR 数据，避免仅凭色调映射后的截图判断抗锯齿。修正输出网格后，专项场景边缘 RMSE 约降低 63%，移动目标未检测到长色彩拖影，公共平移基准逐像素一致。轨道测试充分预热后，二相与四相云的主射线积分步数约为全采样的 50% 和 26%；这衡量主射线工作量，不等同于整个渲染器的耗时或帧率倍率。GPU 精度测试还编译全部 10 个发布版着色器入口。
+`--capture-temporal` 生成 36 个视图及 GPU 报告。它用 16 个独立抖动样本的线性 HDR 均值验证静态边缘误差，检查移动刚体的运动数据与色彩拖影、平移视角、相机切换、窗口缩放、10¹² 米公共平移、云采样档位、关闭／重启 TAA、前景遮挡出现和移除后的补采样，以及风驱动重投影。测试也输出中央 256² 像素的原始与累积 HDR 数据，避免仅凭色调映射后的截图判断抗锯齿。修正输出网格后，专项场景边缘 RMSE 约降低 63%，移动目标未检测到长色彩拖影，公共平移基准逐像素一致。轨道测试充分预热后，二相与四相云的主射线积分步数约为全采样的 50% 和 26%；这衡量主射线工作量，不等同于整个渲染器的耗时或帧率倍率。GPU 精度测试还编译发布版的图形、材质和图集计算着色器入口。
 
 连续帧稳定性使用另一组固定机位、冻结模拟时间的场景验证。每组预热 64 帧，再采集 32 帧，覆盖无云轨道、全／二相云轨道、二相／四相云地平线，以及关闭投影抖动或云积分抖动的对照组。脚本检查历史连续有效、GPU 数值有限性和画面亮度的帧间二阶差分 RMS，避免单张截图通过但连续画面抖动。相对修复前的同机位结果，无云场景高频变化从 6.020 降到 0.229（约减少 96%），默认二相云轨道从 6.266 降到 0.788（约减少 87%），四相云地平线从 0.772 降到 0.140（约减少 82%）；数值单位为 8 位显示亮度级，属于这些固定测试场景的结果。
 
@@ -141,7 +141,7 @@ python scripts/validate-temporal-stability.py results-stability --baseline resul
 
 ### 渲染设置
 
-工具栏 **`Render settings...`** 打开包含 **CSM / Atmosphere / Clouds / TAA / HDR** 五个 tab 页的设置窗口。切换页签保留尚未应用的输入；点击 `Apply` 验证全部页面、应用到当前场景并清空时域历史，`Defaults` 恢复各页初始参数，`Cancel` 放弃本次编辑。`J`、`H`、`V` 和 `[` / `]` 继续快速切换阴影、大气、云和曝光。
+工具栏 **`Render settings...`** 打开包含 **CSM / Atmosphere / Clouds / TAA / HDR / Terrain** 六个 tab 页的设置窗口。切换页签保留尚未应用的输入；点击 `Apply` 验证全部页面、应用到当前场景并清空时域历史，`Defaults` 恢复各页初始参数，`Cancel` 放弃本次编辑。`J`、`H`、`V` 和 `[` / `]` 继续快速切换阴影、大气、云和曝光。
 
 | 分组 | 可调参数 |
 | --- | --- |
@@ -150,6 +150,7 @@ python scripts/validate-temporal-stability.py results-stability --baseline resul
 | 体积云 | 开关、云底、厚度、覆盖、消光、天气与云团尺度、风速、细节与自阴影强度、采样质量、时域重建开关、全／二相／四相采样、历史权重、深度拒绝、射线抖动 |
 | TAA | 开关、8 / 16 / 32 帧抖动周期、历史权重、抖动范围、方差裁剪 gamma、深度拒绝、运动响应、输出锐化、相机切换的距离与角度阈值 |
 | HDR | 曝光（−10 到 +10 EV）和色调映射（ACES、Reinhard、线性裁剪） |
+| Terrain | 材质方式、图集算法/分辨率、细节周期、法线/对比、mip、方差补偿和着色比例 |
 
 `Thickness (km)` 同时调整大气外边界和密度曲线的垂直尺度。Rayleigh 与 Mie 的尺度高度按 100 公里厚度填写，运行时随厚度等比缩放。例如默认 Rayleigh 尺度高度为 8 公里，厚度调到 200 公里时对应的实际尺度高度为 16 公里。轨道截图验证固定机位，只切换 100 公里与 300 公里厚度，检查外缘光晕的变化。
 
@@ -186,7 +187,7 @@ TAA 使用 `--taa` / `--no-taa`、`--taa-samples 8|16|32`、`--taa-history`、`-
 | 开关大气散射和地形空气透视（默认开启） | `H` 或 `Atmosphere [H]` |
 | 开关行星体积云（默认开启） | `V` 或 `Clouds [V]` |
 | 开关 CSM 阴影（默认开启） | `J` 或 `Shadows [J]` |
-| 调整 CSM、大气、云、TAA 和 HDR | 工具栏 `Render settings...` 的对应 tab 页 |
+| 调整 CSM、大气、云、TAA、HDR 和地表材质 | 工具栏 `Render settings...` 的对应 tab 页 |
 | 选择星球地形和材质 | 工具栏 `Terrain` |
 | 降低／提高曝光 0.5 EV | `[` / `]` |
 | 向当前 Invoker 附近投放一组球、胶囊和盒子 | `B` |
@@ -242,6 +243,34 @@ Mars Craters 的默认大气厚度为 **300 km**，云底为 **6 km**、云层�
 预设使用当前工程的星球尺度和 LOD。区域起伏和坑形进入四种后端共用的 SDF。新预设的完全空区和实心区在远离零面时压缩为常量块。两套新材质使用连续的球面色区和 64、16、4 米三档程序化纹理，随屏幕像素覆盖范围渐隐。4 米层包含材质法线起伏。F 从轨道切到 Invoker 附近，滚轮可拉近看颗粒和坑壁。
 
 火星预设使用约 4,600 个显式大型撞击坑与五级按球面位置和种子实时计算的中小型撞击坑。小坑可叠加在较老盆地内部。体素 LOD 决定能解析的最小坑形，轨道视角保留可分辨的大盆地。火星截图验证另外访问两个远离初始 Invoker 的区域，采集近地画面并检查当地的碰撞。
+
+### 地表细节与材质图集对比
+
+`Render settings... → Terrain` 可独立选择五种材质求值方式，以及四种着色路径：
+
+| 材质方式 | 用途 |
+| --- | --- |
+| Legacy procedural | 保留原有程序化材质，作为基线 |
+| Triplanar | 标准三轴投影，混合三组颜色和梯度 |
+| Biplanar | 保留两个主要投影方向 |
+| Stochastic | 每像素选择一个投影，依赖 TAA 累积；关闭 TAA 自动恢复三轴混合 |
+| Solid 3D | 直接采样三维颜色和表面梯度，切面与洞壁无需 UV |
+
+着色路径有 `Direct shading`、逐帧按需的 `Grid atlas baseline`、论文方法的 `FastAtlas (2025)` 和 `TABI (2026)`。图集路径在当前可见三角形上建立共享边连通分区、投影参数化、GPU 装箱，再重新光栅化实际几何进行材质着色和回采；无需为整颗星球预分配纹理。地形网格发布后按新的拓扑重建图集。这里的图集不跨帧保留着色，也不是六面球面虚拟纹理。算法细节与当前边界见 [MATERIALS.md](MATERIALS.md)。
+
+可调细节周期（米）、法线强度、颜色对比、纹理 mip 偏移、梯度方差补偿、图集着色比例，以及 1024² / 2048² / 4096² 图集。默认保留 Legacy + Direct，切换后重置 TAA 历史。状态栏单列材质类型、图集准备和材质着色的 GPU 毫秒数、图块数、实际缩放率与显存估算。图集准备、重绘和回采有额外成本；投影数或纹理读取数减少不保证帧率提升。
+
+```powershell
+.\build-windows-native\dist\VoxelWorldViewer.exe --terrain mars --terrain-material solid
+.\build-windows-native\dist\VoxelWorldViewer.exe --terrain mars --terrain-material biplanar --material-atlas fastatlas --material-atlas-resolution 1024 --material-shading-rate 0.5
+.\build-windows-native\dist\VoxelWorldViewer.exe --terrain mars --terrain-material solid --material-atlas tabi --material-period-m 2 --material-normal 1 --material-contrast 1 --material-lod-bias 0 --material-variance 1
+.\build-windows-native\dist\VoxelWorldViewer.exe --capture-materials results-materials --terrain mars --lod0-range 32
+python scripts/validate-material-captures.py results-materials
+```
+
+`--capture-materials` 对所有五种材质与四种路径使用相同镜头、冻结时间和 TAA 预热，输出 Mars、平面、纹理 LOD、SDF 挖坑切面与 10¹² 米平移对照，以及关闭垂直同步并预热后的逐帧 GPU 时间、静止帧、JSON 指标和可离线打开的 `material-report.html` 滑块对比。显式设置非 `off` 的 `--material-atlas` 可只测该路径。记录的 `material_ms` 包含图集烘焙和回采，或直接材质求值；`pipeline_ms` 从 GBuffer 到色调映射，不含 CSM、上传和 Present。SDF 挖坑是专用测试夹具，项目仍未提供交互式编辑笔刷。
+
+新增 `voxel_material_atlas` 回归验证真实 GPU 装箱的排序、确定性、边界、两像素图块间距、TABI 的凹口及混合优化路径，以及共享边分区和大坐标近裁剪。它和原有测试一起由 CTest 执行；`--hardware` 可单独测试硬件 GPU。
 
 ### 体素网格精度
 
