@@ -408,6 +408,19 @@ void appendNumberLabel(std::vector<Vertex>& lines, Vec point, const std::wstring
     appendStrokeText(lines, point - right * (width * 0.5) + up * height * 0.35, text, height, right, up, material);
 }
 
+// Support radius of a shape along a unit direction: how far its surface sits
+// from its centre, which is exactly how far the centre must be lifted from a
+// reported contact point to make the volume rest on the surface.
+double shapeSupport(const Shape& shape, Vec direction) {
+    const double scale = length(direction);
+    if (scale < 1e-9) return 0;
+    const Vec d = direction / scale;
+    if (shape.kind == ShapeKind::Sphere) return shape.size.x;
+    if (shape.kind == ShapeKind::Capsule) return shape.size.x + std::abs(dot(d, shape.axes[2])) * shape.size.z;
+    return std::abs(dot(d, shape.axes[0])) * shape.size.x + std::abs(dot(d, shape.axes[1])) * shape.size.y +
+           std::abs(dot(d, shape.axes[2])) * shape.size.z;
+}
+
 Vec moveOnPlanet(const Planet& planet, Vec position, Vec tangent, double meters) {
     const double angle = meters / length(position);
     return planet.surface(unit(unit(position) * std::cos(angle) + tangent * std::sin(angle)));
@@ -1343,6 +1356,12 @@ private:
     // Solid poses for the inspected sweep cast: start pose muted steel, the mesh
     // answer orange, the active backend's answer cyan. Real geometry, so the poses
     // read as volumes instead of wireframe outlines.
+    //
+    // Hit::position is the *surface* point where the shape touches the terrain, not
+    // its centre (Bullet reports the contact point, and fieldSweep projects the
+    // sampled point onto the shape surface). Drawing the volume centred there buries
+    // half of it underground, so the centre is lifted by the shape's support radius
+    // along the reported normal.
     void appendSweepSolids() {
         if (!sweepComparison_ || sweepRanked_.empty()) return;
         const SweepCastSample& cast = sweepComparison_->casts[focusedSweepCast()];
@@ -1350,9 +1369,14 @@ private:
             if (cast.shape.kind == ShapeKind::Box) appendBox(objects_, cast.shape, center, color(tint, 254));
             else appendRound(objects_, cast.shape, center, color(tint, 253));
         };
+        const auto resting = [&](const Hit& hit) {
+            const double normal = length(hit.normal);
+            const Vec outward = normal > 1e-9 ? hit.normal / normal : unit(hit.position);
+            return hit.position + outward * shapeSupport(cast.shape, outward);
+        };
         add(cast.from, {0.42, 0.52, 0.68});
-        if (cast.mesh.state == Hit::State::Contact) add(cast.mesh.position, {1.0, 0.55, 0.12});
-        if (cast.field.state == Hit::State::Contact) add(cast.field.position, {0.15, 0.85, 1.0});
+        if (cast.mesh.state == Hit::State::Contact) add(resting(cast.mesh), {1.0, 0.55, 0.12});
+        if (cast.field.state == Hit::State::Contact) add(resting(cast.field), {0.15, 0.85, 1.0});
     }
 
     Camera camera() const {
