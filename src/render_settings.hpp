@@ -26,13 +26,22 @@ inline constexpr std::array<const wchar_t*,5> terrainMaterialLabels{
 inline constexpr std::array<const char*,5> terrainMaterialNames{"legacy","triplanar","biplanar","stochastic","solid"};
 inline constexpr std::array<const wchar_t*,4> materialAtlasLabels{L"Direct shading",L"Grid atlas baseline",L"FastAtlas (2025)",L"TABI (2026)"};
 inline constexpr std::array<const char*,4> materialAtlasNames{"off","grid","fastatlas","tabi"};
+inline constexpr std::array<const wchar_t*,3> detilingLabels{L"Periodic (comparison)",L"Random tiles",L"Histogram-preserving random tiles"};
+inline constexpr std::array<const char*,3> detilingNames{"off","random","histogram"};
 
 struct RenderSettings {
-    TerrainMaterial terrainMaterial{TerrainMaterial::Legacy};
+    bool vsyncEnabled{true};
+    bool freeCameraGroundGuard{true};
+    double cameraClearanceM{0.3};
+    TerrainMaterial terrainMaterial{TerrainMaterial::Biplanar};
     MaterialAtlas materialAtlas{MaterialAtlas::Off};
     double materialPeriodM{2}, materialNormalStrength{1}, materialContrast{1};
     double materialLodBias{}, materialVariance{1}, materialShadingRate{1};
     int materialAtlasResolution{2048};
+    bool surfaceEnabled{true},surfaceLayers{true},surfaceHeightBlend{true},surfaceMacro{true},surfaceDistanceLod{true};
+    int surfaceDetiling{2},surfaceLayerLimit{2},surfacePaintLayer{};
+    double surfaceHeightWidth{0.18},surfaceMacroStrength{0.25},surfaceMacroScale{48};
+    double surfaceLodStart{0.08},surfaceLodEnd{0.65},surfaceBrushRadius{3};
     bool shadowsEnabled{true};
     int shadowResolution{shadowResolutions.front()};
     double shadowDistanceKm{200}, shadowSplitBlend{0.85};
@@ -86,6 +95,17 @@ inline constexpr std::array terrainMaterialParameters{
     RenderParameter{L"--material-variance",L"Normal variance to roughness",&RenderSettings::materialVariance,0,3},
     RenderParameter{L"--material-shading-rate",L"Atlas shading rate",&RenderSettings::materialShadingRate,0.25,2}
 };
+inline constexpr std::array surfaceParameters{
+    RenderParameter{L"--surface-height-width",L"Height blend width",&RenderSettings::surfaceHeightWidth,0.01,1},
+    RenderParameter{L"--surface-macro-strength",L"Macro variation strength",&RenderSettings::surfaceMacroStrength,0,1},
+    RenderParameter{L"--surface-macro-scale-m",L"Patch scale (m)",&RenderSettings::surfaceMacroScale,4,4096},
+    RenderParameter{L"--surface-lod-start",L"LOD fade start (tile/pixel)",&RenderSettings::surfaceLodStart,0.001,2},
+    RenderParameter{L"--surface-lod-end",L"LOD fade end (tile/pixel)",&RenderSettings::surfaceLodEnd,0.002,4},
+    RenderParameter{L"--surface-brush-radius-m",L"Paint radius (m)",&RenderSettings::surfaceBrushRadius,0.1,100}
+};
+inline constexpr std::array cameraParameters{
+    RenderParameter{L"--camera-clearance-m",L"Ground clearance (m)",&RenderSettings::cameraClearanceM,0.05,100}
+};
 inline constexpr std::array atmosphereParameters{
     RenderParameter{L"--atmosphere-height-km", L"Thickness (km)", &RenderSettings::atmosphereHeightKm, 1, 1000},
     RenderParameter{L"--rayleigh-height-km", L"Rayleigh scale (km at 100 km)", &RenderSettings::rayleighHeightKm, 0.1, 100},
@@ -127,6 +147,8 @@ inline constexpr std::array cloudTemporalParameters{
 inline bool sameHistorySettings(const RenderSettings& a, const RenderSettings& b) {
     if (a.terrainMaterial != b.terrainMaterial || a.materialAtlas != b.materialAtlas ||
         a.materialAtlasResolution != b.materialAtlasResolution) return false;
+    if(a.surfaceEnabled!=b.surfaceEnabled || a.surfaceLayers!=b.surfaceLayers || a.surfaceHeightBlend!=b.surfaceHeightBlend || a.surfaceMacro!=b.surfaceMacro ||
+       a.surfaceDistanceLod!=b.surfaceDistanceLod || a.surfaceDetiling!=b.surfaceDetiling || a.surfaceLayerLimit!=b.surfaceLayerLimit)return false;
     if (a.shadowsEnabled != b.shadowsEnabled || a.shadowResolution != b.shadowResolution ||
         a.atmosphereEnabled != b.atmosphereEnabled || a.cloudsEnabled != b.cloudsEnabled ||
         a.cloudSteps != b.cloudSteps || a.taaEnabled != b.taaEnabled || a.taaSamples != b.taaSamples ||
@@ -136,7 +158,7 @@ inline bool sameHistorySettings(const RenderSettings& a, const RenderSettings& b
         return true;
     };
     // Histories store unexposed linear HDR; exposure and tone mapping are post effects.
-    return equal(terrainMaterialParameters) && equal(shadowParameters) && equal(atmosphereParameters) && equal(cloudParameters) &&
+    return equal(terrainMaterialParameters) && equal(surfaceParameters) && equal(shadowParameters) && equal(atmosphereParameters) && equal(cloudParameters) &&
            equal(taaParameters) && equal(cloudTemporalParameters);
 }
 

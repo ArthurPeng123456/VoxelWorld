@@ -1,4 +1,5 @@
 #include "dx12_renderer.hpp"
+#include "terrain_material_data.hpp"
 #include "lod_range_dialog.hpp"
 #include "render_settings_dialog.hpp"
 #include "world.hpp"
@@ -9,6 +10,7 @@
 #include <shellapi.h>
 #include <psapi.h>
 #include <windowsx.h>
+#include <imm.h>
 #include <tbb/parallel_for.h>
 #include <tbb/task_arena.h>
 
@@ -28,7 +30,7 @@ constexpr wchar_t windowClass[] = L"VoxelWorldWindow";
 constexpr wchar_t viewportClass[] = L"VoxelWorldViewport";
 constexpr int footerHeight = 128;
 constexpr int cameraPanelWidth = 340;
-constexpr int cameraPanelHeight = 90;
+constexpr int cameraPanelHeight = 108;
 enum FooterPage { FooterOverview, FooterLod, FooterMemory, FooterRendering, FooterControls, FooterPageCount };
 constexpr int footerCommandFirst = 400;
 constexpr std::array<const wchar_t*, FooterPageCount> footerPageLabels{
@@ -67,7 +69,7 @@ struct Options {
     int method{1};
     std::uint64_t seed{42};
     InvokerSettings invoker;
-    bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{};
+    bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{};
     int clipmapCaptureCount{};
     double voxelDensity{1};
@@ -126,6 +128,30 @@ Options readOptions() {
             return false;
         };
         if (option == L"--warp") result.warp = true;
+        else if (option == L"--vsync") result.render.vsyncEnabled = true;
+        else if (option == L"--no-vsync") result.render.vsyncEnabled = false;
+        else if (option == L"--free-camera-ground") result.render.freeCameraGroundGuard=true;
+        else if (option == L"--no-free-camera-ground") result.render.freeCameraGroundGuard=false;
+        else if (option == L"--surface") result.render.surfaceEnabled=true;
+        else if (option == L"--no-surface") result.render.surfaceEnabled=false;
+        else if (option == L"--surface-layers") result.render.surfaceLayers=true;
+        else if (option == L"--no-surface-layers") result.render.surfaceLayers=false;
+        else if (option == L"--surface-height-blend") result.render.surfaceHeightBlend=true;
+        else if (option == L"--no-surface-height-blend") result.render.surfaceHeightBlend=false;
+        else if (option == L"--surface-macro") result.render.surfaceMacro=true;
+        else if (option == L"--no-surface-macro") result.render.surfaceMacro=false;
+        else if (option == L"--surface-lod") result.render.surfaceDistanceLod=true;
+        else if (option == L"--no-surface-lod") result.render.surfaceDistanceLod=false;
+        else if (option == L"--surface-detiling") {
+            const auto value=next();bool found=false;
+            for(int mode=0;mode<3;++mode){const std::string name=detilingNames[mode];if(value==std::wstring(name.begin(),name.end())){result.render.surfaceDetiling=mode;found=true;}}
+            if(!found)throw std::invalid_argument("--surface-detiling requires off, random or histogram");
+        } else if (option == L"--surface-layer-limit") {
+            const auto value=integer();if(value!=1 && value!=2 && value!=4)throw std::invalid_argument("--surface-layer-limit requires 1, 2 or 4");
+            result.render.surfaceLayerLimit=int(value);
+        } else if (option == L"--surface-paint-layer") {
+            const auto value=integer();if(value>3)throw std::invalid_argument("--surface-paint-layer requires 0..3");result.render.surfacePaintLayer=int(value);
+        }
         else if (option == L"--no-shadows") result.render.shadowsEnabled = false;
         else if (option == L"--no-atmosphere") result.render.atmosphereEnabled = false;
         else if (option == L"--clouds") result.render.cloudsEnabled = true;
@@ -166,9 +192,11 @@ Options readOptions() {
         } else if (option == L"--morton") result.morton = true;
         else if (option == L"--capture-dir") result.captures = next();
         else if (option == L"--capture-clouds") { result.captures = next(); result.cloudCaptures = true; }
+        else if (option == L"--capture-cloud-grazing") {result.captures=next();result.cloudGrazingCaptures=true;}
         else if (option == L"--capture-temporal") { result.captures = next(); result.temporalCaptures = true; }
         else if (option == L"--capture-stability") { result.captures = next(); result.stabilityCaptures = true; }
         else if (option == L"--capture-shadows") { result.captures = next(); result.shadowCaptures = true; }
+        else if (option == L"--capture-surfaces") {result.captures=next();result.surfaceCaptures=true;}
         else if (option == L"--capture-materials") {result.captures=next();result.materialCaptures=true;}
         else if (option == L"--replay-cloud-flight") result.cloudFlight = true;
         else if (option == L"--capture-cloud-flight") { result.captures = next(); result.cloudFlightCaptures = true; }
@@ -232,7 +260,7 @@ Options readOptions() {
             const auto value=integer();
             if(value!=1024 && value!=2048 && value!=4096)throw std::invalid_argument("Atlas resolution must be 1024, 2048 or 4096");
             result.render.materialAtlasResolution=int(value);
-        } else if (!renderOption(terrainMaterialParameters) && !renderOption(shadowParameters) && !renderOption(atmosphereParameters) &&
+        } else if (!renderOption(cameraParameters) && !renderOption(surfaceParameters) && !renderOption(terrainMaterialParameters) && !renderOption(shadowParameters) && !renderOption(atmosphereParameters) &&
                    !renderOption(cloudParameters) && !renderOption(taaParameters) &&
                    !renderOption(cloudTemporalParameters) && !renderOption(hdrParameters))
             throw std::invalid_argument("Unknown viewer option");
@@ -243,6 +271,7 @@ Options readOptions() {
     for (std::size_t field = 0; field < terrainRenderFields.size(); ++field)
         if (!renderOverrides[field]) result.render.*terrainRenderFields[field] = defaults.*terrainRenderFields[field];
     if (!validInvokerSettings(result.invoker)) throw std::invalid_argument("Invalid Invoker settings");
+    if(result.render.surfaceLodEnd<=result.render.surfaceLodStart)throw std::invalid_argument("Surface LOD fade end must be greater than start");
     if (result.clipmapCaptures) {
         result.clipmapCaptureCount = result.invoker.count;
         result.invoker.count = std::min(2, result.invoker.count);
@@ -376,6 +405,10 @@ public:
                                    width, height, nullptr, nullptr, instance, this);
         if (!window_) throw std::runtime_error("Create the viewer window failed");
         viewport_ = CreateWindowExW(0, viewportClass, nullptr, WS_CHILD | WS_VISIBLE, 0, 0, 1, 1, window_, nullptr, instance, this);
+        // Game hotkeys must receive VK_P/WASD rather than IME composition.
+        // Settings controls keep their own default input contexts.
+        ImmAssociateContext(window_, nullptr);
+        ImmAssociateContext(viewport_, nullptr);
         if (!viewport_) throw std::runtime_error("Create the Direct3D viewport failed");
         for (int i = 0; i < int(toolbarButtons.size()); ++i) {
             buttons_[i] = CreateWindowExW(0, L"BUTTON", toolbarButtons[i].label, WS_VISIBLE | WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
@@ -404,6 +437,8 @@ public:
     }
 
     int run() {
+        if(opts_.cloudGrazingCaptures)return captureCloudGrazing();
+        if(opts_.surfaceCaptures)return captureSurfaces();
         if(opts_.materialCaptures)return captureMaterials();
         if (opts_.shadowCaptures) return captureShadows();
         if (opts_.invokerStressCaptures) return captureInvokerStress();
@@ -660,6 +695,7 @@ private:
     }
 
     void rebuild() {
+        cameraTerrain_={};++cameraTerrainRevision_;
         world_.reset();
         clipmapPositions_.clear();
         clipmapForecast_ = {};
@@ -743,7 +779,9 @@ private:
             moveInvoker(ahead, sideways, elapsed, down(VK_SHIFT));
         } else {
             const double vertical = double(down('E')) - double(down('Q'));
+            const Vec before=flight_.position();
             flight_.move(ahead, sideways, vertical, elapsed, flightSpeed_ * (down(VK_SHIFT) ? 5 : 1));
+            resolveFreeCameraMovement(before);
         }
     }
 
@@ -904,6 +942,7 @@ private:
     }
 
     void applyTerrain(const WorldStats& stats, bool force) {
+        ++cameraTerrainRevision_;
         // The same batch becomes visible to rendering and collision before the next frame.
         renderer_->publishTerrainPages();
         if (force) {
@@ -928,6 +967,7 @@ private:
         for (std::size_t i = 0; i < invokers_.size(); ++i) {
             groundInvoker(invokers_[i], world_->chunks, planet_.elevationRange(), invokerGround_[i]);
         }
+        constrainFreeCamera();
         if (showRanges_ && (force || stats.windowsChanged)) refreshRanges();
     }
 
@@ -1184,6 +1224,8 @@ private:
     }
 
     #include "viewer_materials.inl"
+    #include "viewer_surfaces.inl"
+    #include "viewer_cloud_grazing.inl"
 
     int captureShadows() {
         std::filesystem::create_directories(opts_.captures);
@@ -1211,6 +1253,7 @@ private:
         appendRound(objects, sampleShape(2, {0,0,1}), origin + Vec{3,0,1}, color({0.15,0.6,0.75}, 254));
         renderer_->setTerrain(ground);
         Camera view{};
+        view.settings.vsyncEnabled = opts_.render.vsyncEnabled;
         view.eye = origin + Vec{5,-12,7};
         view.forward = unit(origin + Vec{0,0,0.7} - view.eye);
         view.right = unit(cross(view.forward, {0,0,1})); view.up = cross(view.right, view.forward);
@@ -2250,6 +2293,7 @@ private:
                     world_.reset();
                     planet_ = std::move(next);
                     opts_.terrain = preset;
+                    renderer_->setMaterialEdits(materialPaint_[std::size_t(preset)]);
                     const auto defaults = defaultRenderSettings(preset);
                     for (const auto field : terrainRenderFields) opts_.render.*field = defaults.*field;
                     freeView_ = false;
@@ -2270,6 +2314,7 @@ private:
                     renderer_->setShadowResolution(next.shadowResolution);
                     renderer_->resetTemporalHistory();
                     opts_.render = next;
+                    constrainFreeCamera();
                 } catch (const std::exception& error) {
                     const auto message = std::string("Could not apply the requested shadow-map size.\n") + error.what();
                     MessageBoxA(window_, message.c_str(), "Render settings", MB_OK | MB_ICONERROR);
@@ -2288,6 +2333,7 @@ private:
                 flightSpeed_ = std::clamp(altitude * 0.05, 1.0, 1000000.0);
             }
             freeView_ = !freeView_;
+            constrainFreeCamera();
         } else if (command == Tint) lodTint_ = !lodTint_;
         else if (command == Wireframe) wireframe_ = !wireframe_;
         else if (command == Atmosphere) opts_.render.atmosphereEnabled = !opts_.render.atmosphereEnabled;
@@ -2342,6 +2388,18 @@ private:
         else if (code == 'L') action(Tint);
         else if (code == 'K') action(Ranges);
         else if (code == VK_F2) action(Wireframe);
+        else if (code == VK_F3) { opts_.render.vsyncEnabled = !opts_.render.vsyncEnabled; updateFooter(); }
+        else if (code == VK_F4) {opts_.render.freeCameraGroundGuard=!opts_.render.freeCameraGroundGuard;constrainFreeCamera();updateFooter();}
+        else if (code == 'P') {
+            auto& paint=materialPaint_[std::size_t(opts_.terrain)];
+            if(GetKeyState(VK_CONTROL)&0x8000)paint.clear();
+            else {
+                const auto view=camera();const auto hit=meshRay(world_->chunks,view.eye,view.eye+view.forward*100000.0);
+                if(hit.state!=Hit::State::Contact)return true;
+                paint.push_back({hit.position-view.planetCenter,opts_.render.surfaceBrushRadius,unsigned(opts_.render.surfacePaintLayer),1});
+            }
+            renderer_->setMaterialEdits(paint);updateFooter();
+        }
         else if (code == 'H') action(Atmosphere);
         else if (code == 'V') action(Clouds);
         else if (code == 'J') action(Shadows);
@@ -2549,6 +2607,8 @@ private:
         std::wostringstream fpsInfo;
         if (fps_ > 0) fpsInfo << std::fixed << std::setprecision(0) << fps_ << L" FPS";
         else fpsInfo << L"-- FPS";
+        fpsInfo << L" | GPU " << std::fixed << std::setprecision(2) << gpu.totalMs
+                << L" ms | VSync " << (opts_.render.vsyncEnabled ? L"On" : L"Off");
         footerFps_ = fpsInfo.str();
 
         std::wostringstream overview;
@@ -2582,7 +2642,13 @@ private:
         footerPages_[FooterLod] = lodInfo.str();
 
         std::wostringstream memoryInfo;
-        memoryInfo << std::fixed << std::setprecision(1) << L"Process MiB: ";
+        const auto gpuMemory = renderer_->gpuMemoryInfo();
+        memoryInfo << std::fixed << std::setprecision(1);
+        if (gpuMemory.available)
+            memoryInfo << (gpuMemory.shared ? L"GPU shared" : L"GPU local") << L" MiB (process): "
+                       << gpuMemory.usage / mib << L" / " << gpuMemory.budget / mib << L" budget\r\n";
+        else memoryInfo << L"GPU memory (process): N/A\r\n";
+        memoryInfo << L"Process MiB: ";
         if (haveProcessMemory)
             memoryInfo << L"RAM " << process.WorkingSetSize / mib << L" | Private commit " << process.PrivateUsage / mib
                        << L" | Peak RAM " << process.PeakWorkingSetSize / mib;
@@ -2596,7 +2662,12 @@ private:
         std::wostringstream rendering;
         rendering << terrainMaterialLabels[int(opts_.render.terrainMaterial)] << L" | " << materialAtlasLabels[int(opts_.render.materialAtlas)];
         if (gpu.graphErrors || gpu.packFailures) rendering << L" | DIRECT FALLBACK";
+        if(!opts_.render.surfaceEnabled || opts_.render.terrainMaterial==TerrainMaterial::Legacy)rendering<<L"\r\nSurface: original reference";
+        else rendering << L"\r\nSurface: " << detilingLabels[opts_.render.surfaceDetiling] << L" | Layers "
+                  << (opts_.render.surfaceLayers?opts_.render.surfaceLayerLimit:1) << L" | Height " << (opts_.render.surfaceHeightBlend?L"On":L"Off")
+                  << L" | Paint volumes " << materialPaint_[std::size_t(opts_.terrain)].size();
         rendering << std::fixed << std::setprecision(3)
+                  << L"\r\nGPU frame " << gpu.totalMs << L" ms | Uploads " << gpu.uploadMs << L" ms | CSM " << gpu.shadowMs << L" ms"
                   << L"\r\nGPU ms: GBuffer " << gpu.geometryMs << L" | Atlas " << gpu.atlasMs
                   << L" | Material " << gpu.materialMs << L" | Light " << gpu.lightingMs << L" | Pipeline " << gpu.frameMs
                   << L"\r\nCharts " << gpu.charts << L" | Scale " << gpu.atlasScale
@@ -2606,17 +2677,18 @@ private:
         else rendering << L"Off";
         rendering << L" | Atmosphere " << (opts_.render.atmosphereEnabled ? L"On" : L"Off")
                   << L" | Clouds " << (opts_.render.cloudsEnabled ? L"On" : L"Off")
-                  << L" | TAA " << (opts_.render.taaEnabled ? L"On" : L"Off");
+                  << L" | TAA " << (opts_.render.taaEnabled ? L"On" : L"Off")
+                  << L" | VSync " << (opts_.render.vsyncEnabled ? L"On" : L"Off") << L" [F3]";
         footerPages_[FooterRendering] = rendering.str();
 
         std::wostringstream controls;
-        if (freeView_) controls << L"WASD: move | Q/E: down/up | Shift: x5 | Wheel: speed\r\nDrag: look | C: free camera";
+        if (freeView_) controls << L"WASD: move | Q/E: down/up | Shift: x5 | Wheel: speed\r\nDrag: look | C: free camera | F4: terrain guard " << (opts_.render.freeCameraGroundGuard?L"On":L"Off");
         else if (controlling_)
             controls << (manualControl_ ? L"Manual: " : L"Cruise follow; WASD takes control: ")
                      << std::setprecision(5) << opts_.invoker.controlSpeed << L" m/s | Numpad +/-: speed | Shift: x3\r\n"
                      << L"WASD: move | Drag: look | Wheel: zoom | Tab: next Invoker | Esc: detach | C: free camera";
         else controls << L"Drag: orbit | Wheel: zoom | Tab: next Invoker | Space: pause | B: drop | C: free camera";
-        controls << L"\r\nF2: wireframe | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure\r\n" << lodLegend_
+        controls << L"\r\nF2: wireframe | F3: VSync | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure\r\nP: paint material at screen center | Ctrl+P: clear paint | Render settings > Surface\r\n" << lodLegend_
                  << L"\r\nStatus panel: wheel to scroll | Ctrl+A/C: select/copy | Esc: return to viewport";
         footerPages_[FooterControls] = controls.str();
         refreshFooterText();
@@ -2633,13 +2705,46 @@ private:
                 client.right - 12, client.bottom - 6};
     }
 
+    double cameraTerrainRadius(Vec eye) {
+        const Vec direction=unit(eye);
+        if(!cameraTerrain_.valid || length(direction-cameraTerrain_.direction)*planetRadius>0.001) {
+            cameraTerrain_.analyticRadius=planetRadius+planet_.elevation(direction);
+            cameraTerrain_.direction=direction;
+        }
+        if(!cameraTerrain_.valid || length(eye-cameraTerrain_.eye)>1e-8 || cameraTerrain_.revision!=cameraTerrainRevision_) {
+            Vec meshPoint=eye;
+            const bool nearSurface=length(eye)<planetRadius+planet_.elevationRange().upper+10000;
+            const bool mesh=nearSurface && world_ && groundInvoker(meshPoint,world_->chunks,planet_.elevationRange(),cameraTerrain_.support);
+            cameraTerrain_.radius=std::max(cameraTerrain_.analyticRadius,mesh?length(meshPoint)-invokerGroundClearance:0.0);
+            cameraTerrain_.eye=eye;cameraTerrain_.revision=cameraTerrainRevision_;cameraTerrain_.valid=true;
+        }
+        return cameraTerrain_.radius;
+    }
+    bool constrainFreeCamera() {
+        if(!freeView_ || !opts_.render.freeCameraGroundGuard || !world_)return false;
+        const Vec eye=flight_.position();const double minimum=cameraTerrainRadius(eye)+opts_.render.cameraClearanceM;
+        if(length(eye)>=minimum)return false;
+        flight_.setPosition(unit(eye)*minimum);
+        return true;
+    }
+    void resolveFreeCameraMovement(Vec before) {
+        if(!freeView_ || !opts_.render.freeCameraGroundGuard || !world_)return;
+        if(length(flight_.position()-before)>1e-9) {
+            const auto hit=meshRay(world_->chunks,before,flight_.position());
+            if(hit.state==Hit::State::Contact)
+                flight_.setPosition(hit.position+unit(hit.position)*opts_.render.cameraClearanceM);
+        }
+        constrainFreeCamera();
+    }
     void updateCameraInfo(const Camera& view) {
         const auto mode = freeView_ ? std::wstring(L"Free") : controlling_
             ? L"Invoker " + std::to_wstring(selected_ + 1) : surface_ ? std::wstring(L"Surface") : std::wstring(L"Orbit");
-        const auto title = L"Camera world (m) | " + mode;
-        const std::array<double, 4> values{view.eye.x, view.eye.y, view.eye.z,
-            length(view.eye - view.planetCenter) - planetRadius};
-        std::array<std::wstring, 4> text;
+        const Vec localEye=view.eye-view.planetCenter;
+        const double agl=length(localEye)-cameraTerrainRadius(localEye);
+        const auto title = agl < -0.01 ? L"Camera (m) | "+mode+L" | BELOW TERRAIN" : L"Camera world (m) | " + mode;
+        const std::array<double, 5> values{view.eye.x, view.eye.y, view.eye.z,
+            length(localEye) - planetRadius,agl};
+        std::array<std::wstring, 5> text;
         for (std::size_t i = 0; i < values.size(); ++i) {
             std::wostringstream value;
             value << std::fixed << std::setprecision(3) << values[i];
@@ -2662,13 +2767,15 @@ private:
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(220, 231, 243));
         const auto panel = cameraPanelRect();
-        RECT fpsRow{panel.left - 116, client.bottom - footerHeight + 5, panel.left - 16, client.bottom - footerHeight + 27};
+        int footerTabsRight = 12;
+        for (int width : footerPageWidths) footerTabsRight += width + 4;
+        RECT fpsRow{footerTabsRight + 8, client.bottom - footerHeight + 5, panel.left - 16, client.bottom - footerHeight + 27};
         SetTextColor(dc, RGB(117, 211, 231));
         DrawTextW(dc, footerFps_.c_str(), -1, &fpsRow, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         RECT cameraRow{panel.left, panel.top, panel.right, panel.top + 18};
         SetTextColor(dc, RGB(117, 211, 231));
         DrawTextW(dc, cameraTitle_.c_str(), -1, &cameraRow, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        constexpr const wchar_t* labels[]{L"X", L"Y", L"Z", L"Alt (sphere)"};
+        constexpr const wchar_t* labels[]{L"X", L"Y", L"Z", L"Alt (sphere)", L"AGL (terrain)"};
         for (std::size_t i = 0; i < cameraValues_.size(); ++i) {
             cameraRow.top += 18; cameraRow.bottom += 18;
             SetTextColor(dc, RGB(152, 170, 193));
@@ -2805,6 +2912,10 @@ private:
     }
 
     Options opts_;
+    std::array<std::vector<SurfaceMaterialEdit>,3> materialPaint_;
+    struct CameraTerrainCache {Vec eye{},direction{};double analyticRadius{},radius{};std::uint64_t revision{};InvokerGround support;bool valid{};};
+    CameraTerrainCache cameraTerrain_;
+    std::uint64_t cameraTerrainRevision_{};
     Planet planet_;
     int method_, pending_{};
     HWND window_{}, viewport_{};
@@ -2839,7 +2950,7 @@ private:
     std::size_t selected_{}, triangles_{};
     std::wstring status_, processMemory_, terrainMemory_, lodLegend_;
     std::wstring cameraTitle_;
-    std::array<std::wstring, 4> cameraValues_;
+    std::array<std::wstring, 5> cameraValues_;
     bool closed_{}, dragging_{}, surface_{}, lodTint_{}, showRanges_{}, wireframe_{}, paused_{};
     bool freeView_{}, controlling_{}, manualControl_{};
     FreeCamera flight_;

@@ -40,11 +40,21 @@ struct CloudGpuTiming {
     double integrationMs{}, reconstructionMs{};
 };
 struct MaterialGpuTiming {
+    // Historical comparison scope: GBuffer through tone mapping/readback.
     double geometryMs{}, atlasMs{}, materialMs{}, lightingMs{}, frameMs{};
+    // Full rendering scope includes GPU uploads and CSM, excludes capture copies and Present.
+    double totalMs{}, uploadMs{}, shadowMs{};
+    bool vsyncEnabled{true}, tearingEnabled{};
     unsigned charts{}, graphErrors{}, packFailures{}, packingFeatures{};
     double atlasScale{1};
     std::uint64_t atlasBytes{}, materialBytes{};
 };
+struct GpuMemoryInfo {
+    std::uint64_t usage{}, budget{};
+    bool available{}, shared{};
+};
+// Planet-local volumetric paint; independent of triangles, LOD and camera origin.
+struct SurfaceMaterialEdit { Vec center; double radius{3}; unsigned layer{}; double strength{1}; };
 
 class Dx12Renderer {
 public:
@@ -59,11 +69,12 @@ public:
     void setShadowResolution(int resolution);
     void resetTemporalHistory();
     void enableCloudGpuTiming();
-    void setVsync(bool enabled);
+    void setMaterialEdits(const std::vector<SurfaceMaterialEdit>& edits);
     void draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture = {}, bool inspectPipeline = false);
     RenderDiagnostics diagnostics() const;
     CloudGpuTiming cloudGpuTiming() const;
     MaterialGpuTiming materialGpuTiming() const;
+    GpuMemoryInfo gpuMemoryInfo() const;
     bool isWarp() const;
 private:
     struct Impl;

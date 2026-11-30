@@ -27,6 +27,14 @@ cbuffer Camera : register(b0) {
     float4 materialDetail; // period meters, normal strength, contrast, mip bias
     float4 materialAtlas; // atlas width/height and runtime packing state
     float4 materialOrigin; // CPU double modulo of the planet-local camera position
+    float4 surfaceMode; // layers, height blend, detiling (off/random/histogram), maximum layers
+    float4 surfaceParams; // height blend width, macro strength, macro meters, footprint LOD enabled
+    float4 surfaceLod; // detail fade start/end in periods per pixel, macro enabled, edit count
+    float4 tilePhase[3]; // triangular-grid camera fraction xy, periodic UV fraction zw
+    int4 tileCell[3]; // signed triangular-grid camera cell, exact CPU double decomposition
+    float4 macroPhase;
+    int4 macroCell;
+    int4 detailCell;
 };
 cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);

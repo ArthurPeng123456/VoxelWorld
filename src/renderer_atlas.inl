@@ -45,7 +45,7 @@ void ensureAtlas(UINT triangles,const RenderSettings& settings) {
         device->CreateShaderResourceView(atlasScratch.Get(),&view,shaderView(24));
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};uav.Format=DXGI_FORMAT_R32_TYPELESS;uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;
         uav.Buffer.NumElements=UINT(atlasCapacity/4);uav.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
-        device->CreateUnorderedAccessView(atlasScratch.Get(),nullptr,&uav,shaderView(32));
+        device->CreateUnorderedAccessView(atlasScratch.Get(),nullptr,&uav,shaderView(40));
     }
     if(!atlasConstants) {
         createBuffer(atlasConstants,256,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,D3D12_RESOURCE_FLAG_NONE);

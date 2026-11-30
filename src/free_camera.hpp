@@ -17,6 +17,8 @@ public:
     }
 
     Vec position() const { return position_; }
+    // Position correction must not rebuild the flight frame or change yaw/pitch.
+    void setPosition(Vec position) { position_ = position; }
     Vec right() const { return initialRight_ * std::cos(yaw_) - initialForward_ * std::sin(yaw_); }
     Vec forward() const {
         return (initialForward_ * std::cos(yaw_) + initialRight_ * std::sin(yaw_)) * std::cos(pitch_)

@@ -21,6 +21,12 @@ R"voxelshader(
 @VOXEL_TERRAIN_DETAIL_SHADER@
 )voxelshader"
 R"voxelshader(
+@VOXEL_SURFACE_TILING_SHADER@
+)voxelshader"
+R"voxelshader(
+@VOXEL_SURFACE_LAYERS_SHADER@
+)voxelshader"
+R"voxelshader(
 @VOXEL_CLOUD_SHADER@
 )voxelshader"
 R"voxelshader(

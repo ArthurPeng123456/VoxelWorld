@@ -32,8 +32,12 @@ int captureMaterials() {
     std::filesystem::create_directories(opts_.captures);
     SetWindowPos(window_,nullptr,0,0,1280,850,SWP_NOMOVE|SWP_NOZORDER);
     surface_=controlling_=true;freeView_=false;paused_=true;
-    renderer_->setClipmapLines({});renderer_->setVsync(false);buildObjects();
+    renderer_->setClipmapLines({});buildObjects();
     Camera view=camera();view.timeSeconds=0;
+    view.settings.vsyncEnabled=false;
+    // Keep the historical projection/atlas benchmark as a stable reference;
+    // the new layered pipeline has its own --capture-surfaces suite.
+    view.settings.surfaceEnabled=false;
     view.settings.cloudsEnabled=view.settings.atmosphereEnabled=view.settings.shadowsEnabled=false;
     std::vector<MaterialAtlas> atlases;
     if(opts_.render.materialAtlas==MaterialAtlas::Off)atlases={MaterialAtlas::Off,MaterialAtlas::Grid,MaterialAtlas::FastAtlas,MaterialAtlas::Tabi};

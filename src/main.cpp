@@ -937,6 +937,11 @@ void selfTest() {
         check(std::abs(dot(camera.forward(), camera.right())) < 1e-10 &&
               std::abs(dot(camera.forward(), camera.up())) < 1e-10 &&
               std::abs(length(camera.forward()) - 1) < 1e-10, "camera pitch limit preserves an orthonormal frame");
+        const Vec heldForward=camera.forward(),heldRight=camera.right(),heldUp=camera.up();
+        camera.setPosition(eye);
+        check(length(camera.position()-eye)<1e-10 && length(camera.forward()-heldForward)<1e-12 &&
+              length(camera.right()-heldRight)<1e-12 && length(camera.up()-heldUp)<1e-12,
+              "camera terrain position correction preserves look and roll");
         FreeCamera subdivided;
         camera.reset({}, {0, 1, 0}, {0, 0, 1});
         subdivided.reset({}, {0, 1, 0}, {0, 0, 1});

@@ -1,6 +1,7 @@
 #include "atlas_layout.hpp"
 #include "shaders.hpp"
 #include "terrain_material_data.hpp"
+#include "surface_coordinates.hpp"
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -64,6 +65,14 @@ struct Gpu {
         auto& shader=shaders[name];
         if(!shader) {
             std::string source=shaderSource;
+            if(std::string(name)=="surfaceAddressTestCS")source+=R"hlsl(
+                cbuffer SurfaceProbe : register(b3) {float4 surfaceProbe[8];};
+                [numthreads(32,1,1)] void surfaceAddressTestCS(uint id:SV_DispatchThreadID) {
+                    if(id>=24)return;uint axis=id%3;
+                    float2 skew=surfaceSkew(surfaceProbe[id/3].xyz,axis);
+                    uint2 cell=uint2(tileCell[axis].xy+int2(floor(skew)))&0x0fffffffu;
+                    atlasWork.Store4(id*16,uint4(cell,asuint(frac(skew))));
+                })hlsl";
             if(std::string(name)=="atlasProjectionTestCS")source+=R"hlsl(
                 [numthreads(32,1,1)] void atlasProjectionTestCS(uint i:SV_GroupIndex) {
                     float4 planes=float4(0,1,-1,0.0001);
@@ -77,6 +86,45 @@ struct Gpu {
             require(hr,name);require(device->CreateComputeShader(code->GetBufferPointer(),code->GetBufferSize(),nullptr,&shader),name);
         }
         context->CSSetShader(shader.Get(),nullptr,0);context->Dispatch(std::max(1u,groups),1,1);
+    }
+    void surfaceAddresses() {
+        auto buffer=[&](UINT bytes,UINT bind,UINT misc,const void* data,UINT usage=D3D11_USAGE_DEFAULT) {
+            D3D11_BUFFER_DESC desc{};desc.ByteWidth=bytes;desc.BindFlags=bind;desc.MiscFlags=misc;desc.Usage=D3D11_USAGE(usage);
+            if(usage==D3D11_USAGE_STAGING)desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            D3D11_SUBRESOURCE_DATA initial{data,0,0};ComPtr<ID3D11Buffer> result;
+            require(device->CreateBuffer(&desc,data?&initial:nullptr,&result),"Create surface coordinate test buffer");return result;
+        };
+        auto work=buffer(512,D3D11_BIND_UNORDERED_ACCESS,D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,nullptr);
+        auto read=buffer(512,0,0,nullptr,D3D11_USAGE_STAGING);
+        D3D11_UNORDERED_ACCESS_VIEW_DESC desc{};desc.Format=DXGI_FORMAT_R32_TYPELESS;desc.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
+        desc.Buffer.NumElements=128;desc.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
+        ComPtr<ID3D11UnorderedAccessView> uav;require(device->CreateUnorderedAccessView(work.Get(),&desc,&uav),"Create surface coordinate test UAV");
+        const Vec bases[]{{0,0,0},{5321233.571,-1458130.530,3185600.265},{-5321233.571,1458130.530,-3185600.265}};
+        for(auto base:bases)for(double period:{0.125,1.0,1.7,64.0})for(auto offset:{Vec{0.001,-0.003,0.002},Vec{-3.123,4.73,-2.718}}) {
+            const Vec eye=base+offset;const auto address=surfaceCoordinates(eye,period,48);
+            float frame[240]{};frame[180]=float(period);
+            std::memcpy(frame+204,address.tilePhase,sizeof(address.tilePhase));std::memcpy(frame+216,address.tileCell,sizeof(address.tileCell));
+            float probes[8][4]{};Vec points[8];
+            for(int i=0;i<8;++i){points[i]=base+Vec{0.173+i*0.317,-0.241+i*0.513,0.197-i*0.271};const auto delta=points[i]-eye;for(int axis=0;axis<3;++axis)probes[i][axis]=float(delta[axis]);}
+            auto constants=buffer(sizeof(frame),D3D11_BIND_CONSTANT_BUFFER,0,frame);
+            auto positions=buffer(sizeof(probes),D3D11_BIND_CONSTANT_BUFFER,0,probes);
+            context->CSSetConstantBuffers(0,1,constants.GetAddressOf());context->CSSetConstantBuffers(3,1,positions.GetAddressOf());
+            context->CSSetUnorderedAccessViews(0,1,uav.GetAddressOf(),nullptr);dispatch("surfaceAddressTestCS",1);
+            ID3D11UnorderedAccessView* empty=nullptr;context->CSSetUnorderedAccessViews(0,1,&empty,nullptr);context->CopyResource(read.Get(),work.Get());
+            D3D11_MAPPED_SUBRESOURCE mapped{};require(context->Map(read.Get(),0,D3D11_MAP_READ,0,&mapped),"Read surface addresses");
+            const auto* actual=static_cast<const UINT*>(mapped.pData);
+            for(int i=0;i<8;++i)for(int axis=0;axis<3;++axis) {
+                const double u=points[i][(axis+1)%3]/period,v=points[i][(axis+2)%3]/period;
+                const double skew[]{u-v*0.5773502691896258,v*1.1547005383792515};
+                for(int c=0;c<2;++c) {
+                    const double expected=skew[c];const auto cell=std::int64_t(std::floor(expected));
+                    const auto index=(i*3+axis)*4;
+                    if(actual[index+c]!=(UINT(cell)&0x0fffffffu) || std::abs(floating(actual[index+2+c])-(expected-std::floor(expected)))>0.002)
+                        throw std::runtime_error("Surface material moved when the camera crossed a random tile cell");
+                }
+            }
+            context->Unmap(read.Get(),0);
+        }
     }
     void graph(double translation) {
         struct SourceVertex {float hi[3],lo[3],normal[3];UINT color;};
@@ -107,7 +155,7 @@ struct Gpu {
         D3D11_UNORDERED_ACCESS_VIEW_DESC view{};view.Format=DXGI_FORMAT_R32_TYPELESS;view.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
         view.Buffer.NumElements=layout.bytes/4;view.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;ComPtr<ID3D11UnorderedAccessView> uav;
         require(device->CreateUnorderedAccessView(work.Get(),&view,&uav),"Create chart graph UAV");
-        float camera[192]{};camera[8]=camera[13]=camera[18]=camera[20]=camera[21]=1;camera[22]=0.1f;camera[104]=camera[105]=64;
+        float camera[240]{};camera[8]=camera[13]=camera[18]=camera[20]=camera[21]=1;camera[22]=0.1f;camera[104]=camera[105]=64;
         for(int axis=0;axis<3;++axis){camera[axis]=float(translation);camera[axis+4]=float(translation-double(camera[axis]));}
         UINT config[64]{};std::memcpy(config,r.data(),sizeof(r));const UINT draw[]{0,0,0,6};
         auto cb0=buffer(sizeof(camera),D3D11_BIND_CONSTANT_BUFFER,0,0,camera);
@@ -254,6 +302,16 @@ int main(int argc,char** argv) {
             const auto mips=makeTerrainMaterial(volume,32);
             if(mips.front().edge!=32||mips.back().edge!=1)throw std::runtime_error("Incomplete material mips");
         }
+        gpu.surfaceAddresses();
+        const auto library=makeSurfaceLibrary(32);
+        for(const auto& layer:library) {
+            if(layer.mips.size()!=6 || layer.gaussian.size()!=6 || layer.inverse.size()!=256*6*4)
+                throw std::runtime_error("Incomplete surface library mip/CDF tables");
+            const auto& data=layer.mips[0].gradient;
+            auto lo=255u,hi=0u;for(std::size_t i=2;i<data.size();i+=4){lo=std::min(lo,unsigned(data[i]));hi=std::max(hi,unsigned(data[i]));}
+            if(hi-lo<15)throw std::runtime_error("Surface height channel has no usable relief");
+        }
+        std::cout<<"Surface random tile addresses: three axes, negative coordinates, Earth scale, camera cell crossings and fractional periods passed\n";
         std::cout<<"Atlas packing: bounds, two-pixel gutters, sorting, determinism and material mip chains passed\n";
         return 0;
     }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}

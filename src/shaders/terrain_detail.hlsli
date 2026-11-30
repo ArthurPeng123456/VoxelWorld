@@ -1,24 +1,24 @@
-Texture2D<float4> terrainColor2D : register(t18);
-Texture2D<float4> terrainGradient2D : register(t19);
+Texture2DArray<float4> terrainColor2D : register(t18);
+Texture2DArray<float4> terrainGradient2D : register(t19);
 Texture3D<float4> terrainColor3D : register(t20);
 Texture3D<float4> terrainGradient3D : register(t21);
 SamplerState materialSampler : register(s3);
 
-struct MaterialDetail { float4 color; float3 gradient; float moment; };
+struct MaterialDetail { float4 color; float3 gradient; float moment; float height; };
 float2 planeUv(float3 p, uint axis) { return axis == 0 ? p.yz : axis == 1 ? p.zx : p.xy; }
 MaterialDetail sampleMaterialPlane(float3 p, float3 dx, float3 dy, uint axis) {
     float2 uv=planeUv(p,axis), gx=planeUv(dx,axis), gy=planeUv(dy,axis);
     MaterialDetail d;
-    d.color=terrainColor2D.SampleGrad(materialSampler,uv,gx,gy);
-    float4 g=terrainGradient2D.SampleGrad(materialSampler,uv,gx,gy);
+    d.color=terrainColor2D.SampleGrad(materialSampler,float3(uv,0),gx,gy);
+    float4 g=terrainGradient2D.SampleGrad(materialSampler,float3(uv,0),gx,gy);
     float2 slope=g.rg*2-1;
     d.gradient=axis==0?float3(0,slope.x,slope.y):axis==1?float3(slope.y,0,slope.x):float3(slope,0);
-    d.moment=g.a*3;
+    d.moment=g.a*3;d.height=g.b;
     return d;
 }
 MaterialDetail materialBlend(MaterialDetail a,MaterialDetail b,float weight) {
     a.color=lerp(a.color,b.color,weight);a.gradient=lerp(a.gradient,b.gradient,weight);
-    a.moment=lerp(a.moment,b.moment,weight);return a;
+    a.moment=lerp(a.moment,b.moment,weight);a.height=lerp(a.height,b.height,weight);return a;
 }
 MaterialDetail readMaterialDetail(float3 relative,float3 normal,float3 derivativeX,float3 derivativeY,float2 pixel) {
     // The camera phase is reduced in CPU double. Derivatives are taken before
@@ -32,7 +32,7 @@ MaterialDetail readMaterialDetail(float3 relative,float3 normal,float3 derivativ
     if(mode==4) {
         result.color=terrainColor3D.SampleGrad(materialSampler,p,dx,dy);
         float4 g=terrainGradient3D.SampleGrad(materialSampler,p,dx,dy);
-        result.gradient=g.xyz*2-1;result.moment=g.a*3;return result;
+        result.gradient=g.xyz*2-1;result.moment=g.a*3;result.height=0.5;return result;
     }
     float3 w=pow(abs(normal),4);w/=max(dot(w,1),1e-8);
     if(mode==3 && taaParams.x>0.5) {
@@ -56,11 +56,15 @@ MaterialDetail readMaterialDetail(float3 relative,float3 normal,float3 derivativ
     MaterialDetail a=sampleMaterialPlane(p,dx,dy,0),b=sampleMaterialPlane(p,dx,dy,1),c=sampleMaterialPlane(p,dx,dy,2);
     result.color=a.color*w.x+b.color*w.y+c.color*w.z;
     result.gradient=a.gradient*w.x+b.gradient*w.y+c.gradient*w.z;
-    result.moment=a.moment*w.x+b.moment*w.y+c.moment*w.z;return result;
+    result.moment=a.moment*w.x+b.moment*w.y+c.moment*w.z;result.height=0.5;return result;
 }
 
+void applyLayeredSurface(float3 relative,float3 dx,float3 dy,float2 pixel,inout float3 albedo,inout float3 normal,inout float roughness);
 void applyMaterialDetail(float3 relative,float3 dx,float3 dy,float2 pixel,inout float3 albedo,inout float3 normal,inout float roughness) {
     if(materialMode.x<0.5)return;
+    if(surfaceMode.x>=0) {
+        applyLayeredSurface(relative,dx,dy,pixel,albedo,normal,roughness);return;
+    }
     MaterialDetail d=readMaterialDetail(relative,normal,dx,dy,pixel);
     albedo*=max(0.1,1+(d.color.rgb-0.5)*materialDetail.z*1.8);
     float3 gradient=d.gradient*materialDetail.y;

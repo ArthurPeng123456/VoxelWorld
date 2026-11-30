@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
         const Vec sun = unit(Vec{0.45, 0.25, 0.86});
         constexpr RenderSettings defaults;
         constexpr auto air = atmosphereDimensions(defaults);
-        float camera[192]{};
+        float camera[240]{};
         camera[11] = 1; // Atmosphere enabled, matching the viewer default.
         camera[24] = float(sun.x); camera[25] = float(sun.y); camera[26] = float(sun.z);
         camera[36] = float(planetRadius); camera[37] = float(planetRadius + air.thickness);
