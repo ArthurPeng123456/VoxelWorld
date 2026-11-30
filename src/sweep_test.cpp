@@ -1,0 +1,187 @@
+#include "sweep_test.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <numeric>
+#include <ostream>
+#include <random>
+
+namespace voxel {
+namespace {
+
+double percentile(std::vector<double>& sorted, double percent) {
+    if (sorted.empty()) return 0;
+    return sorted[std::max<std::size_t>(1, std::size_t(std::ceil(sorted.size() * percent))) - 1];
+}
+
+constexpr const char* kindNames[] = {"sphere", "capsule", "box"};
+
+struct Cast {
+    Shape shape;
+    Vec from, to;
+};
+
+// Casts are regenerated from a (frame, salt) seeded generator, so the timed pass,
+// the validation pass and any replay all see exactly the same shapes, placements
+// and order without keeping a copy of the whole run.
+void fillFrame(const std::vector<Vec>& anchors, const Planet& planet, double scale, int shapesPerInvoker,
+               int frame, std::uint64_t salt, std::vector<Cast>& casts) {
+    std::mt19937_64 rng(salt ^ (0x9e3779b97f4a7c15ULL * std::uint64_t(frame + 1)));
+    auto random = [&] { return (rng() >> 11) * 0x1p-53; };
+    casts.clear();
+    for (std::size_t i = 0; i < anchors.size(); ++i) {
+        const Vec up = unit(anchors[i]);
+        const auto axes = frameAt(up);
+        for (int k = 0; k < shapesPerInvoker; ++k) {
+            // Rotate through the three kinds; the up axis is tilted by up to ~0.2 rad
+            // in a random azimuth, and the size is scaled 0.7x..1.5x.
+            const double azimuth = 6.283185307179586 * random();
+            const double tilt = 0.45 * (random() - 0.5);
+            const Vec tilted = unit(up + (axes[0] * std::cos(azimuth) + axes[1] * std::sin(azimuth)) * tilt);
+            Shape shape = sampleShape(k % 3 + 1, tilted);
+            shape.size = shape.size * (0.7 + 0.8 * random());
+            // Targets stay within ~100 m of the invoker, inside the local clipmap
+            // coverage, so neither backend turns the whole cast into a miss outside
+            // loaded terrain. The margins scale with the voxel step.
+            const Vec dir = unit(up * planetRadius + axes[0] * (100.0 * scale * (random() - 0.5))
+                                                  + axes[1] * (100.0 * scale * (random() - 0.5)));
+            const Vec surface = planet.surface(dir);
+            const double support = dot(abs(dir), shape.extents());
+            casts.push_back({shape, surface + dir * (support + 60.0 * scale),
+                                    surface - dir * (support + 45.0 * scale)});
+        }
+    }
+}
+
+}  // namespace
+
+SweepComparison compareSweepToMesh(const Planet& planet, Method other, double density, int invokers,
+                                   int shapesPerInvoker, int frames, int warmup, bool keepCasts) {
+    constexpr std::uint64_t measuredSalt = 0x51ed270b1a6c3f27ULL;
+    constexpr std::uint64_t warmupSalt = 0x2545f4914f6cdd1dULL;
+
+    SweepComparison comparison;
+    comparison.other = other;
+    comparison.density = density;
+    comparison.invokers = invokers;
+    comparison.shapesPerInvoker = shapesPerInvoker;
+    comparison.frames = frames;
+
+    World meshWorld(planet, Method::Mesh, false, density);
+    World otherWorld(planet, other, false, density);
+    const auto anchors = invokerPositions(planet, invokers, 0.0);
+    comparison.meshBuildMs = meshWorld.update(anchors, false, std::nullopt).updateMs;
+    comparison.otherBuildMs = otherWorld.update(anchors, false, std::nullopt).updateMs;
+
+    // A base chunk is always chunkSize cells wide, so 2^shift metres in world units;
+    // the local clipmap coverage and every placement margin scale with it.
+    const double scale = std::pow(2.0, double(voxelDensityShift(density)));
+    const auto generate = [&](int frame, std::uint64_t salt, std::vector<Cast>& casts) {
+        fillFrame(anchors, planet, scale, shapesPerInvoker, frame, salt, casts);
+    };
+
+    // Warmup only primes both caches; nothing here is measured.
+    std::vector<Cast> casts;
+    for (int frame = 0; frame < warmup; ++frame) {
+        generate(frame, warmupSalt, casts);
+        for (const Cast& cast : casts) meshWorld.physics.sweep(cast.shape, cast.from, cast.to);
+        for (const Cast& cast : casts) otherWorld.physics.sweep(cast.shape, cast.from, cast.to);
+    }
+
+    // A single sweep is only a few microseconds, so the clock read around one call
+    // would eat a large part of it; the stamp sits outside the frame loop and only
+    // the sweep calls are inside, and the per-sweep figure is total / sweeps.
+    auto timePass = [&](World& world) {
+        std::vector<Cast> local;
+        local.reserve(std::size_t(anchors.size()) * std::size_t(shapesPerInvoker));
+        double micro = 0.0;
+        for (int frame = 0; frame < frames; ++frame) {
+            generate(frame, measuredSalt, local);
+            const auto start = Clock::now();
+            for (const Cast& cast : local) world.physics.sweep(cast.shape, cast.from, cast.to);
+            micro += milliseconds(start) * 1000;
+        }
+        return micro;  // microseconds
+    };
+
+    comparison.meshMicroseconds = timePass(meshWorld);
+    comparison.otherMicroseconds = timePass(otherWorld);
+
+    // Correctness lives in a separate untimed pass: both backends answer the same
+    // cast, so their states, times of impact and contact points can be paired up.
+    std::vector<Cast> local;
+    local.reserve(std::size_t(anchors.size()) * std::size_t(shapesPerInvoker));
+    if (keepCasts) comparison.casts.reserve(std::size_t(frames) * local.capacity());
+    int index = 0;
+    for (int frame = 0; frame < frames; ++frame) {
+        generate(frame, measuredSalt, local);
+        index = 0;
+        for (const Cast& cast : local) {
+            const Hit mesh = meshWorld.physics.sweep(cast.shape, cast.from, cast.to);
+            const Hit field = otherWorld.physics.sweep(cast.shape, cast.from, cast.to);
+            const int kind = int(cast.shape.kind);
+            comparison.meshContact += mesh.state == Hit::State::Contact;
+            comparison.meshMiss += mesh.state == Hit::State::Miss;
+            comparison.meshUnresolved += mesh.state == Hit::State::Unresolved;
+            comparison.otherContact += field.state == Hit::State::Contact;
+            comparison.otherMiss += field.state == Hit::State::Miss;
+            comparison.otherUnresolved += field.state == Hit::State::Unresolved;
+            if (mesh.state != field.state) {
+                ++comparison.mismatchByKind[kind];
+                ++comparison.mismatch;
+                if (mesh.state == Hit::State::Unresolved || field.state == Hit::State::Unresolved) {
+                    ++comparison.refusalByKind[kind];
+                    ++comparison.refusal;
+                }
+            }
+            const double span = length(cast.to - cast.from);
+            if (mesh.state == Hit::State::Contact && field.state == Hit::State::Contact) {
+                ++comparison.paired;
+                comparison.pointDistances.push_back(length(field.position - mesh.position));
+                comparison.pathDistances.push_back(std::abs(mesh.fraction - field.fraction) * span);
+            }
+            if (keepCasts) comparison.casts.push_back({frame, index, cast.shape, cast.from, cast.to, mesh, field});
+            ++index;
+        }
+    }
+
+    std::sort(comparison.pointDistances.begin(), comparison.pointDistances.end());
+    std::sort(comparison.pathDistances.begin(), comparison.pathDistances.end());
+    comparison.p95PathDistance = percentile(comparison.pathDistances, 0.95);
+    if (!comparison.pointDistances.empty()) {
+        comparison.meanPointDistance = std::accumulate(comparison.pointDistances.begin(),
+                                                       comparison.pointDistances.end(), 0.0) /
+                                       double(comparison.pointDistances.size());
+        comparison.p95PointDistance = percentile(comparison.pointDistances, 0.95);
+        comparison.maxPointDistance = comparison.pointDistances.back();
+    }
+    return comparison;
+}
+
+void printSweepComparison(const SweepComparison& comparison, std::ostream& out) {
+    const double sweeps = double(comparison.frames) * comparison.invokers * comparison.shapesPerInvoker;
+    out << std::fixed << std::setprecision(3) << "  sweep " << name(comparison.other) << " vs mesh: "
+        << comparison.invokers << " invokers x " << comparison.shapesPerInvoker << " shapes x " << comparison.frames
+        << " frames = " << std::size_t(sweeps) << " sweeps per backend\n"
+        << "    build mesh " << comparison.meshBuildMs << " ms, " << name(comparison.other) << ' '
+        << comparison.otherBuildMs << " ms\n"
+        << "    mesh " << comparison.meshMicroseconds / 1000 << " ms, " << name(comparison.other) << ' '
+        << comparison.otherMicroseconds / 1000 << " ms, mean " << comparison.meshMicroseconds / sweeps << " / "
+        << comparison.otherMicroseconds / sweeps << " us, ratio "
+        << (comparison.meshMicroseconds > 0 ? comparison.otherMicroseconds / comparison.meshMicroseconds : 0.0)
+        << "x\n"
+        << "    states mesh " << comparison.meshContact << '/' << comparison.meshMiss << '/'
+        << comparison.meshUnresolved << ", " << name(comparison.other) << ' ' << comparison.otherContact << '/'
+        << comparison.otherMiss << '/' << comparison.otherUnresolved << " (contact/miss/unresolved)\n"
+        << "    mismatches " << comparison.mismatch << ", of which unresolved " << comparison.refusal << '\n';
+    for (int kind = 0; kind < 3; ++kind)
+        out << "    " << kindNames[kind] << ": mismatch " << comparison.mismatchByKind[kind] << ", unresolved "
+            << comparison.refusalByKind[kind] << '\n';
+    if (comparison.paired > 0)
+        out << "    paired contacts " << comparison.paired << ", contact point gap mean "
+            << comparison.meanPointDistance << " m, p95 " << comparison.p95PointDistance << " m, max "
+            << comparison.maxPointDistance << " m, TOI p95 difference " << comparison.p95PathDistance << " m\n";
+}
+
+}  // namespace voxel

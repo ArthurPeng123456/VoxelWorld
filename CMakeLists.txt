@@ -133,6 +133,7 @@ set(VOXEL_CORE_SOURCES
     "${VOXEL_SRC_DIR}/lod.cpp"
     "${VOXEL_SRC_DIR}/storage.cpp"
     "${VOXEL_SRC_DIR}/collision.cpp"
+    "${VOXEL_SRC_DIR}/sweep_test.cpp"
     "${VOXEL_SRC_DIR}/world.cpp")
 set(VOXEL_APP_SOURCES "${VOXEL_SRC_DIR}/main.cpp")
 set(VOXEL_VIEWER_SOURCES

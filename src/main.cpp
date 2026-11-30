@@ -1,4 +1,5 @@
 #include "world.hpp"
+#include "sweep_test.hpp"
 #include "free_camera.hpp"
 #include "shadow_cascades.hpp"
 #include "post_process.hpp"
@@ -829,150 +830,6 @@ void verifyInvokerNavigation() {
     std::cout << "Invoker navigation: bounded area patrol, great circles, surface return and speed controls passed.\n";
 }
 
-// Side-by-side sweep benchmark (the document's compareSweepToMesh): the same
-// casts are issued on the mesh backend and on one field backend, and only three
-// things are compared: the speed ratio, state mismatches and Unresolved.
-// Each frame's casts are regenerated from a (frame, salt) seeded generator, so
-// both backends receive exactly the same shapes, placements and order. The timed
-// pass contains nothing but the sweep calls; correctness is collected in a
-// separate untimed pass.
-void sweepCompareToMesh(const Planet& planet, Method other, double density = 1) {
-    constexpr int invokers = 2;
-    constexpr int shapesPerInvoker = 21;  // 7 spheres + 7 capsules + 7 boxes, one third each
-    constexpr int frames = 24;
-    constexpr int warmup = 3;
-    constexpr std::uint64_t measuredSalt = 0x51ed270b1a6c3f27ULL;
-    constexpr std::uint64_t warmupSalt = 0x2545f4914f6cdd1dULL;
-
-    World meshWorld(planet, Method::Mesh, false, density);
-    World otherWorld(planet, other, false, density);
-    const auto anchors = invokerPositions(planet, invokers, 0.0);
-    const WorldStats meshBuild = meshWorld.update(anchors, false, std::nullopt);
-    const WorldStats otherBuild = otherWorld.update(anchors, false, std::nullopt);
-
-    struct Cast { Shape shape; Vec from, to; };
-
-    // The local clipmap coverage scales with the voxel step (a chunk is always
-    // chunkSize meters wide in base units, so 2^shift meters in world units),
-    // hence the placement margins must scale with it too.
-    const double scale = std::pow(2.0, double(voxelDensityShift(density)));
-
-    // Targets stay within ~100 m of the invoker, inside the local clipmap coverage,
-    // so neither backend turns the whole cast into a miss outside loaded terrain.
-    auto fillFrame = [&](int frame, std::uint64_t salt, std::vector<Cast>& casts) {
-        std::mt19937_64 rng(salt ^ (0x9e3779b97f4a7c15ULL * std::uint64_t(frame + 1)));
-        auto random = [&] { return (rng() >> 11) * 0x1p-53; };
-        casts.clear();
-        for (int i = 0; i < invokers; ++i) {
-            const Vec up = unit(anchors[std::size_t(i)]);
-            const auto axes = frameAt(up);
-            for (int k = 0; k < shapesPerInvoker; ++k) {
-                // Rotate through the three kinds; the up axis is tilted by up to
-                // ~0.2 rad in a random azimuth, and the size is scaled 0.7x..1.5x.
-                const double azimuth = 6.283185307179586 * random();
-                const double tilt = 0.45 * (random() - 0.5);
-                const Vec tilted = unit(up + (axes[0] * std::cos(azimuth) + axes[1] * std::sin(azimuth)) * tilt);
-                Shape shape = sampleShape(k % 3 + 1, tilted);
-                shape.size = shape.size * (0.7 + 0.8 * random());
-                const Vec dir = unit(up * planetRadius + axes[0] * (100.0 * scale * (random() - 0.5))
-                                                      + axes[1] * (100.0 * scale * (random() - 0.5)));
-                const Vec surface = planet.surface(dir);
-                const double support = dot(abs(dir), shape.extents());
-                casts.push_back({shape, surface + dir * (support + 60.0 * scale),
-                                        surface - dir * (support + 45.0 * scale)});
-            }
-        }
-    };
-
-    // Warmup only primes both caches; nothing here is measured.
-    std::vector<Cast> casts;
-    for (int frame = 0; frame < warmup; ++frame) {
-        fillFrame(frame, warmupSalt, casts);
-        for (const Cast& cast : casts) meshWorld.physics.sweep(cast.shape, cast.from, cast.to);
-        for (const Cast& cast : casts) otherWorld.physics.sweep(cast.shape, cast.from, cast.to);
-    }
-
-    // A single sweep is only a few microseconds in release, so the clock read
-    // around one call would eat a large part of it; the stamp sits outside the
-    // frame loop and only the sweep calls are inside, and the per-sweep figure is
-    // then total / sweeps.
-    auto timePass = [&](World& world) {
-        std::vector<Cast> local;
-        local.reserve(std::size_t(invokers) * shapesPerInvoker);
-        double micro = 0.0;
-        for (int frame = 0; frame < frames; ++frame) {
-            fillFrame(frame, measuredSalt, local);
-            const auto start = Clock::now();
-            for (const Cast& cast : local) world.physics.sweep(cast.shape, cast.from, cast.to);
-            micro += milliseconds(start) * 1000;
-        }
-        return micro;  // microseconds
-    };
-
-    // Correctness lives in a separate untimed pass: both backends answer the same
-    // cast, so their states and times of impact can be compared one to one.
-    struct Verdict {
-        int meshContact{}, meshMiss{}, meshUnresolved{};
-        int otherContact{}, otherMiss{}, otherUnresolved{};
-        int mismatch[3]{}, refusal[3]{}, paired{};
-        std::vector<double> errors;
-    };
-    auto verify = [&]() {
-        Verdict verdict;
-        std::vector<Cast> local;
-        local.reserve(std::size_t(invokers) * shapesPerInvoker);
-        for (int frame = 0; frame < frames; ++frame) {
-            fillFrame(frame, measuredSalt, local);
-            for (const Cast& cast : local) {
-                const Hit mesh = meshWorld.physics.sweep(cast.shape, cast.from, cast.to);
-                const Hit field = otherWorld.physics.sweep(cast.shape, cast.from, cast.to);
-                const int kind = int(cast.shape.kind);
-                verdict.meshContact += mesh.state == Hit::State::Contact;
-                verdict.meshMiss += mesh.state == Hit::State::Miss;
-                verdict.meshUnresolved += mesh.state == Hit::State::Unresolved;
-                verdict.otherContact += field.state == Hit::State::Contact;
-                verdict.otherMiss += field.state == Hit::State::Miss;
-                verdict.otherUnresolved += field.state == Hit::State::Unresolved;
-                if (mesh.state != field.state) {
-                    ++verdict.mismatch[kind];
-                    if (mesh.state == Hit::State::Unresolved || field.state == Hit::State::Unresolved) ++verdict.refusal[kind];
-                }
-                if (mesh.state == Hit::State::Contact && field.state == Hit::State::Contact) {
-                    ++verdict.paired;
-                    verdict.errors.push_back(std::abs(mesh.fraction - field.fraction) * length(cast.to - cast.from));
-                }
-            }
-        }
-        std::sort(verdict.errors.begin(), verdict.errors.end());
-        return verdict;
-    };
-
-    const double meshMicro = timePass(meshWorld);
-    const double otherMicro = timePass(otherWorld);
-    Verdict verdict = verify();
-    const double sweeps = double(frames) * invokers * shapesPerInvoker;
-    const int mismatches = verdict.mismatch[0] + verdict.mismatch[1] + verdict.mismatch[2];
-    const int refusals = verdict.refusal[0] + verdict.refusal[1] + verdict.refusal[2];
-    constexpr const char* kinds[] = {"sphere", "capsule", "box"};
-    std::cout << std::fixed << std::setprecision(3) << "  sweep " << name(other) << " vs mesh: " << invokers
-              << " invokers x " << shapesPerInvoker << " shapes x " << frames << " frames = " << std::size_t(sweeps)
-              << " sweeps per backend\n"
-              << "    build mesh " << meshBuild.updateMs << " ms, " << name(other) << ' ' << otherBuild.updateMs << " ms\n"
-              << "    mesh " << meshMicro / 1000 << " ms, " << name(other) << ' ' << otherMicro / 1000 << " ms, mean "
-              << meshMicro / sweeps << " / " << otherMicro / sweeps << " us, ratio "
-              << (meshMicro > 0 ? otherMicro / meshMicro : 0.0) << "x\n"
-              << "    states mesh " << verdict.meshContact << '/' << verdict.meshMiss << '/' << verdict.meshUnresolved
-              << ", " << name(other) << ' ' << verdict.otherContact << '/' << verdict.otherMiss << '/'
-              << verdict.otherUnresolved << " (contact/miss/unresolved)\n"
-              << "    mismatches " << mismatches << ", of which unresolved " << refusals << '\n';
-    for (int kind = 0; kind < 3; ++kind)
-        std::cout << "    " << kinds[kind] << ": mismatch " << verdict.mismatch[kind] << ", unresolved "
-                  << verdict.refusal[kind] << '\n';
-    if (verdict.paired > 0)
-        std::cout << "    paired contacts " << verdict.paired << ", TOI p95 difference "
-                  << percentile(verdict.errors, 0.95) << " m, max " << verdict.errors.back() << " m\n";
-}
-
 // Standalone sweep benchmark entry (--sweep-test), a sibling of --self-test:
 // every field backend is compared against the mesh backend on the same cast list
 // and only the speed ratio, the state mismatches and the unresolved count are
@@ -980,12 +837,16 @@ void sweepCompareToMesh(const Planet& planet, Method other, double density = 1) 
 void sweepTest(double density = 1) {
     const Planet planet(42);
     std::cout << "Sweep backends against mesh (LOD0 spacing " << density << " m):\n";
-    for (Method method : {Method::Grid, Method::Dag, Method::Vdb}) sweepCompareToMesh(planet, method, density);
+    for (Method method : {Method::Grid, Method::Dag, Method::Vdb}) {
+        const auto comparison = compareSweepToMesh(planet, method, density,75, 21, 100);
+        printSweepComparison(comparison, std::cout);
+    }
     std::cout << "Sweep comparison finished.\n";
 }
 
 void selfTest() {
-    verifyInvokerNavigation();    verifyLodRangePublication();
+    verifyInvokerNavigation();
+    verifyLodRangePublication();
     {
         const Vec eye{123.125,-45.5,planetRadius + 200}, right{1,0,0}, up{0,0,1}, forward{0,1,0};
         const auto csm = buildShadowCascades(eye, right, up, forward, 0.3, 10000000, 1.6, {0.45,0.25,0.86});
