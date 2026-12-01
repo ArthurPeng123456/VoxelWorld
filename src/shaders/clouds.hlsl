@@ -58,10 +58,14 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     position += cloudRotationOffset(position, cloudWind.xy);
     float2 weather = cloudWeather(position, footprint);
     if (weather.x <= 0.001) return 0;
-    float top = lerp(0.62, 1.0, weather.y);
-    float profile = smoothstep(0, 0.10, h) * (1 - smoothstep(top * 0.55, top, h));
-    if (profile <= 0) return 0;
     float period = cloudShape.y * 8;
+    // Convection height: a mid-scale field decides how tall this column grows.
+    // Without it every cell tops out at the same altitude and the deck reads as
+    // one flat sheet instead of a field of towers with different heights.
+    float tower = cloudNoise.SampleLevel(cloudSampler, position / period, cloudLod(footprint, period)).r;
+    float top = lerp(0.38, 1.0, saturate(lerp(weather.y, tower, 0.65)));
+    float profile = smoothstep(0, 0.10, h) * (1 - smoothstep(top * 0.72, top, h));
+    if (profile <= 0) return 0;
     float verticalStretch = clamp(cloudShape.y / (thickness * 0.6), 1, 24);
     float3 shapedPosition = position + normalize(position) * (height - bottom) * (verticalStretch - 1);
     float3 q = shapedPosition / period;
