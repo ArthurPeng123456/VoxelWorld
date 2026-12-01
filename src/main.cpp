@@ -1,5 +1,6 @@
 #include "world.hpp"
 #include "sweep_test.hpp"
+#include "ray_test.hpp"
 #include "free_camera.hpp"
 #include "shadow_cascades.hpp"
 #include "post_process.hpp"
@@ -35,8 +36,13 @@ struct Options {
     std::uint32_t lod0Cells{defaultLod0Cells};
     TerrainPreset terrain{TerrainPreset::Classic};
     bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, sweepTest{}, help{}, capsuleStress{}, sweepStress{};
+    bool rayTest{};
     int sweepBackend{-1};  // -1 = all field backends; 0..3 = mesh/grid/dag/vdb only
     int sweepInvokers{-1}, sweepFrames{-1};  // -1 = the defaults chosen for that placement
+    int rayBackend{-1};  // -1 = all field backends; 0..3 = mesh/grid/dag/vdb only
+    int rayInvokers{-1}, rayFrames{-1}, rayRaysPerInvoker{-1};  // -1 = the defaults
+    double raySpread{100};  // lateral radius of the ray targets, in metres
+    double rayAbove{rayAboveDefault}, rayBelow{rayBelowDefault};  // ray start over / end under the surface, metres
     fs::path output{"results"};
 };
 
@@ -50,6 +56,12 @@ void help() {
               << "  [--sweep-invokers N] [--sweep-frames N] (override the sweep sample size)\n"
               << "  [--sweep-stress] (with --sweep-test: big tilted capsules over tilted/grazing/cross-chunk/\n"
               << "                    clear-miss/initial-overlap scenarios)\n"
+              << "  [--ray-test] (ray speed/mismatch of each field backend vs mesh)\n"
+              << "  [--ray-backend mesh|grid|dag|vdb] (with --ray-test: measure that backend alone)\n"
+              << "  [--rays-per-invoker N] [--ray-invokers N] [--ray-frames N] [--ray-spread METRES]\n"
+              << "  [--ray-above METRES] [--ray-below METRES]\n"
+              << "                    (override the ray sample size, the target disc radius and the ray reading\n"
+              << "                    from +above over the surface to -below under it; defaults +30/-5)\n"
               << "  [--voxel-density 0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global clipmap cells per edge; power of two >=32; default 128)\n"
               << "  [--terrain classic|mars|volcanic]\n"
@@ -119,11 +131,29 @@ Options options(int argc, char** argv) {
         }
         else if (arg == "--sweep-invokers") { opts.sweepInvokers = std::stoi(next()); opts.sweepTest = true; }
         else if (arg == "--sweep-frames") { opts.sweepFrames = std::stoi(next()); opts.sweepTest = true; }
+        else if (arg == "--ray-test") opts.rayTest = true;
+        else if (arg == "--ray-backend") {
+            const std::string value = next();
+            if (value == "mesh" || value == "1") opts.rayBackend = 0;
+            else if (value == "grid" || value == "2") opts.rayBackend = 1;
+            else if (value == "dag" || value == "3") opts.rayBackend = 2;
+            else if (value == "vdb" || value == "4") opts.rayBackend = 3;
+            else throw std::invalid_argument("--ray-backend requires mesh, grid, dag or vdb");
+            opts.rayTest = true;
+        }
+        else if (arg == "--rays-per-invoker") { opts.rayRaysPerInvoker = std::stoi(next()); opts.rayTest = true; }
+        else if (arg == "--ray-invokers") { opts.rayInvokers = std::stoi(next()); opts.rayTest = true; }
+        else if (arg == "--ray-frames") { opts.rayFrames = std::stoi(next()); opts.rayTest = true; }
+        else if (arg == "--ray-spread") { opts.raySpread = std::stod(next()); opts.rayTest = true; }
+        else if (arg == "--ray-above" || arg == "--ray-over") { opts.rayAbove = std::stod(next()); opts.rayTest = true; }
+        else if (arg == "--ray-below" || arg == "--ray-under") { opts.rayBelow = std::stod(next()); opts.rayTest = true; }
         else if (arg == "--capsule-stress") opts.capsuleStress = true;
         else if (arg == "--help" || arg == "-h") opts.help = true;
         else throw std::invalid_argument("Unknown argument: " + arg);
     }
     if (std::int64_t(opts.frames) * opts.queries > 1'000'000) throw std::invalid_argument("frames * queries must be at most 1000000");
+    if (!(opts.rayAbove > 0) || !(opts.rayBelow > 0))
+        throw std::invalid_argument("--ray-above and --ray-below must be positive metres");
     return opts;
 }
 
@@ -880,6 +910,40 @@ void sweepTest(double density = 1, bool stress = false, int backend = -1, int sa
     std::cout << "Sweep comparison finished.\n";
 }
 
+// Standalone ray benchmark entry (--ray-test), the ray sibling of --sweep-test:
+// the same external ray list (a random surface target within `--ray-spread` metres
+// of the anchor, crossed from `above` metres over the surface to `below` metres
+// under it, default 30 / 5) is issued on the mesh backend and on one field backend,
+// and only the speed ratio, the hit-state mismatches and the gap between the two hit
+// points are reported. The anchors stay at their frame-0 positions and the clipmap is
+// built once, so no chunk is ever rebuilt: each "frame" only adds more random rays.
+void rayTest(double density = 1, int backend = -1, int sampleInvokers = -1, int sampleFrames = -1,
+             int raysPerInvoker = -1, double spread = 100, double above = 30, double below = 5) {
+    const Planet planet(42);
+    std::cout << "Ray backends against mesh (LOD0 spacing " << density << " m, targets within " << spread
+              << " m, +" << above << "/-" << below << " m):\n";
+    const int invokers = sampleInvokers > 0 ? sampleInvokers : 25;
+    const int frames = sampleFrames > 0 ? sampleFrames : 40;
+    const int rays = raysPerInvoker > 0 ? raysPerInvoker : 20;
+    // A single requested backend runs alone through measureRay: one world is built,
+    // no mesh reference and no pairing, so only that scheme's rays are timed.
+    if (backend >= 0 && backend < 4) {
+        const auto profile =
+            measureRay(planet, Method(backend), density, invokers, rays, frames, 3, spread, above, below, false);
+        printRayProfile(profile, std::cout);
+        std::cout.flush();
+        std::cout << "Ray measurement finished.\n";
+        return;
+    }
+    for (Method method : {Method::Grid, Method::Dag, Method::Vdb}) {
+        const auto comparison =
+            compareRayToMesh(planet, method, density, invokers, rays, frames, 3, spread, above, below, false);
+        printRayComparison(comparison, std::cout);
+        std::cout.flush();
+    }
+    std::cout << "Ray comparison finished.\n";
+}
+
 void selfTest() {
     verifyInvokerNavigation();
     verifyLodRangePublication();
@@ -1356,11 +1420,13 @@ int main(int argc, char** argv) {
     try {
         const auto opts = options(argc, argv);
         if (opts.help) { help(); return 0; }
-        if (opts.selfTest || opts.selfTestGlobal || opts.sweepTest) {
+        if (opts.selfTest || opts.selfTestGlobal || opts.sweepTest || opts.rayTest) {
             if (opts.selfTest) selfTest();
             if (opts.selfTestGlobal) selfTestGlobalTerrain();
             if (opts.sweepTest) sweepTest(opts.voxelDensity, opts.sweepStress, opts.sweepBackend, opts.sweepInvokers,
                                           opts.sweepFrames);
+            if (opts.rayTest) rayTest(opts.voxelDensity, opts.rayBackend, opts.rayInvokers, opts.rayFrames,
+                                      opts.rayRaysPerInvoker, opts.raySpread, opts.rayAbove, opts.rayBelow);
             return 0;
         }
         fs::create_directories(opts.output);

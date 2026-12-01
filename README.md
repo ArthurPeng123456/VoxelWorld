@@ -473,3 +473,70 @@ Marching Cubes 查表数据来自 VTK 9.3.1，许可见 [VTK-Copyright.txt](thir
 voxel_world.exe --sweep-test --voxel-density 0.5 --sweep-stress
 ```
 
+### RayCast 对比测试
+
+`ray_test` 是 `sweep_test` 的射线版本：把同一批射线依次打到 Mesh（Bullet BVH 三角网格）和一个体素后端上，比较**速度比、命中状态分歧（contact / miss / unresolved）和两个命中点之间的距离**。它不写入 CSV，报告直接打印到标准输出；也不做 `--self-test` 那套不变量检查。
+
+```powershell
+# 三个后端依次与 mesh 对比（默认 25 invoker × 20 射线 × 40 帧 = 每后端 20000 条）
+.\out\build\x64-Debug\voxel_world.exe --ray-test
+
+# 只测一个后端，不与 mesh 比较（只建一个 World）
+.\out\build\x64-Debug\voxel_world.exe --ray-backend vdb --voxel-density 0.5
+
+# 缩小/放大样本规模，并显式指定目标圆盘半径
+.\out\build\x64-Debug\voxel_world.exe --ray-test --ray-invokers 4 --ray-frames 10 --rays-per-invoker 20
+.\out\build\x64-Debug\voxel_world.exe --ray-test --ray-spread 1100
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `--ray-test` | 依次用 Grid / Dag / Vdb 与 Mesh 对比 |
+| `--ray-backend mesh\|grid\|dag\|vdb`（也接受 `1..4`） | 只测这一个后端，隐含 `--ray-test` |
+| `--rays-per-invoker N` | 每个 invoker 每帧的射线数，默认 20 |
+| `--ray-invokers N` | 静态锚点数，默认 25 |
+| `--ray-frames N` | 采样批次数（只换随机数，不移动锚点），默认 40 |
+| `--ray-spread METRES` | 目标圆盘（切平面方形）半径，默认 100 |
+| `--ray-above METRES` / `--ray-below METRES` | 射线起点在地表之上、终点在地表之下各多少米，默认 30 / 5（也接受 `--ray-over` / `--ray-under`） |
+
+**采样方式**
+
+- 锚点 = `planet.surface(planet.invokerDirection(i, 0))`，即第 i 个撞击坑轴向上的地表点；全程固定在 frame 0 位置，clipmap 只建一次、不重建，"每一帧"只是再撒一批随机射线。
+- 落点在锚点**切平面两轴各 ±spread/2**（默认 ±50 m，合成后离锚点最远约 70.7 m）的方形区域内随机。
+- 射线严格沿该落点的**径向内指**，从地表上方 `above×scale` 米打到下方 `below×scale` 米（`scale` 等于 LOD0 间距，`above` / `below` 默认 30 / 5，可用 `--ray-above` / `--ray-below` 改），默认长度 `35×scale` 米；命中点落在射线的约 86% 处（30/35）。与竖直方向的夹角不超过 `70.7 / 6 371 000 ≈ 1.1×10⁻⁵ rad`，实际就是垂直入射。因此每条射线理论上有且仅有一次地表交点。
+- 射线由 `(frame, salt)` 播种重建，计时 pass 与校验 pass 处理的是同一批 `from/to`；计时把时钟放在射线循环外，`mean = total / rays`，状态统计走独立的不计时 pass。
+
+这个上/下切分比例决定**测的是什么**：起点 30 m、终点只入土 5 m，全程 35 m 里 86% 是空气，几乎就是"从空中打到刚触地"，所以体素后端相对 Mesh 的倍率从 130/85 布局的 3.1x、30/85 的 2.1x 降到 **约 1.6x**——射线越短、越靠近地表，两侧的成本越接近，差异主要体现在空段步进而不是地下段的收尾。三种布局都可以直接从命令行切：
+
+```powershell
+.\out\build\x64-Debug\voxel_world.exe --ray-test --ray-above 130 --ray-below 85   # 参考实现的长空段
+.\out\build\x64-Debug\voxel_world.exe --ray-test --ray-above 30  --ray-below 85   # 空段 + 深地下段
+.\out\build\x64-Debug\voxel_world.exe --ray-test --ray-above 30  --ray-below 5    # 默认，贴着地表
+```
+
+终点只有 5 m 意味着"终点在实体里"依赖体素/三角面插值出的零等值面离解析地表不超过 5 m。LOD0（1 m 格）下这当然成立，实测 800 条全部 `contact`、`mismatches 0`；0.5 m 档同样 120/0/0；`--ray-spread 1100` 时仍是 2/38，说明那几个 Miss 来自粗层本身没有零等值面，与终点深浅无关。若要更保守的判定，把 `kRayEndBelowM` 调大即可。
+
+默认 spread 取 100 m 而非参考实现里的 1100 m：本项目外层 LOD 的格子（16～64 m/格）已经撑不住地表，落点放到 1100 m 时实测命中率只有 2/38，测量主体变成"无地形可查"的 Miss 路径。需要复现参考实现时用 `--ray-spread 1100` 显式指定即可。
+
+**输出示例**（Debug，4 invoker × 20 射线 × 10 帧）
+
+```
+ray grid vs mesh: 4 static invokers x 20 rays x 10 frames = 800 rays per backend (identical list, targets within 100.000 m, +30/-5 m)
+  build mesh 4877.934 ms, grid 4627.487 ms
+  mesh 11.672 ms, grid 18.472 ms, mean 14.591 / 23.090 us, ratio 1.583x
+  states mesh 800/0/0, grid 800/0/0 (contact/miss/unresolved)
+  mismatches 0
+  paired hits 800, hit point gap mean 0.000 m, p95 0.001 m, max 0.002 m, hit distance p95 difference 0.001 m
+```
+
+同批样本下 dag 为 `20.128 ms / ratio 1.638x`、vdb 为 `20.221 ms / ratio 1.664x`，三者状态仍是 800/0/0、`mismatches 0`。
+
+单后端路径会额外给出 `rays/s` 与 `initial` 计数：
+
+```
+ray vdb only: 1 static invokers x 4 rays x 3 frames = 12 rays (targets within 100.000 m, +30/-5 m)
+  build vdb 1447.262 ms
+  total 0.773 ms, mean 64.408 us, 15525.941 rays/s
+  states 2/10/0 (contact/miss/unresolved), initial 0
+```
+
