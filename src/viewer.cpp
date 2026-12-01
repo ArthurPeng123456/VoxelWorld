@@ -2,6 +2,7 @@
 #include "lod_range_dialog.hpp"
 #include "render_settings_dialog.hpp"
 #include "world.hpp"
+#include "model_sdf.hpp"
 #include "sweep_test.hpp"
 #include "free_camera.hpp"
 #include "invoker_navigation.hpp"
@@ -76,6 +77,9 @@ struct Options {
     RenderSettings render;
     std::filesystem::path captures;
     std::filesystem::path streamProfile;
+    std::filesystem::path modelObj;
+    double modelSpacing{1.0};
+    double modelLift{0.1};
 };
 
 constexpr std::array terrainRenderFields{&RenderSettings::atmosphereHeightKm,
@@ -184,6 +188,9 @@ Options readOptions() {
             result.captures = next(); result.clipmapCaptures = result.clipmapLoadingCaptures = true;
         }
         else if (option == L"--profile-stream") result.streamProfile = next();
+        else if (option == L"--obj-model") result.modelObj = next();
+        else if (option == L"--model-spacing") result.modelSpacing = std::stod(next());
+        else if (option == L"--model-lift") result.modelLift = std::stod(next());
         else if (option == L"--voxel-density" || option == L"--density") result.voxelDensity = parseVoxelDensity(next());
         else if (option == L"--lod0-range") result.lod0Cells = parseLod0Cells(next());
         else if (option == L"--seed") result.seed = integer();
@@ -785,6 +792,14 @@ private:
             invokerRoutes_[i].reset(invokers_[i], int(i));
         }
         refreshCameraTargets();
+        model_.reset();
+        planet_.attachModel(nullptr);
+        if (!opts_.modelObj.empty() && !invokerLodSources_.empty()) {
+            model_.emplace();
+            model_->load(opts_.modelObj, invokerLodSources_.front(), opts_.modelSpacing, opts_.modelLift);
+            planet_.attachModel(&*model_);
+            if (!invokers_.empty()) selectCameraTarget(1);
+        }
         world_ = std::make_unique<World>(planet_, methods[method_], opts_.morton, opts_.voxelDensity,
             [this](const Chunks& live, const Chunks& staged, const std::vector<Key>& removed) {
                 prepareTerrainPages(live, staged, removed);
@@ -2938,6 +2953,7 @@ private:
         const auto pendingGround = std::count_if(invokerGround_.begin(), invokerGround_.end(),
             [](const InvokerGround& ground) { return !ground.ready; });
         if (pendingGround) info << L"   |   Surface pending " << pendingGround;
+        if (model_ && model_->valid()) info << L"   |   Model voxels " << model_->solidCount();
         const auto pendingFine = invokers_.size() - fineReady;
         if (pendingFine) info << L"   |   LOD0 data pending " << pendingFine;
         if (freeView_) info << L"   |   Free " << std::fixed << std::setprecision(0) << flightSpeed_ << L" m/s";
@@ -3242,6 +3258,7 @@ private:
     HBRUSH background_{};
     std::unique_ptr<Dx12Renderer> renderer_;
     std::unique_ptr<World> world_;
+    std::optional<ModelSdf> model_;
     std::vector<Vec> invokers_;
     std::vector<Vec> invokerLodSources_;
     std::vector<InvokerGround> invokerGround_;

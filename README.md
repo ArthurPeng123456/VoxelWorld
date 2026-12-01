@@ -297,6 +297,51 @@ Mars Craters 的默认大气厚度为 **300 km**，云底为 **6 km**、云层�
 .\build-windows-native\dist\voxel_world.exe --scheme grid --global --voxel-density 0.5 --lod0-range 64 --frames 1 --warmup 0 --bodies 0 --obj --out results-density
 ```
 
+### 导入 OBJ 模型作为真体素
+
+查看器和无窗口基准都可以把一个静态三角面 OBJ 转成局部占据晶格，再与星球解析 SDF 取并集。模型体素会进入现有 Grid / HashDAG / OpenVDB 字段、Marching Cubes 渲染网格和碰撞查询，不是单独叠加的预览网格。
+
+| 参数 | 含义 | 默认值 |
+| --- | --- | --- |
+| `--obj-model PATH` | 要导入的三角面 OBJ 文件路径；解析 `v` 和 `f`，多边形面按扇形三角剖分，`vt` / `vn` 不参与占据判定 | 空，不加载模型 |
+| `--model-spacing METRES` | 模型局部体素晶格间距，单位米；越小细节越细，占用和采样量也越大 | `1.0` |
+| `--model-lift METRES` | 模型底面相对锚点地表的抬升高度，单位米 | `0.1` |
+
+模型锚点取第一个 Invoker 的初始地表点。OBJ 局部 `+Y` 映射到该点的星球径向法线，局部 `X / Z` 映射到地表切平面。模型 SDF 与星球解析 SDF 取 `min` 并集；包围盒相交的块跳过均匀地形裁剪，按模型附近的实际采样场构建。
+
+查看器示例：
+
+```powershell
+.\out\build\x64-Release\VoxelWorldViewer.exe `
+  --obj-model "D:\PhysicsEngine\code\reactphysics3d\out\build\x64-VTuneProfile\testbed\meshes\city.obj" `
+  --model-spacing 2 `
+  --model-lift 0.1
+```
+
+无窗口基准导出网格示例，可先离线检查模型是否进入体素场：
+
+```powershell
+.\out\build\x64-Release\voxel_world.exe `
+  --scheme grid --global --frames 1 --warmup 0 --bodies 0 --queries 1 --invokers 1 `
+  --voxel-density 1 --lod0-range 64 --model-spacing 2 `
+  --obj --obj-model "D:\PhysicsEngine\code\reactphysics3d\out\build\x64-VTuneProfile\testbed\meshes\city.obj" `
+  --out model-verify
+```
+
+启动后控制台会打印模型实体体素数和世界锚点，例如 `solid voxels 2299 anchor (...)`。查看器底部状态栏在模型加载时也会显示 `Model voxels <数量>`。
+
+**现场查看注意事项**
+
+- `Camera` 选择 `Invoker 1`，等待 `Invoker LOD0` 就绪；模型通常只有几十米尺度，整星 Detached 轨道视角下会是亚像素。
+- 可按 `F2` 打开线框辅助观察轮廓；模型块与地形块共用当前后端的 LOD 和上传链路。
+- 如果提示 `Unknown viewer option`，说明启动的是未包含模型接入的旧二进制或另一棵源码树；请从当前 `D:\codes\VoxelWorld` 构建目录启动。
+
+**当前限制**
+
+- 体素化采用三角面 AABB 保守壳栅格化，再从晶格边界做 6 邻接洪水填充；未被洪水到达的非壳格视为封闭内部。开放孔洞、非流形边或大量断开薄板仍可能导致壳体偏薄或轮廓粗糙。
+- 模型静态放在第一个 Invoker 的初始锚点；Invoker 巡逻后，跟随相机可能离开模型位置。
+- 已验证 `grid / dag / vdb` 后端；`mesh` 后端存在与本次模型接入无关的既有断点退出问题。
+
 CLI 的 `settings.txt` 保存采样间隔、range 单元数、名义边长与半边长；OBJ 写入 `finest_spacing_m` 和 `lod0_cells_per_edge` 元数据。浏览器预览按实际米数显示，新打包脚本同时兼容旧版 50 米基准的 OBJ。
 
 ### LOD 范围

@@ -128,7 +128,7 @@ SweepProfile measureSweep(const Planet& planet, Method backend, double density, 
     profile.castsPerFrame =
         int(anchors.size()) * (placement == SweepPlacement::CapsuleStress ? 5 : shapesPerInvoker);
     profile.buildMs = world.update(anchors, false, std::nullopt).updateMs;
-
+    //int cntLod0 = world.lodCounts()[0];
     const double scale = std::pow(2.0, double(voxelDensityShift(density)));
     const auto generate = [&](int frame, std::uint64_t salt, std::vector<Cast>& casts) {
         fillFrame(anchors, planet, scale, shapesPerInvoker, frame, salt, placement, casts);

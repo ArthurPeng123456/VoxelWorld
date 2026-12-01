@@ -1,4 +1,5 @@
 #include "terrain.hpp"
+#include "model_sdf.hpp"
 #include "../third_party/marching_cases.hpp"
 
 #include <limits>
@@ -146,10 +147,13 @@ float Planet::sdf(Vec p) const {
     const double r = length(p);
     // Coarse planetary cells need actual radial distances: clamping them to a
     // 2400m band would move roots toward cell midpoints hundreds of km away.
-    return float(r - planetRadius - elevation(unit(p)));
+    float value = float(r - planetRadius - elevation(unit(p)));
+    if (model_) value = std::min(value, model_->sdf(p));
+    return value;
 }
 
 bool Planet::mayContainSurface(Box box) const {
+    if (model_ && model_->intersects(box)) return true;
     const Vec center = box.center();
     const double radius = length(box.hi - center), minimumRadius = length(center) - radius;
     if (minimumRadius <= 0) return true;
@@ -568,6 +572,9 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     const int count = cells + 1;
     const auto box = bounds(key);
     const bool shell = intersectsPlanetShell(key, planet.elevationRange());
+    const double chunkSpacing = (box.hi.x - box.lo.x) / cells;
+    const bool touchesModel = planet.model() &&
+                              planet.model()->intersects(box.expanded(splat(chunkSpacing)));
     auto chunk = std::make_unique<Chunk>(Chunk{key, lod, cells, box, (box.hi.x - box.lo.x) / cells,
                                                shell ? neighborhood(layout, key) : std::array<int, 27>{}, {}, {}, {}, {}});
     auto start = Clock::now();
@@ -596,11 +603,13 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     {
         const auto center = box.center();
         const double prior = previous && previous->key == key ? previous->certifiedDistance : 0;
-        const bool reuseProof = std::abs(prior) > margin;
+        const bool reuseProof = !touchesModel && std::abs(prior) > margin;
         const double sign = (reuseProof ? prior : planet.sdf(center)) < 0 ? -1.0 : 1.0;
         double closest = reuseProof ? std::abs(prior) : std::numeric_limits<double>::infinity();
         const int depth = cells >= 16 ? 3 : cells >= 8 ? 2 : 1;
-        bool uniform = reuseProof || certifyUniform(planet, center, length(box.hi - center), sign, margin, depth, closest);
+        // The analytic gradient bound used by certifyUniform does not apply to an
+        // arbitrary imported mesh, so chunks touching the model are sampled fully.
+        bool uniform = !touchesModel && (reuseProof || certifyUniform(planet, center, length(box.hi - center), sign, margin, depth, closest));
         if (uniform) chunk->certifiedDistance = sign * closest;
         if (uniform && hasCoarserEdge) {
             // A coarse seam overrides analytical boundary samples. Check that

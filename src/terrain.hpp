@@ -132,9 +132,13 @@ bool intersectsPlanetShell(Key key, TerrainElevationRange range = elevationRange
 
 struct PlanetSurfaceSample { double elevation; Vec normal; double craterMaterial; };
 
+class ModelSdf;
+
 class Planet {
 public:
     explicit Planet(std::uint64_t seed, TerrainPreset preset = TerrainPreset::Classic);
+    void attachModel(const ModelSdf* model) { model_ = model; }
+    const ModelSdf* model() const { return model_; }
     TerrainPreset preset() const { return preset_; }
     TerrainElevationRange elevationRange() const { return voxel::elevationRange(preset_); }
     double elevation(Vec direction) const;
@@ -158,6 +162,7 @@ private:
     std::vector<unsigned> impactOffsets_, impactIndices_;
     std::vector<float> noise_;
     std::uint32_t craterSeed_{};
+    const ModelSdf* model_{};
 };
 
 

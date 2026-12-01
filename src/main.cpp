@@ -1,4 +1,5 @@
 #include "world.hpp"
+#include "model_sdf.hpp"
 #include "sweep_test.hpp"
 #include "ray_test.hpp"
 #include "free_camera.hpp"
@@ -6,6 +7,8 @@
 #include "post_process.hpp"
 #include "invoker_navigation.hpp"
 
+#include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -13,6 +16,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -44,6 +48,9 @@ struct Options {
     double raySpread{100};  // lateral radius of the ray targets, in metres
     double rayAbove{rayAboveDefault}, rayBelow{rayBelowDefault};  // ray start over / end under the surface, metres
     fs::path output{"results"};
+    fs::path modelObj;
+    double modelSpacing{1.0};
+    double modelLift{0.1};
 };
 
 void help() {
@@ -65,6 +72,7 @@ void help() {
               << "  [--voxel-density 0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global clipmap cells per edge; power of two >=32; default 128)\n"
               << "  [--terrain classic|mars|volcanic]\n"
+              << "  [--obj-model PATH] [--model-spacing METRES] [--model-lift METRES]\n"
               << "Defaults: 90 frames, 6 warmup, 800 moving invokers plus a camera, 12 queries per type per frame,\n"
               << "48 bodies and a terrain update every 6 frames. Units are meters.\n";
 }
@@ -116,6 +124,9 @@ Options options(int argc, char** argv) {
         else if (arg == "--voxel-density" || arg == "--density") opts.voxelDensity = parseVoxelDensity(next());
         else if (arg == "--lod0-range") opts.lod0Cells = parseLod0Cells(next());
         else if (arg == "--obj") opts.obj = true;
+        else if (arg == "--obj-model") opts.modelObj = next();
+        else if (arg == "--model-spacing") opts.modelSpacing = std::stod(next());
+        else if (arg == "--model-lift") opts.modelLift = std::stod(next());
         else if (arg == "--self-test") opts.selfTest = true;
         else if (arg == "--self-test-global") opts.selfTestGlobal = true;
         else if (arg == "--sweep-test") opts.sweepTest = true;
@@ -152,6 +163,8 @@ Options options(int argc, char** argv) {
         else throw std::invalid_argument("Unknown argument: " + arg);
     }
     if (std::int64_t(opts.frames) * opts.queries > 1'000'000) throw std::invalid_argument("frames * queries must be at most 1000000");
+    if (!(opts.modelSpacing > 1e-6)) throw std::invalid_argument("--model-spacing must be a positive number of metres");
+    if (!std::isfinite(opts.modelLift)) throw std::invalid_argument("--model-lift must be finite");
     if (!(opts.rayAbove > 0) || !(opts.rayBelow > 0))
         throw std::invalid_argument("--ray-above and --ray-below must be positive metres");
     return opts;
@@ -323,6 +336,15 @@ struct QueryResults {
 QueryResults run(const Options& opts, Method method, std::ostream& frames, std::ostream& summary, std::ostream& streaming,
                  const QueryResults* meshReference, const QueryResults* fieldReference, std::ostream* capsuleReport) {
     Planet planet(opts.seed, opts.terrain);
+    std::optional<ModelSdf> model;
+    if (!opts.modelObj.empty()) {
+        const Vec anchor = invokerPositions(planet, 1, 0).front();
+        model.emplace();
+        model->load(opts.modelObj, anchor, opts.modelSpacing, opts.modelLift);
+        planet.attachModel(&*model);
+        std::cout << "Model OBJ: " << opts.modelObj << " solid voxels " << model->solidCount()
+                  << " anchor (" << anchor.x << ", " << anchor.y << ", " << anchor.z << ")\n";
+    }
     World world(planet, method, opts.morton, opts.voxelDensity);
     world.setLod0Cells(opts.lod0Cells);
     auto invokers = invokerPositions(planet, opts.invokers, 0);
@@ -1418,7 +1440,13 @@ void selfTest() {
 int main(int argc, char** argv) {
     using namespace voxel;
     try {
-        const auto opts = options(argc, argv);
+        auto opts = options(argc, argv);
+  //      opts.sweepTest = true;
+  //      opts.sweepStress = true;
+		//opts.sweepBackend = 1;
+  //      opts.voxelDensity = 0.5;
+  //      opts.sweepInvokers = 800;
+  //      opts.sweepFrames = 15;
         if (opts.help) { help(); return 0; }
         if (opts.selfTest || opts.selfTestGlobal || opts.sweepTest || opts.rayTest) {
             if (opts.selfTest) selfTest();
