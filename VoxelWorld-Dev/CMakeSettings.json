@@ -13,12 +13,17 @@
       "variables": [
         {
           "name": "VOXEL_OPENVDB_INSTALL_ROOT",
-          "value": "G:/VoxelWorld/openvdb-14.0.0/out/install",
+          "value": "C:/VoxelWorld/openvdb-14.0.0/out/install",
           "type": "PATH"
         },
         {
           "name": "TBB_DIR",
           "value": "C:/Program Files (x86)/Intel/oneAPI/tbb/latest/lib/cmake/tbb",
+          "type": "PATH"
+        },
+        {
+          "name": "VOXEL_OPENVDB_ROOT",
+          "value": "C:/VoxelWorld/openvdb-14.0.0/out/install/x64-Debug",
           "type": "PATH"
         }
       ]
@@ -59,7 +64,7 @@
       "variables": [
         {
           "name": "VOXEL_OPENVDB_INSTALL_ROOT",
-          "value": "G:/VoxelWorld/openvdb-14.0.0/out/install",
+          "value": "C:/VoxelWorld/openvdb-14.0.0/out/install",
           "type": "PATH"
         },
         {
@@ -75,6 +80,11 @@
         {
           "name": "VOXEL_ITT_ROOT",
           "value": "C:/Program Files (x86)/Intel/oneAPI/vtune/latest",
+          "type": "PATH"
+        },
+        {
+          "name": "VOXEL_OPENVDB_ROOT",
+          "value": "C:/VoxelWorld/openvdb-14.0.0/out/install/x64-Release",
           "type": "PATH"
         }
       ]

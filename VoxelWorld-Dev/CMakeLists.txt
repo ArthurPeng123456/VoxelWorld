@@ -9,7 +9,7 @@ project(VoxelWorld LANGUAGES CXX)
 add_compile_definitions(BT_USE_DOUBLE_PRECISION)
 
 option(VOXEL_SYSTEM_BULLET "Use an installed Bullet SDK instead of the pinned Bullet3 source" OFF)
-set(VOXEL_BULLET_SOURCE_DIR "G:/VoxelWorld/bullet3-3.24" CACHE PATH "Local editable Bullet 3.24 source tree")
+set(VOXEL_BULLET_SOURCE_DIR "C:/VoxelWorld/bullet3-3.24" CACHE PATH "Local editable Bullet 3.24 source tree")
 set(VOXEL_BULLET_ARCHIVE "" CACHE FILEPATH "Optional local copy of the pinned Bullet3 archive")
 option(VOXEL_ENABLE_ITT "Enable Intel VTune ITT task markers" OFF)
 set(VOXEL_ITT_ROOT "$ENV{VTUNE_PROFILER_DIR}" CACHE PATH "Intel VTune installation root")
@@ -57,7 +57,7 @@ set(VCPKG_HOOK_OPENPACKAGE_OpenVDB OFF CACHE INTERNAL "")
 set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ON)
 
 # ========== 自动选择 Debug / Release OpenVDB 路径 ==========
-set(VOXEL_OPENVDB_INSTALL_ROOT "G:/VoxelWorld/openvdb-14.0.0/out/install" CACHE PATH "OpenVDB installation root containing x64-Debug and x64-Release")
+set(VOXEL_OPENVDB_INSTALL_ROOT "C:/VoxelWorld/openvdb-14.0.0/out/install" CACHE PATH "OpenVDB installation root containing x64-Debug and x64-Release")
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(_voxel_openvdb_default_root "${VOXEL_OPENVDB_INSTALL_ROOT}/x64-Debug")
 else()
@@ -96,7 +96,7 @@ endfunction()
 
 add_library(voxel_core STATIC
     src/terrain.cpp src/planet_geology.cpp src/lod.cpp
-    src/storage.cpp src/collision.cpp src/world.cpp)
+    src/storage.cpp src/sweep_test.cpp src/collision.cpp src/world.cpp)
 target_compile_features(voxel_core PUBLIC cxx_std_17)
 if(MSVC)
     target_include_directories(voxel_core PRIVATE ${BULLET_INCLUDE_DIRS})
@@ -118,7 +118,7 @@ endif()
 
 voxel_warnings(voxel_core)
 
-add_executable(voxel_world src/main.cpp)
+add_executable(voxel_world "src/main.cpp")
 target_link_libraries(voxel_world PRIVATE voxel_core)
 if(VOXEL_ENABLE_ITT)
     target_include_directories(voxel_world PRIVATE "${VOXEL_ITT_ROOT}/sdk/include")
