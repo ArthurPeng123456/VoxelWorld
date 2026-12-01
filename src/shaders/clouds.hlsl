@@ -228,8 +228,13 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             float day = smoothstep(-0.12, 0.08, dot(normalize(position), sunlight.xyz));
             float3 sunRadiance = sunTint * (sun.x * 0.72 + sun.y * 0.44 + sun.z * 0.22);
             float powder = 1 - exp(-sampleDensity * 2.0);
-            float3 light = (ambient * (0.55 + 0.45 * h) +
-                            20 * phase * sunRadiance * (0.30 + 0.70 * powder)) * day + 0.002;
+            // Light entering from the top decays as it penetrates the layer.
+            // Without this term the whole deck is lit uniformly and every puff
+            // reads as a flat paper cut-out, which is the main reason the field
+            // never looked like cumulus no matter how the phase was tuned.
+            float shade = exp(-(1 - h) * cloudLayer.w * (cloudLayer.y - cloudLayer.x) * 0.38);
+            float3 light = (ambient * (0.35 + 0.65 * h) +
+                            20 * phase * sunRadiance * (0.30 + 0.70 * powder)) * day * shade + 0.002;
             float w = transmittance * alpha;
             radiance += w * light;
             weightedDistance += w * distance;
