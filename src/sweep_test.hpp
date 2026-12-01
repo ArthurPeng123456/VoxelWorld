@@ -65,6 +65,29 @@ SweepComparison compareSweepToMesh(const Planet& planet, Method other, double de
                                    int warmup = 3, bool keepCasts = false,
                                    SweepPlacement placement = SweepPlacement::Standard);
 
+// Single-backend measurement: no mesh reference, no pairing, no comparison. Exactly
+// one world is built for the requested backend and only its sweeps are timed and
+// tallied, so a caller can profile one scheme in isolation.
+struct SweepProfile {
+    Method backend{Method::Grid};
+    SweepPlacement placement{SweepPlacement::Standard};
+    double density{1};
+    int invokers{}, shapesPerInvoker{}, frames{}, castsPerFrame{};
+    double buildMs{};
+    double microseconds{};  // total time of the measured sweeps
+    int contact{}, miss{}, unresolved{};
+    int contactByKind[3]{}, missByKind[3]{}, unresolvedByKind[3]{};
+    int scenarioCasts[5]{}, scenarioContact[5]{}, scenarioMiss[5]{}, scenarioUnresolved[5]{};
+    std::vector<SweepCastSample> casts;  // filled when keepCasts is set; only field is valid
+};
+
+SweepProfile measureSweep(const Planet& planet, Method backend, double density = 1, int invokers = 2,
+                          int shapesPerInvoker = 21, int frames = 24, int warmup = 3, bool keepCasts = false,
+                          SweepPlacement placement = SweepPlacement::Standard);
+
+// Text report for a single-backend measurement.
+void printSweepProfile(const SweepProfile& profile, std::ostream& out);
+
 // Text report in the same shape the command line has always printed.
 void printSweepComparison(const SweepComparison& comparison, std::ostream& out);
 

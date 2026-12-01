@@ -35,6 +35,8 @@ struct Options {
     std::uint32_t lod0Cells{defaultLod0Cells};
     TerrainPreset terrain{TerrainPreset::Classic};
     bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, sweepTest{}, help{}, capsuleStress{}, sweepStress{};
+    int sweepBackend{-1};  // -1 = all field backends; 0..3 = mesh/grid/dag/vdb only
+    int sweepInvokers{-1}, sweepFrames{-1};  // -1 = the defaults chosen for that placement
     fs::path output{"results"};
 };
 
@@ -44,12 +46,14 @@ void help() {
               << "  [--morton] [--global] [--obj] [--out DIRECTORY] [--capsule-stress]\n"
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
               << "  [--sweep-test] (sweep speed/mismatch/unresolved of each field backend vs mesh)\n"
+              << "  [--sweep-backend mesh|grid|dag|vdb] (with --sweep-test: measure that backend alone)\n"
+              << "  [--sweep-invokers N] [--sweep-frames N] (override the sweep sample size)\n"
               << "  [--sweep-stress] (with --sweep-test: big tilted capsules over tilted/grazing/cross-chunk/\n"
               << "                    clear-miss/initial-overlap scenarios)\n"
               << "  [--voxel-density 0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global clipmap cells per edge; power of two >=32; default 128)\n"
               << "  [--terrain classic|mars|volcanic]\n"
-              << "Defaults: 90 frames, 6 warmup, 2 moving invokers plus a camera, 12 queries per type per frame,\n"
+              << "Defaults: 90 frames, 6 warmup, 800 moving invokers plus a camera, 12 queries per type per frame,\n"
               << "48 bodies and a terrain update every 6 frames. Units are meters.\n";
 }
 
@@ -104,6 +108,17 @@ Options options(int argc, char** argv) {
         else if (arg == "--self-test-global") opts.selfTestGlobal = true;
         else if (arg == "--sweep-test") opts.sweepTest = true;
         else if (arg == "--sweep-stress") { opts.sweepStress = true; opts.sweepTest = true; }
+        else if (arg == "--sweep-backend") {
+            const std::string value = next();
+            if (value == "mesh" || value == "1") opts.sweepBackend = 0;
+            else if (value == "grid" || value == "2") opts.sweepBackend = 1;
+            else if (value == "dag" || value == "3") opts.sweepBackend = 2;
+            else if (value == "vdb" || value == "4") opts.sweepBackend = 3;
+            else throw std::invalid_argument("--sweep-backend requires mesh, grid, dag or vdb");
+            opts.sweepTest = true;
+        }
+        else if (arg == "--sweep-invokers") { opts.sweepInvokers = std::stoi(next()); opts.sweepTest = true; }
+        else if (arg == "--sweep-frames") { opts.sweepFrames = std::stoi(next()); opts.sweepTest = true; }
         else if (arg == "--capsule-stress") opts.capsuleStress = true;
         else if (arg == "--help" || arg == "-h") opts.help = true;
         else throw std::invalid_argument("Unknown argument: " + arg);
@@ -837,7 +852,8 @@ void verifyInvokerNavigation() {
 // every field backend is compared against the mesh backend on the same cast list
 // and only the speed ratio, the state mismatches and the unresolved count are
 // reported. It does not run any of the invariance checks selfTest performs.
-void sweepTest(double density = 1, bool stress = false) {
+void sweepTest(double density = 1, bool stress = false, int backend = -1, int sampleInvokers = -1,
+               int sampleFrames = -1) {
     const Planet planet(42);
     std::cout << "Sweep backends against mesh (LOD0 spacing " << density << " m"
               << (stress ? ", capsule stress scenarios" : "") << "):\n";
@@ -845,8 +861,17 @@ void sweepTest(double density = 1, bool stress = false) {
     // are issued every frame), so it needs far fewer samples than the random list and
     // is kept small enough to stay interactive in Debug builds.
     const auto placement = stress ? SweepPlacement::CapsuleStress : SweepPlacement::Standard;
-    const int invokers = stress ? 800 : 75;
-    const int frames = stress ? 15 : 100;
+    const int invokers = sampleInvokers > 0 ? sampleInvokers : stress ? 10 : 75;
+    const int frames = sampleFrames > 0 ? sampleFrames : stress ? 15 : 100;
+    // A single requested backend runs alone through measureSweep: one world is built,
+    // no mesh reference and no pairing, so only that scheme's sweeps are timed.
+    if (backend >= 0 && backend < 4) {
+        const auto profile = measureSweep(planet, Method(backend), density, invokers, 21, frames, 3, false, placement);
+        printSweepProfile(profile, std::cout);
+        std::cout.flush();
+        std::cout << "Sweep measurement finished.\n";
+        return;
+    }
     for (Method method : {Method::Grid, Method::Dag, Method::Vdb}) {
         const auto comparison = compareSweepToMesh(planet, method, density, invokers, 21, frames, 3, false, placement);
         printSweepComparison(comparison, std::cout);
@@ -1334,7 +1359,8 @@ int main(int argc, char** argv) {
         if (opts.selfTest || opts.selfTestGlobal || opts.sweepTest) {
             if (opts.selfTest) selfTest();
             if (opts.selfTestGlobal) selfTestGlobalTerrain();
-            if (opts.sweepTest) sweepTest(opts.voxelDensity, opts.sweepStress);
+            if (opts.sweepTest) sweepTest(opts.voxelDensity, opts.sweepStress, opts.sweepBackend, opts.sweepInvokers,
+                                          opts.sweepFrames);
             return 0;
         }
         fs::create_directories(opts.output);

@@ -90,7 +90,7 @@ void fillFrame(const std::vector<Vec>& anchors, const Planet& planet, double sca
             const double azimuth = 6.283185307179586 * random();
             const double tilt = 0.45 * (random() - 0.5);
             const Vec tilted = unit(up + (axes[0] * std::cos(azimuth) + axes[1] * std::sin(azimuth)) * tilt);
-            Shape shape = sampleShape(2, tilted);
+            Shape shape = sampleShape(k % 3 + 1, tilted);  // 1 sphere, 2 capsule, 3 box
             shape.size = shape.size * (0.7 + 0.8 * random());
             // Targets stay within ~100 m of the invoker, inside the local clipmap
             // coverage, so neither backend turns the whole cast into a miss outside
@@ -108,6 +108,105 @@ void fillFrame(const std::vector<Vec>& anchors, const Planet& planet, double sca
 }  // namespace
 
 const char* const sweepScenarioNames[5] = {"tilted", "grazing", "cross_chunk", "clear_miss", "initial_overlap"};
+
+SweepProfile measureSweep(const Planet& planet, Method backend, double density, int invokers, int shapesPerInvoker,
+                          int frames, int warmup, bool keepCasts, SweepPlacement placement) {
+    constexpr std::uint64_t measuredSalt = 0x51ed270b1a6c3f27ULL;
+    constexpr std::uint64_t warmupSalt = 0x2545f4914f6cdd1dULL;
+
+    SweepProfile profile;
+    profile.backend = backend;
+    profile.placement = placement;
+    profile.density = density;
+    profile.invokers = invokers;
+    profile.shapesPerInvoker = shapesPerInvoker;
+    profile.frames = frames;
+
+    // Only this backend is built; no mesh world exists in this path at all.
+    World world(planet, backend, false, density);
+    const auto anchors = invokerPositions(planet, invokers, 0.0);
+    profile.castsPerFrame =
+        int(anchors.size()) * (placement == SweepPlacement::CapsuleStress ? 5 : shapesPerInvoker);
+    profile.buildMs = world.update(anchors, false, std::nullopt).updateMs;
+
+    const double scale = std::pow(2.0, double(voxelDensityShift(density)));
+    const auto generate = [&](int frame, std::uint64_t salt, std::vector<Cast>& casts) {
+        fillFrame(anchors, planet, scale, shapesPerInvoker, frame, salt, placement, casts);
+    };
+
+    std::vector<Cast> casts;
+    for (int frame = 0; frame < warmup; ++frame) {
+        generate(frame, warmupSalt, casts);
+        for (const Cast& cast : casts) world.physics.sweep(cast.shape, cast.from, cast.to);
+    }
+
+    // Timed pass: the clock sits outside the frame loop so only sweeps are measured.
+    std::vector<Cast> local;
+    local.reserve(std::size_t(profile.castsPerFrame));
+    double micro = 0.0;
+    for (int frame = 0; frame < frames; ++frame) {
+        generate(frame, measuredSalt, local);
+        const auto start = Clock::now();
+        for (const Cast& cast : local) world.physics.sweep(cast.shape, cast.from, cast.to);
+        micro += milliseconds(start) * 1000;
+    }
+    profile.microseconds = micro;
+
+    // Separate untimed pass for the state tally, so counting never pollutes the timing.
+    if (keepCasts) profile.casts.reserve(std::size_t(frames) * local.capacity());
+    int index = 0;
+    for (int frame = 0; frame < frames; ++frame) {
+        generate(frame, measuredSalt, local);
+        index = 0;
+        for (const Cast& cast : local) {
+            const Hit hit = world.physics.sweep(cast.shape, cast.from, cast.to);
+            const int kind = int(cast.shape.kind);
+            const bool contact = hit.state == Hit::State::Contact;
+            const bool miss = hit.state == Hit::State::Miss;
+            profile.contact += contact;
+            profile.miss += miss;
+            profile.unresolved += hit.state == Hit::State::Unresolved;
+            profile.contactByKind[kind] += contact;
+            profile.missByKind[kind] += miss;
+            profile.unresolvedByKind[kind] += hit.state == Hit::State::Unresolved;
+            if (cast.scenario >= 0) {
+                const std::size_t scenario = std::size_t(cast.scenario);
+                ++profile.scenarioCasts[scenario];
+                profile.scenarioContact[scenario] += contact;
+                profile.scenarioMiss[scenario] += miss;
+                profile.scenarioUnresolved[scenario] += hit.state == Hit::State::Unresolved;
+            }
+            if (keepCasts)
+                profile.casts.push_back({frame, index, cast.shape, cast.from, cast.to, Hit{}, hit, cast.scenario});
+            ++index;
+        }
+    }
+    return profile;
+}
+
+void printSweepProfile(const SweepProfile& profile, std::ostream& out) {
+    const double sweeps = double(profile.frames) * profile.castsPerFrame;
+    out << std::fixed << std::setprecision(3) << "  sweep " << name(profile.backend) << " only";
+    if (profile.placement == SweepPlacement::CapsuleStress) out << " [capsule stress]";
+    out << ": " << profile.invokers << " invokers x "
+        << profile.castsPerFrame / std::max(1, profile.invokers) << " casts x " << profile.frames << " frames = "
+        << std::size_t(sweeps) << " sweeps\n"
+        << "    build " << name(profile.backend) << ' ' << profile.buildMs << " ms\n"
+        << "    total " << profile.microseconds / 1000 << " ms, mean "
+        << (sweeps > 0 ? profile.microseconds / sweeps : 0.0) << " us per sweep\n"
+        << "    states " << profile.contact << '/' << profile.miss << '/' << profile.unresolved
+        << " (contact/miss/unresolved)\n";
+    for (int kind = 0; kind < 3; ++kind)
+        out << "    " << kindNames[kind] << ": contact " << profile.contactByKind[kind] << ", miss "
+            << profile.missByKind[kind] << ", unresolved " << profile.unresolvedByKind[kind] << '\n';
+    if (profile.placement == SweepPlacement::CapsuleStress) {
+        for (int scenario = 0; scenario < 5; ++scenario)
+            out << "    scenario " << sweepScenarioNames[scenario] << ": " << profile.scenarioCasts[scenario]
+                << " casts, contact " << profile.scenarioContact[scenario] << ", miss "
+                << profile.scenarioMiss[scenario] << ", unresolved " << profile.scenarioUnresolved[scenario]
+                << '\n';
+    }
+}
 
 SweepComparison compareSweepToMesh(const Planet& planet, Method other, double density, int invokers,
                                    int shapesPerInvoker, int frames, int warmup, bool keepCasts,

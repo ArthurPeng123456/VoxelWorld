@@ -8,7 +8,7 @@ constexpr int maxInvokerCount = 10000;
 enum class InvokerCruiseMode { Area, GreatCircle };
 
 struct InvokerSettings {
-    int count{2};
+    int count{2};  // default invoker population; --invokers N raises/lowers it
     InvokerCruiseMode mode{InvokerCruiseMode::Area};
     double patrolRadius{1792};
     double cruiseSpeed{1.5};

@@ -64,13 +64,13 @@ constexpr std::array<ToolbarButton, SweepStress> toolbarButtons{{
 }};
 
 struct Options {
-    int method{1};
+    int method{1};  // 0 = Mesh BVH is the viewer default; 1..3 are the field backends.
     std::uint64_t seed{42};
     InvokerSettings invoker;
     bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{};
     int clipmapCaptureCount{};
-    double voxelDensity{1};
+    double voxelDensity{0.5};  // default LOD0 spacing: 0.5 m cells; --voxel-density overrides
     std::uint32_t lod0Cells{defaultLod0Cells};
     TerrainPreset terrain{TerrainPreset::Classic};
     RenderSettings render;
@@ -1150,8 +1150,8 @@ private:
         // The capsule stress list issues all five scenarios every frame, so it needs
         // far fewer frames than the random list; both stay small enough that the
         // background job finishes in Debug builds.
-        const int invokers = stress ? 6 : 4;
-        const int frames = stress ? 12 : 8;
+        const int invokers = stress ? 800 : 75;
+        const int frames = stress ? 15 : 100;
         const auto placement = stress ? SweepPlacement::CapsuleStress : SweepPlacement::Standard;
         sweepComparison_.reset();
         sweepRanked_.clear();
@@ -1222,18 +1222,16 @@ private:
         return gap > 0 ? L"EA" : L"PT";
     }
 
-    // Pairs of casts are ranked by TOI error (|mesh fraction - backend fraction| ×
-    // path length), largest first; the arrow keys walk down that list. Unpaired
-    // casts (mismatch / unresolved) land at the tail so browsing covers every
-    // result. This mirrors the reference inspector, which opens on the worst cast.
+    // Pairs of casts are ranked by the distance between the two contact points,
+    // largest first; the arrow keys walk down that list. Unpaired casts (mismatch /
+    // unresolved) land at the tail so browsing covers every result. This mirrors the
+    // reference inspector, which opens on the worst cast.
     void rankSweepCasts() {
         sweepRanked_.clear();
         sweepFocus_ = 0;
         if (!sweepComparison_) return;
         const auto& casts = sweepComparison_->casts;
-        const auto toi = [](const SweepCastSample& cast) {
-            return std::abs(cast.mesh.fraction - cast.field.fraction) * length(cast.to - cast.from);
-        };
+        const auto gap = [](const SweepCastSample& cast) { return length(cast.field.position - cast.mesh.position); };
         std::vector<std::size_t> paired, rest;
         for (std::size_t i = 0; i < casts.size(); ++i) {
             const auto& cast = casts[i];
@@ -1241,7 +1239,7 @@ private:
                 .push_back(i);
         }
         std::sort(paired.begin(), paired.end(), [&](std::size_t a, std::size_t b) {
-            return toi(casts[a]) > toi(casts[b]);
+            return gap(casts[a]) > gap(casts[b]);
         });
         sweepRanked_ = paired;
         sweepRanked_.insert(sweepRanked_.end(), rest.begin(), rest.end());
@@ -2837,14 +2835,16 @@ private:
         const auto& sweep = *sweepComparison_;
         const auto& casts = sweep.casts;
         const double tol = 0.75 * sweep.density;
-        double maxToi = 0, sumToi = 0;
+        double sumToi = 0, maxGap = 0, sumGap = 0;
         int toiCount = 0, early = 0, penetrating = 0, exact = 0, init = 0;
         for (const auto& cast : casts) {
             if (cast.mesh.initial || cast.field.initial) ++init;
             if (cast.mesh.state != Hit::State::Contact || cast.field.state != Hit::State::Contact) continue;
             const double toi = std::abs(cast.mesh.fraction - cast.field.fraction) * length(cast.to - cast.from);
-            maxToi = std::max(maxToi, toi);
+            const double gap = length(cast.field.position - cast.mesh.position);
             sumToi += toi;
+            maxGap = std::max(maxGap, gap);
+            sumGap += gap;
             ++toiCount;
             const auto verdict = sweepVerdict(cast, tol);
             if (verdict[0] == L'E') ++early;
@@ -2865,7 +2865,7 @@ private:
                  << L", invoker " << cast.index / perInvoker + 1 << L", shape " << cast.index % perInvoker + 1 << L", "
                  << queryLabels[int(cast.shape.kind) + 1] << L")";
         }
-        head << L"   WORST toi " << std::fixed << std::setprecision(3) << maxToi << L" m   |   " << triangles_
+        head << L"   WORST gap " << std::fixed << std::setprecision(3) << maxGap << L" m   |   " << triangles_
              << L" triangles   |   " << std::setprecision(0) << fps_ << L" FPS";
         sweepHead_ = head.str();
 
@@ -2896,9 +2896,8 @@ private:
         fieldPart << L"   |   ";
         sweepField_ = fieldPart.str();
         if (cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact)
-            tail << std::setprecision(3) << L"toi " << std::abs(cast.mesh.fraction - cast.field.fraction) * span
-                 << L"  point " << length(cast.field.position - cast.mesh.position) << L" m   |   "
-                 << sweepVerdict(cast, tol);
+            tail << std::setprecision(3) << L"gap " << length(cast.field.position - cast.mesh.position) << L" m  toi "
+                 << std::abs(cast.mesh.fraction - cast.field.fraction) * span << L" m   |   " << sweepVerdict(cast, tol);
         else
             tail << L"unpaired cast   |   " << sweepStateText(cast.mesh.state) << L" / "
                  << sweepStateText(cast.field.state);
@@ -2907,8 +2906,8 @@ private:
         std::wostringstream totals;
         totals << L"all " << int(casts.size()) << L"   |   contacts mesh/backend " << sweep.meshContact << L"/"
                << sweep.otherContact << L", conf " << sweep.mismatch << L", refuse " << sweep.refusal << L", init "
-               << init << L", paired " << sweep.paired << L"   |   toi max " << std::fixed << std::setprecision(3)
-               << maxToi << L" m   |   mean path/point " << meanToi << L"/" << sweep.meanPointDistance
+               << init << L", paired " << sweep.paired << L"   |   gap max " << std::fixed << std::setprecision(3)
+               << maxGap << L" m   |   mean gap/path " << sumGap / std::max(1, toiCount) << L"/" << meanToi
                << L" m   |   EA " << early << L"  PT " << penetrating << L"  OK " << exact;
         sweepTotals_ = totals.str();
     }
@@ -3075,7 +3074,7 @@ private:
             row.top += 22;
             row.bottom = client.bottom - 6;
             SetTextColor(dc, RGB(152, 170, 193));
-            DrawTextW(dc, L"Sweep [G]: <- / -> step through casts (toi descending) / 1-4 switch backend and revalidate / G rerun",
+            DrawTextW(dc, L"Sweep [G]: <- / -> step through casts (contact gap descending, then unpaired) / 1-4 switch backend and revalidate / G rerun",
                       -1, &row, DT_WORDBREAK | DT_NOPREFIX);
         } else {
         DrawTextW(dc, status_.c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
