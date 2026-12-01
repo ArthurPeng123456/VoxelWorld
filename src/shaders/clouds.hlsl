@@ -101,7 +101,7 @@ float4 cloudSolarIntervals(float height, float radial) {
     return float4(0, max(0, span), 0, 0);
 }
 
-float cloudSun(float3 position, float height, float footprint) {
+float3 cloudSun(float3 position, float height, float footprint) {
     float radial = dot(position, sunlight.xyz);
     float groundDelta = height * (2 * atmosphere.x + height);
     if (radial < 0 && radial * radial > groundDelta) return 0;
@@ -127,10 +127,14 @@ float cloudSun(float3 position, float height, float footprint) {
             float h = delta / (sqrt(max(0, atmosphere.x * atmosphere.x + delta)) + atmosphere.x);
             float filter = max(footprint, max(step * 0.65, t * 0.0047));
             optical += cloudSample(position + sunlight.xyz * t, h, filter, filter) * step * extinction;
-            if (optical >= 8) return exp(-optical);
+            if (optical >= 8) break;
         }
     }
-    return exp(-optical);
+    // Three octaves of progressively weaker extinction stand in for light that
+    // has scattered several times inside the cloud. A single exp() left thick
+    // cores with only the ambient term, which read as grey cotton instead of
+    // the luminous interiors the reference captures show.
+    return float3(exp(-optical), exp(-optical * 0.5), exp(-optical * 0.25));
 }
 
 struct CloudRay { float3 ray; float opaqueDistance; float4 intervals; float referenceDistance; };
@@ -182,6 +186,23 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
         float altitude = dfAltitude(anchor, float2(atmosphere.x, 0));
         float delta = altitude * (2 * atmosphere.x + altitude);
         float radial = dot(anchor.hi, ray) + dot(anchor.lo, ray);
+        float sunRadial = dot(anchor.hi, sunlight.xyz) + dot(anchor.lo, sunlight.xyz);
+        // Sun colour and sky ambient come from the same atmosphere model the
+        // surface uses: the beam is tinted by the air it crossed before reaching
+        // the cloud, and the sky term is the fraction of it scattered into the
+        // column above. Both only vary slowly across a single ray, so they are
+        // evaluated once per segment instead of once per sample.
+        float topDelta = (atmosphere.y - atmosphere.x) * (atmosphere.y + atmosphere.x);
+        float sunLength = dot(sunlight.xyz, sunlight.xyz);
+        float3 sunTint = pow(exp(-extinction(sunlightDepth(delta, sunRadial, sunLength, topDelta))), 0.45);
+        float2 column = density(delta) * atmosphere.zw;
+        float3 skyT = exp(-extinction(column));
+        float3 skyAmbient = 1 - skyT;
+        // Multiple scattering dominates inside the cloud, so the ambient term
+        // is pulled toward neutral: straight skylight keeps the dusty red of a
+        // thick Martian atmosphere and turns cloud interiors into brown smudge.
+        float skyLum = dot(skyAmbient, float3(0.2126, 0.7152, 0.0722));
+        float3 ambient = lerp(skyAmbient, skyLum * float3(0.85, 0.93, 1.06), 0.55) * 2.4;
         float raySquared = dot(ray, ray);
         [loop] for (int i = 0; i < steps; ++i) {
             float a = float(i) / steps, b = float(i + 1) / steps;
@@ -202,12 +223,13 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             float sampleDensity = cloudSample(position, height, footprint, detailFootprint);
             if (sampleDensity <= 0.0001) continue;
             float alpha = 1 - exp(-sampleDensity * cloudLayer.w * step);
-            float sun = cloudSun(position, height, footprint);
+            float3 sun = cloudSun(position, height, footprint);
             float h = saturate((height - (cloudLayer.x - atmosphere.x)) / (cloudLayer.y - cloudLayer.x));
-            float3 ambient = lerp(float3(0.075, 0.105, 0.155), float3(0.26, 0.32, 0.41), h);
             float day = smoothstep(-0.12, 0.08, dot(normalize(position), sunlight.xyz));
-            float multiple = 0.28 * pow(sun, 0.35);
-            float3 light = (ambient + (20 * phase * sun + multiple) * float3(1.0, 0.97, 0.91)) * day + 0.002;
+            float3 sunRadiance = sunTint * (sun.x * 0.72 + sun.y * 0.44 + sun.z * 0.22);
+            float powder = 1 - exp(-sampleDensity * 2.0);
+            float3 light = (ambient * (0.55 + 0.45 * h) +
+                            20 * phase * sunRadiance * (0.30 + 0.70 * powder)) * day + 0.002;
             float w = transmittance * alpha;
             radiance += w * light;
             weightedDistance += w * distance;
@@ -245,41 +267,4 @@ CloudOutput cloudPS(Sky input) {
         return skipped;
     }
     return traceCloud(camera, pixel);
-}
-
-float3 compositeClouds(float3 background, float2 uv, float opaqueDistance) {
-    if (cloudRender.x < 0.5 || cloudLayer.z <= 0 || cloudLayer.w <= 0) return background;
-    float2 p = uv * cloudRender.zw - 0.5;
-    int2 first = int2(floor(p));
-    float2 fraction = frac(p);
-    float4 total = 0;
-    float totalWeight = 0;
-    [unroll] for (int y = 0; y < 2; ++y) [unroll] for (int x = 0; x < 2; ++x) {
-        int2 pixel = clamp(first + int2(x, y), int2(0, 0), int2(cloudRender.zw) - 1);
-        float2 distances = cloudDistances.Load(int3(pixel, 0)).xy;
-        float w = (x ? fraction.x : 1 - fraction.x) * (y ? fraction.y : 1 - fraction.y);
-        // Reject low-resolution samples across foreground/sky discontinuities.
-        w *= exp(-abs(distances.y - opaqueDistance) / max(100, opaqueDistance * 0.015));
-        if (distances.x > opaqueDistance + max(100, opaqueDistance * 0.01)) w = 0;
-        total += cloudLighting.Load(int3(pixel, 0)) * w;
-        totalWeight += w;
-    }
-    if (totalWeight < 0.0001) return background;
-    total /= totalWeight;
-    return total.rgb + total.a * background;
-}
-
-// Broad weather shadows: deliberately use the global mask so unresolved cloud
-// billows do not become a flickering carpet of shadow dots in orbital views.
-float cloudGroundShadow(float3 position) {
-    if (cloudRender.x < 0.5 || cloudLayer.z <= 0 || cloudLayer.w <= 0) return 1;
-    float radius = 0.5 * (cloudLayer.x + cloudLayer.y);
-    float b = dot(position, sunlight.xyz);
-    float c = dot(position, position) - radius * radius;
-    float root = sqrt(max(0, b * b - c));
-    float t = b < 0 ? root - b : -c / max(1, root + b);
-    float3 p = position + sunlight.xyz * t;
-    float cover = cloudWeather(p + cloudRotationOffset(p, cloudWind.xy), 5000).x;
-    float optical = cover * (cloudLayer.y - cloudLayer.x) * cloudLayer.w * 0.45;
-    return 0.25 + 0.75 * exp(-optical);
 }
