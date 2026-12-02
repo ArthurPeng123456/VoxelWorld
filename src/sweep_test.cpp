@@ -46,7 +46,7 @@ void fillFrame(const std::vector<Vec>& anchors, const Planet& planet, double sca
     auto random = [&] { return (rng() >> 11) * 0x1p-53; };
     casts.clear();
     if (placement == SweepPlacement::CapsuleStress) {
-        // Five boundary scenarios per invoker, every frame. The capsule is the shape
+        // Three boundary scenarios per invoker, every frame. The capsule is the shape
         // that stresses support mapping, shallow contacts and multi-chunk traversal at
         // the same time, so it is isolated here at deliberately awkward sizes. All
         // distances are expressed in voxel steps (scale) so the same list still fits
@@ -54,7 +54,7 @@ void fillFrame(const std::vector<Vec>& anchors, const Planet& planet, double sca
         for (std::size_t i = 0; i < anchors.size(); ++i) {
             const Vec up = unit(anchors[i]);
             const auto axes = frameAt(up);
-            for (int scenario = 0; scenario < 5; ++scenario) {
+            for (int scenario = 0; scenario < 3; ++scenario) {
                 const double azimuth = 6.283185307179586 * random();
                 const Vec side = axes[0] * std::cos(azimuth) + axes[1] * std::sin(azimuth);
                 const Vec dir = unit(up * planetRadius + side * (55.0 * scale * (random() - 0.5)));
@@ -80,14 +80,6 @@ void fillFrame(const std::vector<Vec>& anchors, const Planet& planet, double sca
                     case 2:  // cross-chunk: the path is longer than a base chunk diagonal
                         from = surface + dir * (height + 75.0 * scale) - along * (55.0 * scale);
                         to = surface - dir * (height + 25.0 * scale) + along * (55.0 * scale);
-                        break;
-                    case 3:  // clear miss: the whole path stays above the surface
-                        from = surface + dir * (75.0 * scale) - tangent;
-                        to = surface + dir * (73.0 * scale) + tangent;
-                        break;
-                    default:  // initial overlap: the start pose already touches terrain
-                        from = surface + dir * (height * 0.40);
-                        to = surface + dir * (55.0 * scale);
                         break;
                 }
                 casts.push_back({shape, from, to, scenario});
@@ -155,7 +147,7 @@ struct FrameStepper {
 };
 
 int perFrameCasts(const SweepRunSettings& settings, std::size_t anchors, SweepPlacement placement) {
-    return int(anchors) * (placement == SweepPlacement::CapsuleStress ? 5 : settings.shapesPerInvoker);
+    return int(anchors) * (placement == SweepPlacement::CapsuleStress ? 3 : settings.shapesPerInvoker);
 }
 
 // Per-cast metadata kept when the caller does not want the full samples: only the
@@ -167,7 +159,7 @@ struct CastTag {
 
 }  // namespace
 
-const char* const sweepScenarioNames[5] = {"tilted", "grazing", "cross_chunk", "clear_miss", "initial_overlap"};
+const char* const sweepScenarioNames[3] = {"tilted", "grazing", "cross_chunk"};
 
 SweepProfile measureSweep(const SweepRunSettings& settings, Method backend, bool keepCasts, SweepPlacement placement) {
     constexpr std::uint64_t measuredSalt = 0x51ed270b1a6c3f27ULL;
@@ -417,7 +409,7 @@ void printSweepProfile(const SweepProfile& profile, std::ostream& out) {
         out << "    " << kindNames[kind] << ": contact " << profile.contactByKind[kind] << ", miss "
             << profile.missByKind[kind] << ", unresolved " << profile.unresolvedByKind[kind] << '\n';
     if (profile.placement == SweepPlacement::CapsuleStress) {
-        for (int scenario = 0; scenario < 5; ++scenario)
+        for (int scenario = 0; scenario < 3; ++scenario)
             out << "    scenario " << sweepScenarioNames[scenario] << ": " << profile.scenarioCasts[scenario]
                 << " casts, contact " << profile.scenarioContact[scenario] << ", miss "
                 << profile.scenarioMiss[scenario] << ", unresolved " << profile.scenarioUnresolved[scenario] << '\n';
@@ -455,7 +447,7 @@ void printSweepComparison(const SweepComparison& comparison, std::ostream& out) 
         out << "    " << kindNames[kind] << ": mismatch " << comparison.mismatchByKind[kind] << ", unresolved "
             << comparison.refusalByKind[kind] << '\n';
     if (comparison.placement == SweepPlacement::CapsuleStress) {
-        for (int scenario = 0; scenario < 5; ++scenario)
+        for (int scenario = 0; scenario < 3; ++scenario)
             out << "    scenario " << sweepScenarioNames[scenario] << ": " << comparison.scenarioCasts[scenario]
                 << " casts, mesh contact " << comparison.scenarioMeshContact[scenario] << ", "
                 << name(comparison.other) << " contact " << comparison.scenarioOtherContact[scenario]

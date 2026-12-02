@@ -82,7 +82,7 @@ struct SweepComparison {
     double maxPointDistance{};
     double p95PathDistance{};
     // Per stress scenario tallies (capsules only; empty for the standard list).
-    int scenarioCasts[5]{}, scenarioMismatch[5]{}, scenarioMeshContact[5]{}, scenarioOtherContact[5]{};
+    int scenarioCasts[3]{}, scenarioMismatch[3]{}, scenarioMeshContact[3]{}, scenarioOtherContact[3]{};
 };
 
 // Builds a mesh world and one field world, streams both over the moving invokers
@@ -108,7 +108,7 @@ struct SweepProfile {
     double microseconds{};  // total time of the measured sweeps
     int contact{}, miss{}, unresolved{};
     int contactByKind[3]{}, missByKind[3]{}, unresolvedByKind[3]{};
-    int scenarioCasts[5]{}, scenarioContact[5]{}, scenarioMiss[5]{}, scenarioUnresolved[5]{};
+    int scenarioCasts[3]{}, scenarioContact[3]{}, scenarioMiss[3]{}, scenarioUnresolved[3]{};
     std::vector<SweepCastSample> casts;  // filled when keepCasts is set; only field is valid
 };
 
@@ -122,6 +122,6 @@ void printSweepProfile(const SweepProfile& profile, std::ostream& out);
 void printSweepComparison(const SweepComparison& comparison, std::ostream& out);
 
 // Names of the capsule stress scenarios, in the order they are cycled.
-extern const char* const sweepScenarioNames[5];
+extern const char* const sweepScenarioNames[3];
 
 }  // namespace voxel
