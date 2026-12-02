@@ -1388,6 +1388,13 @@ private:
              << comparison.density << " m\n"
              << "build: mesh " << comparison.meshBuildMs << " ms, " << name(comparison.other) << ' '
              << comparison.otherBuildMs << " ms\n"
+              << "streaming build+prepare: mesh " << comparison.meshBuildPrepareCalls << " calls, total "
+              << comparison.meshBuildPrepareMs << " ms, mean "
+              << (comparison.meshBuildPrepareCalls > 0 ? comparison.meshBuildPrepareMs / comparison.meshBuildPrepareCalls : 0.0)
+              << " ms/call; " << name(comparison.other) << ' ' << comparison.otherBuildPrepareCalls
+              << " calls, total " << comparison.otherBuildPrepareMs << " ms, mean "
+              << (comparison.otherBuildPrepareCalls > 0 ? comparison.otherBuildPrepareMs / comparison.otherBuildPrepareCalls : 0.0)
+              << " ms/call\n"
              << "timing: mesh " << comparison.meshMicroseconds / 1000 << " ms, " << name(comparison.other) << ' '
              << comparison.otherMicroseconds / 1000 << " ms, ratio "
              << (comparison.meshMicroseconds > 0 ? comparison.otherMicroseconds / comparison.meshMicroseconds : 0.0)

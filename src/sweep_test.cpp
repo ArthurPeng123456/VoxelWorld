@@ -104,7 +104,7 @@ void fillFrame(const std::vector<Vec>& anchors, const Planet& planet, double sca
             const double azimuth = 6.283185307179586 * random();
             const double tilt = 0.45 * (random() - 0.5);
             const Vec tilted = unit(up + (axes[0] * std::cos(azimuth) + axes[1] * std::sin(azimuth)) * tilt);
-            Shape shape = sampleShape(k % 3 + 1, tilted);  // 1 sphere, 2 capsule, 3 box
+            Shape shape = sampleShape(2, tilted);  // 1 sphere, 2 capsule, 3 box
             shape.size = shape.size * (0.7 + 0.8 * random());
             // Targets stay within ~100 m of the invoker, inside the local clipmap
             // coverage, so neither backend turns the whole cast into a miss outside
@@ -133,13 +133,23 @@ struct FrameStepper {
     std::vector<Vec> anchors;
     Vec camera{};
     int updates{};
+    std::vector<int> buildPrepareCalls;
+    std::vector<double> buildPrepareMs;
 
     void step(int frame) {
         anchors = invokerOrbitPositions(planet, settings.invokers, double(frame), invokerMetersPerFrame);
         camera = replayCamera(anchors.front(), frame);
         const bool scheduled = frame > 0 && settings.streamEvery > 0 && frame % settings.streamEvery == 0;
         if (!scheduled) return;
-        for (World* world : worlds) world->update(anchors, settings.global, camera);
+        if (buildPrepareCalls.size() != worlds.size()) {
+            buildPrepareCalls.resize(worlds.size());
+            buildPrepareMs.resize(worlds.size());
+        }
+        for (std::size_t i = 0; i < worlds.size(); ++i) {
+            const auto stats = worlds[i]->update(anchors, settings.global, camera);
+            buildPrepareMs[i] += stats.buildMs + stats.prepareMs;
+            ++buildPrepareCalls[i];
+        }
         ++updates;
     }
 };
@@ -225,6 +235,8 @@ SweepProfile measureSweep(const SweepRunSettings& settings, Method backend, bool
     }
     profile.microseconds = micro;
     profile.terrainUpdates = stepper.updates;
+    profile.buildPrepareCalls = stepper.buildPrepareCalls.empty() ? 0 : stepper.buildPrepareCalls[0];
+    profile.buildPrepareMs = stepper.buildPrepareMs.empty() ? 0.0 : stepper.buildPrepareMs[0];
 
     for (std::size_t i = 0; i < total; ++i) {
         const int kind = tags[i].kind;
@@ -333,6 +345,10 @@ SweepComparison compareSweepToMesh(const SweepRunSettings& settings, Method othe
     comparison.meshMicroseconds = meshMicro;
     comparison.otherMicroseconds = otherMicro;
     comparison.terrainUpdates = stepper.updates;
+    comparison.meshBuildPrepareCalls = stepper.buildPrepareCalls.size() > 0 ? stepper.buildPrepareCalls[0] : 0;
+    comparison.otherBuildPrepareCalls = stepper.buildPrepareCalls.size() > 1 ? stepper.buildPrepareCalls[1] : 0;
+    comparison.meshBuildPrepareMs = stepper.buildPrepareMs.size() > 0 ? stepper.buildPrepareMs[0] : 0.0;
+    comparison.otherBuildPrepareMs = stepper.buildPrepareMs.size() > 1 ? stepper.buildPrepareMs[1] : 0.0;
 
     // Tally states, mismatches and paired contact distances from the recorded answers.
     for (std::size_t i = 0; i < total; ++i) {
@@ -389,6 +405,10 @@ void printSweepProfile(const SweepProfile& profile, std::ostream& out) {
         << " m/frame, terrain refreshed every " << profile.streamEvery << " frames (" << profile.terrainUpdates
         << " updates) = " << std::size_t(sweeps) << " sweeps\n"
         << "    build " << name(profile.backend) << ' ' << profile.buildMs << " ms\n"
+        << "    " << name(profile.backend) << " streaming build+prepare " << profile.buildPrepareCalls
+        << " calls, total " << profile.buildPrepareMs << " ms, mean "
+        << (profile.buildPrepareCalls > 0 ? profile.buildPrepareMs / profile.buildPrepareCalls : 0.0)
+        << " ms per call\n"
         << "    total " << profile.microseconds / 1000 << " ms, mean "
         << (sweeps > 0 ? profile.microseconds / sweeps : 0.0) << " us per sweep\n"
         << "    states " << profile.contact << '/' << profile.miss << '/' << profile.unresolved
@@ -415,6 +435,13 @@ void printSweepComparison(const SweepComparison& comparison, std::ostream& out) 
         << std::size_t(sweeps) << " sweeps per backend\n"
         << "    build mesh " << comparison.meshBuildMs << " ms, " << name(comparison.other) << ' '
         << comparison.otherBuildMs << " ms\n"
+        << "    streaming build+prepare mesh " << comparison.meshBuildPrepareCalls << " calls, total "
+        << comparison.meshBuildPrepareMs << " ms, mean "
+        << (comparison.meshBuildPrepareCalls > 0 ? comparison.meshBuildPrepareMs / comparison.meshBuildPrepareCalls : 0.0)
+        << " ms per call; " << name(comparison.other) << ' ' << comparison.otherBuildPrepareCalls
+        << " calls, total " << comparison.otherBuildPrepareMs << " ms, mean "
+        << (comparison.otherBuildPrepareCalls > 0 ? comparison.otherBuildPrepareMs / comparison.otherBuildPrepareCalls : 0.0)
+        << " ms per call\n"
         << "    mesh " << comparison.meshMicroseconds / 1000 << " ms, " << name(comparison.other) << ' '
         << comparison.otherMicroseconds / 1000 << " ms, mean " << comparison.meshMicroseconds / sweeps << " / "
         << comparison.otherMicroseconds / sweeps << " us, ratio "

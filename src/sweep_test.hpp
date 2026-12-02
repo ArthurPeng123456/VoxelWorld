@@ -66,6 +66,8 @@ struct SweepComparison {
     double density{1};
     int invokers{}, shapesPerInvoker{}, frames{}, castsPerFrame{};
     int streamEvery{}, terrainUpdates{};
+    int meshBuildPrepareCalls{}, otherBuildPrepareCalls{};
+    double meshBuildPrepareMs{}, otherBuildPrepareMs{};  // accumulated streaming build and prepare time
     double meshBuildMs{}, otherBuildMs{};
     double meshMicroseconds{}, otherMicroseconds{};
     int meshContact{}, meshMiss{}, meshUnresolved{};
@@ -100,6 +102,8 @@ struct SweepProfile {
     double density{1};
     int invokers{}, shapesPerInvoker{}, frames{}, castsPerFrame{};
     int streamEvery{}, terrainUpdates{};
+    int buildPrepareCalls{};
+    double buildPrepareMs{};  // accumulated streaming build and prepare time
     double buildMs{};
     double microseconds{};  // total time of the measured sweeps
     int contact{}, miss{}, unresolved{};
