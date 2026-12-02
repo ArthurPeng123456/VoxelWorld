@@ -150,6 +150,13 @@ int perFrameCasts(const SweepRunSettings& settings, std::size_t anchors, SweepPl
     return int(anchors) * (placement == SweepPlacement::CapsuleStress ? 3 : settings.shapesPerInvoker);
 }
 
+std::size_t voxelStorageBytes(const World& world) {
+    std::size_t bytes = 0;
+    for (const auto& entry : world.chunks)
+        if (entry.second->field) bytes += entry.second->field->bytes();
+    return bytes;
+}
+
 // Per-cast metadata kept when the caller does not want the full samples: only the
 // kind and the stress scenario are needed for the tallies.
 struct CastTag {
@@ -250,6 +257,7 @@ SweepProfile measureSweep(const SweepRunSettings& settings, Method backend, bool
             profile.scenarioUnresolved[scenario] += unresolved;
         }
     }
+    profile.voxelStorageBytes = voxelStorageBytes(world);
     return profile;
 }
 
@@ -385,6 +393,8 @@ SweepComparison compareSweepToMesh(const SweepRunSettings& settings, Method othe
         comparison.p95PointDistance = percentile(comparison.pointDistances, 0.95);
         comparison.maxPointDistance = comparison.pointDistances.back();
     }
+    comparison.meshVoxelStorageBytes = voxelStorageBytes(meshWorld);
+    comparison.otherVoxelStorageBytes = voxelStorageBytes(otherWorld);
     return comparison;
 }
 
@@ -401,6 +411,7 @@ void printSweepProfile(const SweepProfile& profile, std::ostream& out) {
         << " calls, total " << profile.buildPrepareMs << " ms, mean "
         << (profile.buildPrepareCalls > 0 ? profile.buildPrepareMs / profile.buildPrepareCalls : 0.0)
         << " ms per call\n"
+        << "    voxel-value storage " << double(profile.voxelStorageBytes) / 1048576.0 << " MiB\n"
         << "    total " << profile.microseconds / 1000 << " ms, mean "
         << (sweeps > 0 ? profile.microseconds / sweeps : 0.0) << " us per sweep\n"
         << "    states " << profile.contact << '/' << profile.miss << '/' << profile.unresolved
@@ -434,6 +445,8 @@ void printSweepComparison(const SweepComparison& comparison, std::ostream& out) 
         << " calls, total " << comparison.otherBuildPrepareMs << " ms, mean "
         << (comparison.otherBuildPrepareCalls > 0 ? comparison.otherBuildPrepareMs / comparison.otherBuildPrepareCalls : 0.0)
         << " ms per call\n"
+        << "    voxel-value storage mesh " << double(comparison.meshVoxelStorageBytes) / 1048576.0 << " MiB, "
+        << name(comparison.other) << ' ' << double(comparison.otherVoxelStorageBytes) / 1048576.0 << " MiB\n"
         << "    mesh " << comparison.meshMicroseconds / 1000 << " ms, " << name(comparison.other) << ' '
         << comparison.otherMicroseconds / 1000 << " ms, mean " << comparison.meshMicroseconds / sweeps << " / "
         << comparison.otherMicroseconds / sweeps << " us, ratio "
