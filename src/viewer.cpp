@@ -1348,32 +1348,7 @@ private:
             std::filesystem::path(prefix + std::string(name(comparison.other)) + ".csv");
         std::ofstream file(path, std::ios::trunc);
         if (!file) return {};
-        file << std::fixed << std::setprecision(3)
-             << "frame,index,scenario,kind,span_m,mesh_state,mesh_toi_m,mx,my,mz,field_state,field_toi_m,fx,fy,fz,"
-                "point_delta_m,path_delta_m,normal_gap_m\n";
-        const auto kindName = [](ShapeKind kind) {
-            return kind == ShapeKind::Sphere ? "sphere" : kind == ShapeKind::Capsule ? "capsule" : "box";
-        };
-        const auto stateName = [](Hit::State state) {
-            return state == Hit::State::Contact ? "contact" : state == Hit::State::Miss ? "miss" : "unresolved";
-        };
-        for (const SweepCastSample& cast : comparison.casts) {
-            const double span = length(cast.to - cast.from);
-            const bool paired = cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact;
-            file << cast.frame << ',' << cast.index << ','
-                 << (cast.scenario >= 0 ? sweepScenarioNames[cast.scenario] : "-") << ','
-                 << kindName(cast.shape.kind) << ',' << span << ','
-                 << stateName(cast.mesh.state) << ',' << cast.mesh.fraction * span << ',' << cast.mesh.position.x
-                 << ',' << cast.mesh.position.y << ',' << cast.mesh.position.z << ',' << stateName(cast.field.state)
-                 << ',' << cast.field.fraction * span << ',' << cast.field.position.x << ',' << cast.field.position.y
-                 << ',' << cast.field.position.z << ',';
-            if (paired) {
-                const Vec delta = cast.field.position - cast.mesh.position;
-                file << length(delta) << ',' << std::abs(cast.mesh.fraction - cast.field.fraction) * span << ','
-                     << dot(delta, cast.mesh.normal);
-            }
-            file << '\n';
-        }
+        writeSweepCsv(comparison, file);
         return path;
     }
 

@@ -15,6 +15,27 @@ double percentile(std::vector<double>& sorted, double percent) {
     return sorted[std::max<std::size_t>(1, std::size_t(std::ceil(sorted.size() * percent))) - 1];
 }
 
+bool pointInInvokerLod0(const World& world, std::size_t invoker, Vec point) {
+    const auto& windows = world.clipmapWindows();
+    return std::any_of(windows.begin(), windows.end(), [&](const ClipmapWindow& window) {
+        return window.enabled && window.invoker == invoker && window.lod == 0 && window.box.contains(point);
+    });
+}
+
+std::size_t castInvoker(std::size_t castIndex, std::size_t castCount, std::size_t invokerCount) {
+    if (invokerCount == 0 || castCount == 0) return 0;
+    const std::size_t castsPerInvoker = castCount / invokerCount;
+    return std::min(invokerCount - 1, castsPerInvoker == 0 ? 0 : castIndex / castsPerInvoker);
+}
+
+const char* csvKindName(ShapeKind kind) {
+    return kind == ShapeKind::Sphere ? "sphere" : kind == ShapeKind::Capsule ? "capsule" : "box";
+}
+
+const char* csvStateName(Hit::State state) {
+    return state == Hit::State::Contact ? "contact" : state == Hit::State::Miss ? "miss" : "unresolved";
+}
+
 constexpr const char* kindNames[] = {"sphere", "capsule", "box"};
 
 // How far each invoker glides along its great circle per frame. Matches the
@@ -227,9 +248,13 @@ SweepProfile measureSweep(const SweepRunSettings& settings, Method backend, bool
         micro += milliseconds(start) * 1000;
         for (std::size_t j = 0; j < frameCasts.size(); ++j) {
             tags[base + j] = {std::uint8_t(frameCasts[j].shape.kind), std::int8_t(frameCasts[j].scenario)};
-            if (keepCasts)
+            if (keepCasts) {
+                const std::size_t invoker = castInvoker(j, frameCasts.size(), stepper.anchors.size());
+                const Hit& hit = hits[base + j];
                 profile.casts.push_back({frame, int(j), frameCasts[j].shape, frameCasts[j].from, frameCasts[j].to, Hit{},
-                                         hits[base + j], frameCasts[j].scenario});
+                                         hit, frameCasts[j].scenario, invoker, false,
+                                         hit.state == Hit::State::Contact && pointInInvokerLod0(world, invoker, hit.position)});
+            }
         }
     }
     profile.microseconds = micro;
@@ -337,9 +362,16 @@ SweepComparison compareSweepToMesh(const SweepRunSettings& settings, Method othe
         for (std::size_t j = 0; j < frameCasts.size(); ++j) {
             tags[base + j] = {std::uint8_t(frameCasts[j].shape.kind), std::int8_t(frameCasts[j].scenario)};
             spans[base + j] = length(frameCasts[j].to - frameCasts[j].from);
-            if (keepCasts)
+            if (keepCasts) {
+                const std::size_t invoker = castInvoker(j, frameCasts.size(), stepper.anchors.size());
+                const bool meshInLod0 = meshHits[base + j].state == Hit::State::Contact &&
+                                        pointInInvokerLod0(meshWorld, invoker, meshHits[base + j].position);
+                const bool fieldInLod0 = fieldHits[base + j].state == Hit::State::Contact &&
+                                         pointInInvokerLod0(otherWorld, invoker, fieldHits[base + j].position);
                 comparison.casts.push_back({frame, int(j), frameCasts[j].shape, frameCasts[j].from, frameCasts[j].to,
-                                            meshHits[base + j], fieldHits[base + j], frameCasts[j].scenario});
+                                            meshHits[base + j], fieldHits[base + j], frameCasts[j].scenario, invoker,
+                                            meshInLod0, fieldInLod0});
+            }
         }
     }
     comparison.meshMicroseconds = meshMicro;
@@ -470,6 +502,49 @@ void printSweepComparison(const SweepComparison& comparison, std::ostream& out) 
         out << "    paired contacts " << comparison.paired << ", contact point gap mean "
             << comparison.meanPointDistance << " m, p95 " << comparison.p95PointDistance << " m, max "
             << comparison.maxPointDistance << " m, TOI p95 difference " << comparison.p95PathDistance << " m\n";
+}
+
+void writeSweepCsv(const SweepComparison& comparison, std::ostream& out) {
+    out << std::fixed << std::setprecision(3)
+        << "frame,index,invoker,scenario,kind,span_m,mesh_state,mesh_toi_m,mx,my,mz,field_state,field_toi_m,fx,fy,fz,"
+           "point_delta_m,path_delta_m,normal_gap_m,mesh_in_invoker_lod0,field_in_invoker_lod0\n";
+    for (const SweepCastSample& cast : comparison.casts) {
+        const double span = length(cast.to - cast.from);
+        const bool paired = cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact;
+        out << cast.frame << ',' << cast.index << ',' << cast.invoker << ','
+            << (cast.scenario >= 0 ? sweepScenarioNames[cast.scenario] : "-") << ','
+            << csvKindName(cast.shape.kind) << ',' << span << ',' << csvStateName(cast.mesh.state) << ','
+            << cast.mesh.fraction * span << ',' << cast.mesh.position.x << ',' << cast.mesh.position.y << ','
+            << cast.mesh.position.z << ',' << csvStateName(cast.field.state) << ',' << cast.field.fraction * span << ','
+            << cast.field.position.x << ',' << cast.field.position.y << ',' << cast.field.position.z << ',';
+        if (paired) {
+            const Vec delta = cast.field.position - cast.mesh.position;
+            out << length(delta) << ',' << std::abs(cast.mesh.fraction - cast.field.fraction) * span << ','
+                << dot(delta, cast.mesh.normal);
+        } else {
+            out << ",,";
+        }
+        out << ',';
+        if (cast.mesh.state == Hit::State::Contact) out << (cast.meshInInvokerLod0 ? 1 : 0);
+        out << ',';
+        if (cast.field.state == Hit::State::Contact) out << (cast.fieldInInvokerLod0 ? 1 : 0);
+        out << '\n';
+    }
+}
+
+void writeSweepCsv(const SweepProfile& profile, std::ostream& out) {
+    out << std::fixed << std::setprecision(3)
+        << "backend,frame,index,invoker,scenario,kind,span_m,state,toi_m,x,y,z,contact_in_invoker_lod0\n";
+    for (const SweepCastSample& cast : profile.casts) {
+        const Hit& hit = cast.field;
+        const double span = length(cast.to - cast.from);
+        out << name(profile.backend) << ',' << cast.frame << ',' << cast.index << ',' << cast.invoker << ','
+            << (cast.scenario >= 0 ? sweepScenarioNames[cast.scenario] : "-") << ','
+            << csvKindName(cast.shape.kind) << ',' << span << ',' << csvStateName(hit.state) << ','
+            << hit.fraction * span << ',' << hit.position.x << ',' << hit.position.y << ',' << hit.position.z << ',';
+        if (hit.state == Hit::State::Contact) out << (cast.fieldInInvokerLod0 ? 1 : 0);
+        out << '\n';
+    }
 }
 
 }  // namespace voxel

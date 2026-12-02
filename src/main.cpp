@@ -853,7 +853,7 @@ void verifyInvokerNavigation() {
 // same schedule as run(), and every frame issues casts around where the invokers
 // are at that moment. Only the speed ratio, the state mismatches and the
 // unresolved count are reported; none of the invariance checks selfTest runs.
-void sweepTest(const Options& opts, bool stress, int backend) {
+void sweepTest(const Options& opts, bool stress, int backend, const fs::path& outputDir) {
     SweepRunSettings settings;
     settings.seed = opts.seed;
     settings.terrain = opts.terrain;
@@ -867,6 +867,8 @@ void sweepTest(const Options& opts, bool stress, int backend) {
     settings.streamEvery = opts.streamEvery;
 
     const auto placement = stress ? SweepPlacement::CapsuleStress : SweepPlacement::Standard;
+    fs::create_directories(outputDir);
+    const std::string prefix = stress ? "sweep-stress-" : "sweep-test-";
     std::cout << "Sweep backends against mesh (LOD0 spacing " << opts.voxelDensity << " m"
               << (stress ? ", capsule stress scenarios" : "") << ", " << opts.invokers
               << " invokers orbiting at 1.5 m/frame, " << opts.frames << " frames, terrain refreshed every "
@@ -874,15 +876,25 @@ void sweepTest(const Options& opts, bool stress, int backend) {
     // A single requested backend runs alone through measureSweep: one world is built,
     // no mesh reference and no pairing, so only that scheme's sweeps are timed.
     if (backend >= 0 && backend < 4) {
-        const auto profile = measureSweep(settings, static_cast<Method>(backend), false, placement);
+        const auto profile = measureSweep(settings, static_cast<Method>(backend), true, placement);
         printSweepProfile(profile, std::cout);
+        const fs::path csvPath = outputDir / (prefix + std::string(name(profile.backend)) + ".csv");
+        std::ofstream csv(csvPath, std::ios::trunc);
+        if (!csv) throw std::runtime_error("Unable to write sweep CSV: " + csvPath.string());
+        writeSweepCsv(profile, csv);
+        std::cout << "CSV: " << csvPath.string() << '\n';
         std::cout.flush();
         std::cout << "Sweep measurement finished.\n";
         return;
     }
     for (Method method : {Method::Grid, Method::Dag, Method::Vdb}) {
-        const auto comparison = compareSweepToMesh(settings, method, false, placement);
+        const auto comparison = compareSweepToMesh(settings, method, true, placement);
         printSweepComparison(comparison, std::cout);
+        const fs::path csvPath = outputDir / (prefix + std::string(name(method)) + ".csv");
+        std::ofstream csv(csvPath, std::ios::trunc);
+        if (!csv) throw std::runtime_error("Unable to write sweep CSV: " + csvPath.string());
+        writeSweepCsv(comparison, csv);
+        std::cout << "CSV: " << csvPath.string() << '\n';
         std::cout.flush();
     }
     std::cout << "Sweep comparison finished.\n";
@@ -1374,7 +1386,7 @@ int main(int argc, char** argv) {
         if (opts.selfTest || opts.selfTestGlobal || opts.sweepTest) {
             if (opts.selfTest) selfTest();
             if (opts.selfTestGlobal) selfTestGlobalTerrain();
-            if (opts.sweepTest) sweepTest(opts, opts.sweepStress, opts.sweepBackend);
+            if (opts.sweepTest) sweepTest(opts, opts.sweepStress, opts.sweepBackend, opts.output);
             return 0;
         }
         fs::create_directories(opts.output);

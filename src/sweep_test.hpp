@@ -19,6 +19,7 @@
 
 #include "world.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <iosfwd>
 #include <vector>
@@ -58,6 +59,9 @@ struct SweepCastSample {
     Hit mesh{};        // mesh backend answer
     Hit field{};       // field backend answer
     int scenario{-1};  // stress scenario index, -1 for the standard list
+    std::size_t invoker{}; // owner invoker; casts are generated in invoker order
+    bool meshInInvokerLod0{};
+    bool fieldInInvokerLod0{};
 };
 
 struct SweepComparison {
@@ -122,6 +126,10 @@ void printSweepProfile(const SweepProfile& profile, std::ostream& out);
 
 // Text report in the same shape the command line has always printed.
 void printSweepComparison(const SweepComparison& comparison, std::ostream& out);
+
+// Per-cast CSV exporters shared by the command line and viewer sweep tests.
+void writeSweepCsv(const SweepComparison& comparison, std::ostream& out);
+void writeSweepCsv(const SweepProfile& profile, std::ostream& out);
 
 // Names of the capsule stress scenarios, in the order they are cycled.
 extern const char* const sweepScenarioNames[3];
