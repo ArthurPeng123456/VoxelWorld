@@ -3,6 +3,7 @@
 #include "shadow_cascades.hpp"
 #include "post_process.hpp"
 #include "invoker_navigation.hpp"
+#include "sweep_test.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -33,7 +34,8 @@ struct Options {
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
     TerrainPreset terrain{TerrainPreset::Classic};
-    bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, help{}, capsuleStress{};
+    bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, help{}, capsuleStress{}, sweepTest{}, sweepStress{};
+    int sweepBackend{-1};  // -1 = all field backends; 0..3 = mesh/grid/dag/vdb only
     fs::path output{"results"};
 };
 
@@ -42,6 +44,11 @@ void help() {
               << "  [--invokers N] [--queries N] [--bodies N] [--warmup N] [--stream-every N]\n"
               << "  [--morton] [--global] [--obj] [--out DIRECTORY] [--capsule-stress]\n"
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
+              << "  [--sweep-test] (sweep speed/mismatch/unresolved of each field backend vs mesh;\n"
+              << "                    uses --invokers/--frames/--warmup/--stream-every/--voxel-density/--lod0-range)\n"
+              << "  [--sweep-backend mesh|grid|dag|vdb] (with --sweep-test: measure that backend alone)\n"
+              << "  [--sweep-stress] (with --sweep-test: big tilted capsules over tilted/grazing/cross-chunk/\n"
+              << "                    clear-miss/initial-overlap scenarios)\n"
               << "  [--voxel-density 0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global clipmap cells per edge; power of two >=32; default 128)\n"
               << "  [--terrain classic|mars|volcanic]\n"
@@ -99,6 +106,17 @@ Options options(int argc, char** argv) {
         else if (arg == "--self-test") opts.selfTest = true;
         else if (arg == "--self-test-global") opts.selfTestGlobal = true;
         else if (arg == "--capsule-stress") opts.capsuleStress = true;
+        else if (arg == "--sweep-test") opts.sweepTest = true;
+        else if (arg == "--sweep-stress") { opts.sweepStress = true; opts.sweepTest = true; }
+        else if (arg == "--sweep-backend") {
+            const std::string value = next();
+            if (value == "mesh" || value == "1") opts.sweepBackend = 0;
+            else if (value == "grid" || value == "2") opts.sweepBackend = 1;
+            else if (value == "dag" || value == "3") opts.sweepBackend = 2;
+            else if (value == "vdb" || value == "4") opts.sweepBackend = 3;
+            else throw std::invalid_argument("--sweep-backend requires mesh, grid, dag or vdb");
+            opts.sweepTest = true;
+        }
         else if (arg == "--help" || arg == "-h") opts.help = true;
         else throw std::invalid_argument("Unknown argument: " + arg);
     }
@@ -827,6 +845,47 @@ void verifyInvokerNavigation() {
     std::cout << "Invoker navigation: bounded area patrol, great circles, surface return and speed controls passed.\n";
 }
 
+// Standalone sweep benchmark entry (--sweep-test), a sibling of --self-test.
+// It reuses the streaming benchmark's own knobs (seed, terrain, voxel spacing,
+// LOD0 range, Morton order, global clipmaps, invokers, frames, warmup, streaming
+// interval): the invokers walk their replay path, the clipmaps refresh on the
+// same schedule as run(), and every frame issues casts around where the invokers
+// are at that moment. Only the speed ratio, the state mismatches and the
+// unresolved count are reported; none of the invariance checks selfTest runs.
+void sweepTest(const Options& opts, bool stress, int backend) {
+    SweepRunSettings settings;
+    settings.seed = opts.seed;
+    settings.terrain = opts.terrain;
+    settings.density = opts.voxelDensity;
+    settings.lod0Cells = opts.lod0Cells;
+    settings.morton = opts.morton;
+    settings.global = opts.global;
+    settings.invokers = opts.invokers;
+    settings.frames = opts.frames;
+    settings.warmup = opts.warmup;
+    settings.streamEvery = opts.streamEvery;
+
+    const auto placement = stress ? SweepPlacement::CapsuleStress : SweepPlacement::Standard;
+    std::cout << "Sweep backends against mesh (LOD0 spacing " << opts.voxelDensity << " m"
+              << (stress ? ", capsule stress scenarios" : "") << ", " << opts.invokers << " walking invokers, "
+              << opts.frames << " frames, stream every " << opts.streamEvery << "):\n";
+    // A single requested backend runs alone through measureSweep: one world is built,
+    // no mesh reference and no pairing, so only that scheme's sweeps are timed.
+    if (backend >= 0 && backend < 4) {
+        const auto profile = measureSweep(settings, static_cast<Method>(backend), false, placement);
+        printSweepProfile(profile, std::cout);
+        std::cout.flush();
+        std::cout << "Sweep measurement finished.\n";
+        return;
+    }
+    for (Method method : {Method::Grid, Method::Dag, Method::Vdb}) {
+        const auto comparison = compareSweepToMesh(settings, method, false, placement);
+        printSweepComparison(comparison, std::cout);
+        std::cout.flush();
+    }
+    std::cout << "Sweep comparison finished.\n";
+}
+
 void selfTest() {
     verifyInvokerNavigation();
     verifyLodRangePublication();
@@ -1308,9 +1367,10 @@ int main(int argc, char** argv) {
     try {
         const auto opts = options(argc, argv);
         if (opts.help) { help(); return 0; }
-        if (opts.selfTest || opts.selfTestGlobal) {
+        if (opts.selfTest || opts.selfTestGlobal || opts.sweepTest) {
             if (opts.selfTest) selfTest();
             if (opts.selfTestGlobal) selfTestGlobalTerrain();
+            if (opts.sweepTest) sweepTest(opts, opts.sweepStress, opts.sweepBackend);
             return 0;
         }
         fs::create_directories(opts.output);

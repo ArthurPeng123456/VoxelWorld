@@ -1,0 +1,122 @@
+#pragma once
+
+// Side-by-side sweep comparison between the mesh backend and one field backend.
+//
+// The same cast list is issued on both worlds, so three things can be compared:
+// the speed ratio, the hit-state mismatches (contact / miss / unresolved) and the
+// distance between the two reported contact points. The editor and the command
+// line both drive this module: main.cpp prints the report, viewer.cpp draws the
+// start pose, the end pose and the two contact points of every cast.
+//
+// The run is driven the same way run() drives the streaming benchmark: the
+// invokers walk along their deterministically replayed path frame by frame, the
+// clipmaps are refreshed every streamEvery frames around those positions, and
+// every frame issues a fresh cast list generated around the invokers of that
+// frame. So the sweeps always sit on terrain that is actually loaded, and later
+// frames sweep a different patch of the planet than the first frame.
+
+#include "world.hpp"
+
+#include <cstdint>
+#include <iosfwd>
+#include <vector>
+
+namespace voxel {
+
+// Which cast list a comparison issues. Standard mixes the three kinds at random
+// sizes and tilts; CapsuleStress narrows to big, strongly tilted capsules and cycles
+// the five boundary scenarios (tilted dive, grazing, cross-chunk, clear miss,
+// initial overlap) so the fragile cases are always covered.
+enum class SweepPlacement { Standard, CapsuleStress };
+
+// Everything a sweep run needs that already exists in Options. The sweep test
+// deliberately mirrors run(): same seed, terrain, voxel spacing, LOD0 range,
+// Morton order, global clipmaps, invoker count, frame count, warmup frames and
+// streaming interval.
+struct SweepRunSettings {
+    std::uint64_t seed{42};
+    TerrainPreset terrain{TerrainPreset::Classic};
+    double density{1};
+    std::uint32_t lod0Cells{defaultLod0Cells};
+    bool morton{};
+    bool global{};
+    int invokers{2};
+    int shapesPerInvoker{21};
+    int frames{90};
+    int warmup{6};
+    int streamEvery{6};
+};
+
+// One measured sweep: the identical shape and placement was issued on both
+// backends, so a caller can replay it or draw it without regenerating the list.
+struct SweepCastSample {
+    int frame{};       // frame index the cast belongs to
+    int index{};       // cast index inside that frame
+    Shape shape{};     // shape at the start pose (axes and size of the cast)
+    Vec from{}, to{};  // shape centres at the two ends of the path
+    Hit mesh{};        // mesh backend answer
+    Hit field{};       // field backend answer
+    int scenario{-1};  // stress scenario index, -1 for the standard list
+};
+
+struct SweepComparison {
+    Method other{Method::Grid};
+    SweepPlacement placement{SweepPlacement::Standard};
+    double density{1};
+    int invokers{}, shapesPerInvoker{}, frames{}, castsPerFrame{};
+    int streamEvery{}, terrainUpdates{};
+    double meshBuildMs{}, otherBuildMs{};
+    double meshMicroseconds{}, otherMicroseconds{};
+    int meshContact{}, meshMiss{}, meshUnresolved{};
+    int otherContact{}, otherMiss{}, otherUnresolved{};
+    int mismatch{}, refusal{}, paired{};
+    int mismatchByKind[3]{}, refusalByKind[3]{};
+    std::vector<double> pointDistances;  // distance between the two contact points, paired casts only
+    std::vector<double> pathDistances;   // difference between the two fractions along the path
+    std::vector<SweepCastSample> casts;  // filled when keepCasts is set
+    double meanPointDistance{};
+    double p95PointDistance{};
+    double maxPointDistance{};
+    double p95PathDistance{};
+    // Per stress scenario tallies (capsules only; empty for the standard list).
+    int scenarioCasts[5]{}, scenarioMismatch[5]{}, scenarioMeshContact[5]{}, scenarioOtherContact[5]{};
+};
+
+// Builds a mesh world and one field world, streams both over the moving invokers
+// exactly like run() does, issues the same cast list on both every frame (timed
+// while recording the answers) and returns the tally. static_cast<Method> chooses
+// the backend under test; density is the LOD0 spacing in metres and every
+// placement margin scales with it, so the casts stay inside local coverage.
+SweepComparison compareSweepToMesh(const SweepRunSettings& settings, Method other, bool keepCasts = false,
+                                   SweepPlacement placement = SweepPlacement::Standard);
+
+// Single-backend measurement: no mesh reference, no pairing, no comparison. Exactly
+// one world is built and streamed for the requested backend; only its sweeps are
+// timed and tallied, so a caller can profile one scheme in isolation.
+struct SweepProfile {
+    Method backend{Method::Grid};
+    SweepPlacement placement{SweepPlacement::Standard};
+    double density{1};
+    int invokers{}, shapesPerInvoker{}, frames{}, castsPerFrame{};
+    int streamEvery{}, terrainUpdates{};
+    double buildMs{};
+    double microseconds{};  // total time of the measured sweeps
+    int contact{}, miss{}, unresolved{};
+    int contactByKind[3]{}, missByKind[3]{}, unresolvedByKind[3]{};
+    int scenarioCasts[5]{}, scenarioContact[5]{}, scenarioMiss[5]{}, scenarioUnresolved[5]{};
+    std::vector<SweepCastSample> casts;  // filled when keepCasts is set; only field is valid
+};
+
+SweepProfile measureSweep(const SweepRunSettings& settings, Method backend, bool keepCasts = false,
+                          SweepPlacement placement = SweepPlacement::Standard);
+
+// Text report for a single-backend measurement.
+void printSweepProfile(const SweepProfile& profile, std::ostream& out);
+
+// Text report in the same shape the command line has always printed.
+void printSweepComparison(const SweepComparison& comparison, std::ostream& out);
+
+// Names of the capsule stress scenarios, in the order they are cycled.
+extern const char* const sweepScenarioNames[5];
+
+}  // namespace voxel

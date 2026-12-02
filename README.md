@@ -620,6 +620,43 @@ cmake --build build --parallel
 
 `capsule-cases.csv` 按倾斜、贴地擦边、跨块长扫掠、明确未命中和起始重叠五类报告延迟、命中、未判定和相对网格的差异。体素字段含有实体内部信息，起始重叠会返回 `t=0`。网格基线采用 Bullet 的三角网格 sweep 回调，起点重叠后向外移动的返回语义可能不同。对比时可单独查看 `initial_overlap` 和 `grazing` 行。`--self-test` 另用解析平面验证倾斜长胶囊、切触、静止重叠、跨块 TOI 和批量角点读取。
 
+### Sweep 后端对比（命令行）
+
+`--sweep-test` 用同一份 cast 列表同时打网格后端和一个体素后端，直接给出相对速度、命中状态分歧和两个接触点的距离；它不跑 `--self-test` 里的不变量检查，只做测量。
+
+```bash
+# 三个体素后端（grid / dag / vdb）逐个与网格对比
+./build/voxel_world --sweep-test
+
+# 只测一个后端，单世界、无网格参照，只统计该方案自己的 sweep
+./build/voxel_world --sweep-test --sweep-backend grid
+
+# 胶囊压力场景：倾斜下扎、贴地擦边、跨块长扫掠、明确未命中、起始重叠
+./build/voxel_world --sweep-stress --sweep-backend dag
+
+# 复用流式基准的采样规模，便于和 --scheme all 的结果对齐
+./build/voxel_world --sweep-test --invokers 4 --frames 90 --warmup 6 --stream-every 6 --voxel-density 0.5
+```
+
+- 只保留三个 sweep 专用开关：`--sweep-test`、`--sweep-stress`（自动隐含 `--sweep-test`）、`--sweep-backend mesh|grid|dag|vdb`。其余参数全部复用已有的 `--seed`、`--frames`、`--warmup`、`--invokers`、`--stream-every`、`--voxel-density`、`--lod0-range`、`--morton`、`--global`。
+- 跑法对齐 `--scheme all`：invoker 沿各自回放轨迹逐帧移动，clipmap 按 `--stream-every` 的节奏用当前 invoker 位置和回放相机刷新（第 0 帧沿用初始构建），测量帧从 `--warmup` 开始往后数。
+- 每帧都围绕**该帧 invoker 的位置**重新生成 cast（距离按体素步长缩放，保证落在地形已加载的范围内），所以不同帧扫的是星球上不同的一片地形，而不是反复扫同一处。
+- 对比模式下网格与体素世界同步 step，同一 cast 看到完全相同的地形；计时只包含 sweep 循环，且两个后端逐帧交换执行顺序，避免固定的一方总是吃到更热的缓存。
+- 单后端模式只构建一个世界，输出 `total`、`mean us per sweep` 和按形状/场景的命中分布。
+
+输出各项的含义：
+
+- `build ... ms`：两个世界的构建耗时，只作参考，不计入 sweep 计时。
+- `mesh / <backend> ms`、`mean ... us`、`ratio 0.3x`：总时间、单次 sweep 平均耗时和相对网格的倍率（小于 1 表示体素后端更快）。
+- `states mesh a/b/c, <backend> a/b/c`：contact / miss / unresolved 三种状态的计数。
+- `mismatches`、`of which unresolved`：两种后端状态不一致的条数，以及其中涉及 `Unresolved` 的条数，另按 sphere / capsule / box 分列。
+- `scenario ...`（仅压力模式）：五类边界场景各自的 cast 数、两侧命中数和分歧数，可直接看出哪类几何最脆弱。
+- `paired contacts ... gap mean/p95/max`、`TOI p95 difference`：两侧都判为命中时，接触点距离的均值/95 分位/最大值，以及沿路径的 TOI 差值。
+
+Debug 构建的地形构建本身会占掉大部分时间，看倍数关系建议用 Release；查看器的 `Sweep test [G]` / `Sweep stress [S]` 按钮跑的是同一套逻辑（用查看器当前的 seed、地形、体素间距、LOD0 范围和 invoker 数量），完成后会把每条 cast 写进 `sweep-test-*.csv` / `sweep-stress-*.csv`。
+
+Windows 下把上面的 `./build/voxel_world` 换成 `build-windows-native\dist\voxel_world.exe`（Release）或 `build-windows-native\dist-debug\voxel_world.exe`（Debug），参数名不变；直接用 CMake 构建时则是 `out\build\x64-Release\voxel_world.exe`。
+
 ## 原型边界
 
 此项目输出渲染网格文件，并通过独立 CLI 测量地形碰撞。混合 LOD 使用边界 SDF 插值，并把细网格边界折线贴到无歧义的粗网格轮廓上。交错符号的鞍形面仍可能有缝隙。碰撞覆盖以当前驻留的块为准，超出加载范围的查询结果只能解释为当前数据的结果。ShapeCast 固定朝向，时间和空间细分有预算，返回 `Unresolved` 时应把该次计为未判定。刚体使用离散接触，速度过高或特征小于采样间距时可能穿透。CCD、编辑挖掘和原生 UE 集成超出本次基准范围。
