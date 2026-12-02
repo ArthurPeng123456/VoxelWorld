@@ -1211,6 +1211,8 @@ private:
         // background job finishes while the viewer keeps rendering.
         settings.frames = stress ? 12 : 24;
         settings.warmup = 3;
+        // Six frames at 1.5 m/frame is 9 m, negligible against the LOD0 window, so the
+        // job streams on the same cadence as the CLI instead of every frame.
         settings.streamEvery = 6;
         const auto placement = stress ? SweepPlacement::CapsuleStress : SweepPlacement::Standard;
         sweepComparison_.reset();
@@ -1380,8 +1382,9 @@ private:
         text << std::fixed << std::setprecision(3) << name(comparison.other) << " vs mesh [sweep"
              << (comparison.placement == SweepPlacement::CapsuleStress ? ", capsule stress]" : "]") << "\n"
              << comparison.invokers << " invokers x " << comparison.castsPerFrame / std::max(1, comparison.invokers)
-             << " casts x " << comparison.frames << " frames, stream every " << comparison.streamEvery << " ("
-             << comparison.terrainUpdates << " updates) = " << comparison.casts.size() << " casts, spacing "
+             << " casts x " << comparison.frames << " frames, terrain refreshed every " << comparison.streamEvery
+             << " frames (" << comparison.terrainUpdates << " updates) = " << comparison.casts.size()
+             << " casts, spacing "
              << comparison.density << " m\n"
              << "build: mesh " << comparison.meshBuildMs << " ms, " << name(comparison.other) << ' '
              << comparison.otherBuildMs << " ms\n"
@@ -1443,9 +1446,9 @@ private:
         out << methodLabels[int(sweep.other)] << L" vs mesh";
         if (sweep.placement == SweepPlacement::CapsuleStress) out << L" [capsule stress]";
         out << L" | " << sweep.frames << L" frames x " << sweep.castsPerFrame / std::max(1, sweep.invokers)
-            << L" casts = " << int(casts.size()) << L" casts, stream every " << sweep.streamEvery << L" ("
-            << sweep.terrainUpdates << L" updates) | spacing " << std::fixed << std::setprecision(3) << sweep.density
-            << L" m\r\n";
+            << L" casts = " << int(casts.size()) << L" casts, terrain refreshed every " << sweep.streamEvery
+            << L" frames (" << sweep.terrainUpdates << L" updates) | spacing " << std::fixed << std::setprecision(3)
+            << sweep.density << L" m\r\n";
         out << L"build: mesh " << sweep.meshBuildMs << L" ms, " << name(sweep.other) << L' ' << sweep.otherBuildMs
             << L" ms | timing: mesh " << sweep.meshMicroseconds / 1000 << L" ms, " << name(sweep.other) << L' '
             << sweep.otherMicroseconds / 1000 << L" ms, ratio "

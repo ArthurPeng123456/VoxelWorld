@@ -45,7 +45,8 @@ void help() {
               << "  [--morton] [--global] [--obj] [--out DIRECTORY] [--capsule-stress]\n"
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
               << "  [--sweep-test] (sweep speed/mismatch/unresolved of each field backend vs mesh;\n"
-              << "                    uses --invokers/--frames/--warmup/--stream-every/--voxel-density/--lod0-range)\n"
+              << "                    uses --invokers/--frames/--warmup/--stream-every/--voxel-density/--lod0-range,\n"
+              << "                    invokers orbit a great circle at 1.5 m/frame)\n"
               << "  [--sweep-backend mesh|grid|dag|vdb] (with --sweep-test: measure that backend alone)\n"
               << "  [--sweep-stress] (with --sweep-test: big tilted capsules over tilted/grazing/cross-chunk/\n"
               << "                    clear-miss/initial-overlap scenarios)\n"
@@ -867,8 +868,9 @@ void sweepTest(const Options& opts, bool stress, int backend) {
 
     const auto placement = stress ? SweepPlacement::CapsuleStress : SweepPlacement::Standard;
     std::cout << "Sweep backends against mesh (LOD0 spacing " << opts.voxelDensity << " m"
-              << (stress ? ", capsule stress scenarios" : "") << ", " << opts.invokers << " walking invokers, "
-              << opts.frames << " frames, stream every " << opts.streamEvery << "):\n";
+              << (stress ? ", capsule stress scenarios" : "") << ", " << opts.invokers
+              << " invokers orbiting at 1.5 m/frame, " << opts.frames << " frames, terrain refreshed every "
+              << opts.streamEvery << " frames):\n";
     // A single requested backend runs alone through measureSweep: one world is built,
     // no mesh reference and no pairing, so only that scheme's sweeps are timed.
     if (backend >= 0 && backend < 4) {

@@ -635,11 +635,12 @@ cmake --build build --parallel
 ./build/voxel_world --sweep-stress --sweep-backend dag
 
 # 复用流式基准的采样规模，便于和 --scheme all 的结果对齐
-./build/voxel_world --sweep-test --invokers 4 --frames 90 --warmup 6 --stream-every 6 --voxel-density 0.5
+./build/voxel_world --sweep-test --invokers 4 --frames 90 --warmup 6 --voxel-density 0.5
 ```
 
-- 只保留三个 sweep 专用开关：`--sweep-test`、`--sweep-stress`（自动隐含 `--sweep-test`）、`--sweep-backend mesh|grid|dag|vdb`。其余参数全部复用已有的 `--seed`、`--frames`、`--warmup`、`--invokers`、`--stream-every`、`--voxel-density`、`--lod0-range`、`--morton`、`--global`。
-- 跑法对齐 `--scheme all`：invoker 沿各自回放轨迹逐帧移动，clipmap 按 `--stream-every` 的节奏用当前 invoker 位置和回放相机刷新（第 0 帧沿用初始构建），测量帧从 `--warmup` 开始往后数。
+- 只保留三个 sweep 专用开关：`--sweep-test`、`--sweep-stress`（自动隐含 `--sweep-test`）、`--sweep-backend mesh|grid|dag|vdb`。其余参数全部复用已有的 `--seed`、`--frames`、`--warmup`、`--invokers`、`--voxel-density`、`--lod0-range`、`--morton`、`--global`、`--stream-every`（sweep 与 `--scheme all` 用同一个节流参数，默认每 6 帧刷新）。
+- 跑法对齐 `--scheme all` 的时间轴，但轨迹是连续绕行：每个 invoker 以自己坑轴为起点，沿球面**大圆**匀速前进 1.5 m/帧（不再像 `--scheme all` 那样绕单个坑来回摆动），按 `--stream-every` 的节奏按当前 invoker 位置刷新地形，再发出该帧的 cast；测量帧从 `--warmup` 开始往后数，第 0 帧沿用初始构建。
+- 1.5 m/帧 下 6 帧只走 9 m，远小于 LOD0 窗口（128 cells × 体素间距），所以 6 帧一刷不会让 cast 落到旧窗口上（0.5 m 与 2 m 间距实测均 0 假 miss）；刷新成本只剩进出窗口的薄片。
 - 每帧都围绕**该帧 invoker 的位置**重新生成 cast（距离按体素步长缩放，保证落在地形已加载的范围内），所以不同帧扫的是星球上不同的一片地形，而不是反复扫同一处。
 - 对比模式下网格与体素世界同步 step，同一 cast 看到完全相同的地形；计时只包含 sweep 循环，且两个后端逐帧交换执行顺序，避免固定的一方总是吃到更热的缓存。
 - 单后端模式只构建一个世界，输出 `total`、`mean us per sweep` 和按形状/场景的命中分布。
@@ -653,7 +654,7 @@ cmake --build build --parallel
 - `scenario ...`（仅压力模式）：五类边界场景各自的 cast 数、两侧命中数和分歧数，可直接看出哪类几何最脆弱。
 - `paired contacts ... gap mean/p95/max`、`TOI p95 difference`：两侧都判为命中时，接触点距离的均值/95 分位/最大值，以及沿路径的 TOI 差值。
 
-Debug 构建的地形构建本身会占掉大部分时间，看倍数关系建议用 Release；查看器的 `Sweep test [G]` / `Sweep stress [S]` 按钮跑的是同一套逻辑（用查看器当前的 seed、地形、体素间距、LOD0 范围和 invoker 数量），完成后会把每条 cast 写进 `sweep-test-*.csv` / `sweep-stress-*.csv`。
+刷新按 `--stream-every` 节流（默认 6 帧，一次 90 帧的跑法约 15 次地形更新，Debug 构建也能跑）；想让地形完全跟住 invoker 就传 `--stream-every 1`，代价是更新次数乘以 6。查看器的 `Sweep test [G]` / `Sweep stress [S]` 按钮跑的是同一套逻辑（用查看器当前的 seed、地形、体素间距、LOD0 范围和 invoker 数量，同样每 6 帧刷新），完成后会把每条 cast 写进 `sweep-test-*.csv` / `sweep-stress-*.csv`。
 
 Windows 下把上面的 `./build/voxel_world` 换成 `build-windows-native\dist\voxel_world.exe`（Release）或 `build-windows-native\dist-debug\voxel_world.exe`（Debug），参数名不变；直接用 CMake 构建时则是 `out\build\x64-Release\voxel_world.exe`。
 

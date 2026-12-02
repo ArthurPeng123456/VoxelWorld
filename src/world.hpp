@@ -140,6 +140,10 @@ private:
 };
 
 std::vector<Vec> invokerPositions(const Planet& planet, int count, double frame);
+// Same invokers, but gliding along their own great circles: every frame advances
+// each invoker by the given arc length, so the whole run keeps moving forward in
+// one direction instead of swinging back and forth around a crater axis.
+std::vector<Vec> invokerOrbitPositions(const Planet& planet, int count, double frame, double metersPerFrame);
 std::array<Vec, 3> frameAt(Vec up);
 Shape sampleShape(int kind, Vec up);
 

@@ -8,12 +8,14 @@
 // line both drive this module: main.cpp prints the report, viewer.cpp draws the
 // start pose, the end pose and the two contact points of every cast.
 //
-// The run is driven the same way run() drives the streaming benchmark: the
-// invokers walk along their deterministically replayed path frame by frame, the
-// clipmaps are refreshed every streamEvery frames around those positions, and
-// every frame issues a fresh cast list generated around the invokers of that
-// frame. So the sweeps always sit on terrain that is actually loaded, and later
-// frames sweep a different patch of the planet than the first frame.
+// The run keeps the streaming benchmark's timing model but changes the path: each
+// invoker glides along its own great circle at a constant 1.5 m per frame (like a
+// body orbiting instead of swinging around a crater axis), the worlds are
+// refreshed at those positions every streamEvery frames (default 6), and every
+// frame issues a fresh cast list generated around the invokers of that frame.
+// 1.5 m per frame means six frames move the invoker only 9 m, far below the LOD0
+// window, so the refresh interval costs nothing in coverage while cutting the
+// update work by that factor.
 
 #include "world.hpp"
 
@@ -31,8 +33,7 @@ enum class SweepPlacement { Standard, CapsuleStress };
 
 // Everything a sweep run needs that already exists in Options. The sweep test
 // deliberately mirrors run(): same seed, terrain, voxel spacing, LOD0 range,
-// Morton order, global clipmaps, invoker count, frame count, warmup frames and
-// streaming interval.
+// Morton order, global clipmaps, invoker count, frame count and warmup frames.
 struct SweepRunSettings {
     std::uint64_t seed{42};
     TerrainPreset terrain{TerrainPreset::Classic};

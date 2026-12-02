@@ -17,6 +17,13 @@ double percentile(std::vector<double>& sorted, double percent) {
 
 constexpr const char* kindNames[] = {"sphere", "capsule", "box"};
 
+// How far each invoker glides along its great circle per frame. Matches the
+// viewer's default cruise speed over one frame at 60 Hz being far slower, so the
+// sweep uses a speed that still visits new terrain within a run while staying a
+// small fraction of a base chunk: the motion reads as a continuous orbit, and the
+// per-frame clipmap update only touches the slabs entering and leaving the window.
+constexpr double invokerMetersPerFrame = 1.5;
+
 struct Cast {
     Shape shape;
     Vec from, to;
@@ -112,10 +119,13 @@ void fillFrame(const std::vector<Vec>& anchors, const Planet& planet, double sca
     }
 }
 
-// Walks the invokers along their replay path and refreshes the clipmaps on the
-// same schedule run() uses: nothing on frame 0 (the initial build already used
-// those invokers), then every streamEvery frames. Both worlds are stepped
-// together so they always see the same terrain for the same cast.
+// Walks the invokers along their great circles and refreshes the clipmaps every
+// streamEvery frames, the same cadence run() uses. At 1.5 m/frame six frames move
+// the invoker only 9 m, far below the LOD0 window, so the terrain under the casts
+// is still at the invoker's position for all practical purposes. Both worlds are
+// stepped together so they always see the same terrain for the same cast. Frame 0
+// is left to the caller, which has already performed the initial build with those
+// invokers.
 struct FrameStepper {
     const Planet& planet;
     const SweepRunSettings& settings;
@@ -125,7 +135,7 @@ struct FrameStepper {
     int updates{};
 
     void step(int frame) {
-        anchors = invokerPositions(planet, settings.invokers, double(frame));
+        anchors = invokerOrbitPositions(planet, settings.invokers, double(frame), invokerMetersPerFrame);
         camera = replayCamera(anchors.front(), frame);
         const bool scheduled = frame > 0 && settings.streamEvery > 0 && frame % settings.streamEvery == 0;
         if (!scheduled) return;
@@ -166,7 +176,7 @@ SweepProfile measureSweep(const SweepRunSettings& settings, Method backend, bool
     // Only this backend is built; no mesh world exists in this path at all.
     World world(planet, backend, settings.morton, settings.density);
     world.setLod0Cells(settings.lod0Cells);
-    const auto anchors = invokerPositions(planet, settings.invokers, 0.0);
+    const auto anchors = invokerOrbitPositions(planet, settings.invokers, 0.0, invokerMetersPerFrame);
     const Vec camera = replayCamera(anchors.front(), 0);
     profile.castsPerFrame = perFrameCasts(settings, anchors.size(), placement);
     profile.invokers = int(anchors.size());
@@ -258,7 +268,7 @@ SweepComparison compareSweepToMesh(const SweepRunSettings& settings, Method othe
     World otherWorld(planet, other, settings.morton, settings.density);
     meshWorld.setLod0Cells(settings.lod0Cells);
     otherWorld.setLod0Cells(settings.lod0Cells);
-    const auto anchors = invokerPositions(planet, settings.invokers, 0.0);
+    const auto anchors = invokerOrbitPositions(planet, settings.invokers, 0.0, invokerMetersPerFrame);
     const Vec camera = replayCamera(anchors.front(), 0);
     comparison.castsPerFrame = perFrameCasts(settings, anchors.size(), placement);
     comparison.invokers = int(anchors.size());
@@ -375,8 +385,9 @@ void printSweepProfile(const SweepProfile& profile, std::ostream& out) {
     out << std::fixed << std::setprecision(3) << "  sweep " << name(profile.backend) << " only";
     if (profile.placement == SweepPlacement::CapsuleStress) out << " [capsule stress]";
     out << ": " << profile.invokers << " invokers x " << profile.castsPerFrame / std::max(1, profile.invokers)
-        << " casts x " << profile.frames << " frames, stream every " << profile.streamEvery << " ("
-        << profile.terrainUpdates << " terrain updates) = " << std::size_t(sweeps) << " sweeps\n"
+        << " casts x " << profile.frames << " frames, invokers orbit " << invokerMetersPerFrame
+        << " m/frame, terrain refreshed every " << profile.streamEvery << " frames (" << profile.terrainUpdates
+        << " updates) = " << std::size_t(sweeps) << " sweeps\n"
         << "    build " << name(profile.backend) << ' ' << profile.buildMs << " ms\n"
         << "    total " << profile.microseconds / 1000 << " ms, mean "
         << (sweeps > 0 ? profile.microseconds / sweeps : 0.0) << " us per sweep\n"
@@ -399,8 +410,9 @@ void printSweepComparison(const SweepComparison& comparison, std::ostream& out) 
     if (comparison.placement == SweepPlacement::CapsuleStress) out << " [capsule stress]";
     out << ": " << comparison.invokers << " invokers x "
         << comparison.castsPerFrame / std::max(1, comparison.invokers) << " casts x " << comparison.frames
-        << " frames, stream every " << comparison.streamEvery << " (" << comparison.terrainUpdates
-        << " terrain updates) = " << std::size_t(sweeps) << " sweeps per backend\n"
+        << " frames, invokers orbit " << invokerMetersPerFrame << " m/frame, terrain refreshed every "
+        << comparison.streamEvery << " frames (" << comparison.terrainUpdates << " updates) = "
+        << std::size_t(sweeps) << " sweeps per backend\n"
         << "    build mesh " << comparison.meshBuildMs << " ms, " << name(comparison.other) << ' '
         << comparison.otherBuildMs << " ms\n"
         << "    mesh " << comparison.meshMicroseconds / 1000 << " ms, " << name(comparison.other) << ' '

@@ -143,6 +143,11 @@ public:
     bool mayContainSurface(Box box) const;
     Vec surface(Vec direction) const { return direction * (planetRadius + elevation(direction)); }
     Vec invokerDirection(int index, double frame) const;
+    // Smooth great-circle orbit instead of the sinusoid around a crater axis: each
+    // frame advances the invoker by a fixed arc length along its own great circle,
+    // so the position keeps moving forward in one direction like a body gliding on
+    // an orbit ring rather than swinging back and forth.
+    Vec invokerOrbitDirection(int index, double frame, double metersPerFrame) const;
 private:
     struct Crater { Vec axis; double width, depth, rim; };
     struct Impact { Vec axis, along; double width, depth, rim, peak; };

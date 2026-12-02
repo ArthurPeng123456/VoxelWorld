@@ -216,6 +216,18 @@ Vec Planet::invokerDirection(int index, double frame) const {
     return axis * std::cos(angle) + tangent * std::sin(angle);
 }
 
+Vec Planet::invokerOrbitDirection(int index, double frame, double metersPerFrame) const {
+    // Same starting axis as the sinusoid replay, but the angle now grows without
+    // bound: the invoker keeps advancing in one direction at a constant arc speed,
+    // tracing a great circle instead of swinging back to its starting crater.
+    const Vec axis = preset_ == TerrainPreset::Classic ? craters_[std::size_t(index) % craters_.size()].axis
+                                                       : impacts_[std::size_t(index) % impacts_.size()].axis;
+    const Vec reference = std::abs(axis.z) < 0.9 ? Vec{0, 0, 1} : Vec{0, 1, 0};
+    const Vec tangent = unit(cross(reference, axis)) * ((index % 2) == 0 ? 1.0 : -1.0);
+    const double angle = metersPerFrame * frame / planetRadius;
+    return axis * std::cos(angle) + tangent * std::sin(angle);
+}
+
 const char* name(Method method) {
     switch (method) {
         case Method::Mesh: return "mesh";

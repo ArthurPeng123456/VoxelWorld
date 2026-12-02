@@ -594,6 +594,14 @@ std::vector<Vec> invokerPositions(const Planet& planet, int count, double frame)
     return result;
 }
 
+std::vector<Vec> invokerOrbitPositions(const Planet& planet, int count, double frame, double metersPerFrame) {
+    std::vector<Vec> result;
+    result.reserve(std::size_t(count));
+    for (int i = 0; i < count; ++i)
+        result.push_back(planet.surface(planet.invokerOrbitDirection(i, frame, metersPerFrame)));
+    return result;
+}
+
 std::array<Vec, 3> frameAt(Vec up) {
     const Vec reference = std::abs(up.z) < 0.9 ? Vec{0, 0, 1} : Vec{0, 1, 0};
     const Vec x = unit(cross(reference, up));
