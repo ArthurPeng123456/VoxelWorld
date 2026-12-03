@@ -940,12 +940,10 @@ Physics::Physics(Method method, const Chunks& chunks) : impl_(std::make_unique<I
 Physics::~Physics() = default;
 
 Physics::Terrain Physics::prepareTerrain(const Chunk& chunk, Method method) {
-    if (method == Method::Mesh ? chunk.meshEmpty() : !chunk.surfaceBounds) return {};
-    auto terrain = std::make_shared<PreparedTerrain>();
-    auto& fixed = *terrain;
-    btTransform transform;
-    transform.setIdentity();
     if (method == Method::Mesh) {
+        if (chunk.meshEmpty()) return {};
+        auto terrain = std::make_shared<PreparedTerrain>();
+        auto& fixed = *terrain;
         fixed.triangles = std::make_unique<btTriangleMesh>();
         const Vec origin = chunk.box.center();
         for (const auto& triangle : chunk.triangles()) {
@@ -958,16 +956,31 @@ Physics::Terrain Physics::prepareTerrain(const Chunk& chunk, Method method) {
                     + chunk.triangleCount() * (3 * sizeof(btVector3) + 3 * sizeof(int))
                     + bvh->getOptimizedBvh()->calculateSerializeBufferSize();
         fixed.shape = std::move(bvh);
+        btTransform transform;
+        transform.setIdentity();
         transform.setOrigin(bullet(origin));
-    } else {
-        fixed.shape = std::make_unique<FieldShape>(chunk);
-        fixed.bytes = sizeof(FieldShape);
+        fixed.object = std::make_unique<btCollisionObject>();
+        fixed.object->setCollisionFlags(btCollisionObject::CF_STATIC_OBJECT);
+        // The terrain proxy stays at its insertion bounds until the chunk is replaced.
+        fixed.object->setActivationState(ISLAND_SLEEPING);
+        fixed.object->setCollisionShape(fixed.shape.get());
+        fixed.object->setWorldTransform(transform);
+        fixed.object->setFriction(btScalar(0.8));
+        fixed.bytes += sizeof(btCollisionObject) + sizeof(btDbvtProxy);
+        return terrain;
     }
+
+    if (!chunk.surfaceBounds) return {};
+    auto terrain = std::make_shared<PreparedTerrain>();
+    auto& fixed = *terrain;
+    fixed.shape = std::make_unique<FieldShape>(chunk);
+    fixed.bytes = sizeof(FieldShape);
     fixed.object = std::make_unique<btCollisionObject>();
     fixed.object->setCollisionFlags(btCollisionObject::CF_STATIC_OBJECT);
-    // The terrain proxy stays at its insertion bounds until the chunk is replaced.
     fixed.object->setActivationState(ISLAND_SLEEPING);
     fixed.object->setCollisionShape(fixed.shape.get());
+    btTransform transform;
+    transform.setIdentity();
     fixed.object->setWorldTransform(transform);
     fixed.object->setFriction(btScalar(0.8));
     fixed.bytes += sizeof(btCollisionObject) + sizeof(btDbvtProxy);
