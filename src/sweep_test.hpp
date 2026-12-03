@@ -74,6 +74,7 @@ struct SweepComparison {
     double meshBuildPrepareMs{}, otherBuildPrepareMs{};  // accumulated streaming build and prepare time
     std::size_t meshLod0Built{}, otherLod0Built{};
     std::size_t meshVoxelStorageBytes{}, otherVoxelStorageBytes{};
+    std::size_t meshTriangleBytes{}, otherTriangleBytes{};  // mesh backend only; field backends report 0
     double meshBuildMs{}, otherBuildMs{};
     double meshMicroseconds{}, otherMicroseconds{};
     int meshContact{}, meshMiss{}, meshUnresolved{};
@@ -112,6 +113,7 @@ struct SweepProfile {
     double buildPrepareMs{};  // accumulated streaming build and prepare time
     std::size_t lod0Built{};  // accumulated newly built LOD0 chunks
     std::size_t voxelStorageBytes{};
+    std::size_t triangleBytes{};  // mesh backend: triangle soup + BVH; 0 for field backends
     double buildMs{};
     double microseconds{};  // total time of the measured sweeps
     int contact{}, miss{}, unresolved{};

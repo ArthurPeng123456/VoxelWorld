@@ -1371,6 +1371,10 @@ private:
               << " calls, total " << comparison.otherBuildPrepareMs << " ms, mean "
               << (comparison.otherBuildPrepareCalls > 0 ? comparison.otherBuildPrepareMs / comparison.otherBuildPrepareCalls : 0.0)
               << " ms/call\n"
+             << "storage: voxel mesh " << double(comparison.meshVoxelStorageBytes) / 1048576.0 << " MiB / "
+             << name(comparison.other) << ' ' << double(comparison.otherVoxelStorageBytes) / 1048576.0
+             << " MiB, mesh triangles " << double(comparison.meshTriangleBytes) / 1048576.0 << " MiB ("
+             << comparison.meshTriangleBytes << " bytes)\n"
              << "timing: mesh " << comparison.meshMicroseconds / 1000 << " ms, " << name(comparison.other) << ' '
              << comparison.otherMicroseconds / 1000 << " ms, ratio "
              << (comparison.meshMicroseconds > 0 ? comparison.otherMicroseconds / comparison.meshMicroseconds : 0.0)

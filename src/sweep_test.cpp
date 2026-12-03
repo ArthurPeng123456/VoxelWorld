@@ -287,6 +287,7 @@ SweepProfile measureSweep(const SweepRunSettings& settings, Method backend, bool
         }
     }
     profile.voxelStorageBytes = voxelStorageBytes(world);
+    profile.triangleBytes = world.physics.meshTriangleBytes();
     return profile;
 }
 
@@ -433,6 +434,8 @@ SweepComparison compareSweepToMesh(const SweepRunSettings& settings, Method othe
     }
     comparison.meshVoxelStorageBytes = voxelStorageBytes(meshWorld);
     comparison.otherVoxelStorageBytes = voxelStorageBytes(otherWorld);
+    comparison.meshTriangleBytes = meshWorld.physics.meshTriangleBytes();
+    comparison.otherTriangleBytes = otherWorld.physics.meshTriangleBytes();
     return comparison;
 }
 
@@ -451,7 +454,8 @@ void printSweepProfile(const SweepProfile& profile, std::ostream& out) {
          << " ms per call, LOD0 chunks " << profile.lod0Built << " total, mean "
          << (profile.buildPrepareCalls > 0 ? double(profile.lod0Built) / profile.buildPrepareCalls : 0.0)
          << " per call\n"
-        << "    voxel-value storage " << double(profile.voxelStorageBytes) / 1048576.0 << " MiB\n"
+        << "    voxel-value storage " << double(profile.voxelStorageBytes) / 1048576.0 << " MiB, mesh triangles "
+        << double(profile.triangleBytes) / 1048576.0 << " MiB (" << profile.triangleBytes << " bytes)\n"
         << "    total " << profile.microseconds / 1000 << " ms, mean "
         << (sweeps > 0 ? profile.microseconds / sweeps : 0.0) << " us per sweep\n"
         << "    states " << profile.contact << '/' << profile.miss << '/' << profile.unresolved
@@ -488,6 +492,9 @@ void printSweepComparison(const SweepComparison& comparison, std::ostream& out) 
          << " ms per call, LOD0 chunks " << comparison.otherLod0Built << " total\n"
         << "    voxel-value storage mesh " << double(comparison.meshVoxelStorageBytes) / 1048576.0 << " MiB, "
         << name(comparison.other) << ' ' << double(comparison.otherVoxelStorageBytes) / 1048576.0 << " MiB\n"
+        << "    mesh triangle storage " << double(comparison.meshTriangleBytes) / 1048576.0 << " MiB ("
+        << comparison.meshTriangleBytes << " bytes), " << name(comparison.other) << ' '
+        << double(comparison.otherTriangleBytes) / 1048576.0 << " MiB\n"
         << "    mesh " << comparison.meshMicroseconds / 1000 << " ms, " << name(comparison.other) << ' '
         << comparison.otherMicroseconds / 1000 << " ms, mean " << comparison.meshMicroseconds / sweeps << " / "
         << comparison.otherMicroseconds / sweeps << " us, ratio "

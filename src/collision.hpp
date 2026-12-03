@@ -56,6 +56,9 @@ public:
     Hit ray(Vec from, Vec to) const;
     Hit sweep(const Shape& shape, Vec from, Vec to) const;
     std::size_t terrainBytes() const;
+    // Mesh backend only: triangle soup + BVH bytes, excluding the Bullet proxy.
+    // Zero for every field backend.
+    std::size_t meshTriangleBytes() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

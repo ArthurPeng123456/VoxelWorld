@@ -1566,8 +1566,9 @@ int main(int argc, char** argv) {
         auto opts = options(argc, argv);
         opts.sweepStress = true;
         opts.sweepTest = true;
-        opts.frames = 1000;
-        opts.sweepBackend = 1;
+        opts.frames = 1;
+        //opts.sweepBackend = 1;
+        opts.invokers = 80;
         opts.voxelDensity = 0.5;
         //opts.streamEvery = 100;
         if (opts.help) { help(); return 0; }

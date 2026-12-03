@@ -886,6 +886,16 @@ struct MakeFieldAlgorithm final : btCollisionAlgorithmCreateFunc {
     }
 };
 
+// Payload of one mesh terrain collider: the triangle soup, its BVH shape and the
+// serialized BVH buffer Bullet allocates. Kept as its own number so a report can
+// quote "mesh triangles X MiB" without folding in the collision object and broad
+// phase proxy, which every backend pays for.
+std::size_t trianglePayloadBytes(const Chunk& chunk, btBvhTriangleMeshShape& bvh) {
+    return sizeof(btTriangleMesh) + sizeof(btBvhTriangleMeshShape)
+         + chunk.triangleCount() * (3 * sizeof(btVector3) + 3 * sizeof(int))
+         + bvh.getOptimizedBvh()->calculateSerializeBufferSize();
+}
+
 }  // namespace
 
 struct Physics::PreparedTerrain {
@@ -893,6 +903,7 @@ struct Physics::PreparedTerrain {
     std::unique_ptr<btCollisionShape> shape;
     std::unique_ptr<btCollisionObject> object;
     std::size_t bytes{};
+    std::size_t triangleBytes{};  // mesh only: triangle soup + BVH, excluding the proxy
 };
 
 struct Physics::Impl {
@@ -933,6 +944,7 @@ struct Physics::Impl {
     btDiscreteDynamicsWorld world;
     std::map<Key, Terrain> fixed;
     std::size_t terrainBytes{};
+    std::size_t meshTriangleBytes{};  // mesh backend only: triangle soup + BVH, reported separately
     std::vector<Body> bodies;
 };
 
@@ -952,9 +964,8 @@ Physics::Terrain Physics::prepareTerrain(const Chunk& chunk, Method method) {
         }
         auto bvh = std::make_unique<btBvhTriangleMeshShape>(fixed.triangles.get(), true);
         bvh->setMargin(btScalar(contactMargin));
-        fixed.bytes = sizeof(btTriangleMesh) + sizeof(btBvhTriangleMeshShape)
-                    + chunk.triangleCount() * (3 * sizeof(btVector3) + 3 * sizeof(int))
-                    + bvh->getOptimizedBvh()->calculateSerializeBufferSize();
+        fixed.triangleBytes = trianglePayloadBytes(chunk, *bvh);
+        fixed.bytes = fixed.triangleBytes;
         fixed.shape = std::move(bvh);
         btTransform transform;
         transform.setIdentity();
@@ -998,6 +1009,7 @@ void Physics::addTerrain(const Chunk& chunk, Terrain terrain) {
     impl_->world.addCollisionObject(entry->second->object.get(), terrainGroup, bodyGroup);
     impl_->wakeBodies(chunk.box);
     impl_->terrainBytes += entry->second->bytes;
+    impl_->meshTriangleBytes += entry->second->triangleBytes;
 }
 
 Physics::Terrain Physics::removeTerrain(Key key) {
@@ -1006,6 +1018,7 @@ Physics::Terrain Physics::removeTerrain(Key key) {
     impl_->wakeBodies(bounds(key));
     impl_->world.removeCollisionObject(found->second->object.get());
     impl_->terrainBytes -= found->second->bytes;
+    impl_->meshTriangleBytes -= found->second->triangleBytes;
     auto retired = impl_->fixed.extract(found);
     return std::move(retired.mapped());
 }
@@ -1090,6 +1103,10 @@ Hit Physics::sweep(const Shape& shape, Vec from, Vec to) const {
 
 std::size_t Physics::terrainBytes() const {
     return impl_->terrainBytes;
+}
+
+std::size_t Physics::meshTriangleBytes() const {
+    return impl_->meshTriangleBytes;
 }
 
 }  // namespace voxel
