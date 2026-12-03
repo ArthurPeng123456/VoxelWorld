@@ -6,6 +6,7 @@
 #include <numeric>
 #include <ostream>
 #include <random>
+#include <iostream>
 
 namespace voxel {
 namespace {
@@ -148,6 +149,7 @@ struct FrameStepper {
     int updates{};
     std::vector<int> buildPrepareCalls;
     std::vector<double> buildPrepareMs;
+    std::vector<std::size_t> lod0Built;
 
     void step(int frame) {
         anchors = invokerOrbitPositions(planet, settings.invokers, double(frame), invokerMetersPerFrame);
@@ -157,10 +159,12 @@ struct FrameStepper {
         if (buildPrepareCalls.size() != worlds.size()) {
             buildPrepareCalls.resize(worlds.size());
             buildPrepareMs.resize(worlds.size());
+            lod0Built.resize(worlds.size());
         }
         for (std::size_t i = 0; i < worlds.size(); ++i) {
             const auto stats = worlds[i]->update(anchors, settings.global, camera);
             buildPrepareMs[i] += stats.buildMs + stats.prepareMs;
+            lod0Built[i] += stats.build.lod0Built;
             ++buildPrepareCalls[i];
         }
         ++updates;
@@ -211,7 +215,6 @@ SweepProfile measureSweep(const SweepRunSettings& settings, Method backend, bool
     profile.castsPerFrame = perFrameCasts(settings, anchors.size(), placement);
     profile.invokers = int(anchors.size());
     profile.buildMs = world.update(anchors, settings.global, camera).updateMs;
-
     // A base chunk is always chunkSize cells wide, so 2^shift metres in world units;
     // the local clipmap coverage and every placement margin scale with it.
     const double scale = std::pow(2.0, double(voxelDensityShift(settings.density)));
@@ -261,6 +264,7 @@ SweepProfile measureSweep(const SweepRunSettings& settings, Method backend, bool
     profile.terrainUpdates = stepper.updates;
     profile.buildPrepareCalls = stepper.buildPrepareCalls.empty() ? 0 : stepper.buildPrepareCalls[0];
     profile.buildPrepareMs = stepper.buildPrepareMs.empty() ? 0.0 : stepper.buildPrepareMs[0];
+    profile.lod0Built = stepper.lod0Built.empty() ? 0 : stepper.lod0Built[0];
 
     for (std::size_t i = 0; i < total; ++i) {
         const int kind = tags[i].kind;
@@ -381,6 +385,8 @@ SweepComparison compareSweepToMesh(const SweepRunSettings& settings, Method othe
     comparison.otherBuildPrepareCalls = stepper.buildPrepareCalls.size() > 1 ? stepper.buildPrepareCalls[1] : 0;
     comparison.meshBuildPrepareMs = stepper.buildPrepareMs.size() > 0 ? stepper.buildPrepareMs[0] : 0.0;
     comparison.otherBuildPrepareMs = stepper.buildPrepareMs.size() > 1 ? stepper.buildPrepareMs[1] : 0.0;
+    comparison.meshLod0Built = stepper.lod0Built.size() > 0 ? stepper.lod0Built[0] : 0;
+    comparison.otherLod0Built = stepper.lod0Built.size() > 1 ? stepper.lod0Built[1] : 0;
 
     // Tally states, mismatches and paired contact distances from the recorded answers.
     for (std::size_t i = 0; i < total; ++i) {
@@ -440,9 +446,11 @@ void printSweepProfile(const SweepProfile& profile, std::ostream& out) {
         << " updates) = " << std::size_t(sweeps) << " sweeps\n"
         << "    build " << name(profile.backend) << ' ' << profile.buildMs << " ms\n"
         << "    " << name(profile.backend) << " streaming build+prepare " << profile.buildPrepareCalls
-        << " calls, total " << profile.buildPrepareMs << " ms, mean "
-        << (profile.buildPrepareCalls > 0 ? profile.buildPrepareMs / profile.buildPrepareCalls : 0.0)
-        << " ms per call\n"
+         << " calls, total " << profile.buildPrepareMs << " ms, mean "
+         << (profile.buildPrepareCalls > 0 ? profile.buildPrepareMs / profile.buildPrepareCalls : 0.0)
+         << " ms per call, LOD0 chunks " << profile.lod0Built << " total, mean "
+         << (profile.buildPrepareCalls > 0 ? double(profile.lod0Built) / profile.buildPrepareCalls : 0.0)
+         << " per call\n"
         << "    voxel-value storage " << double(profile.voxelStorageBytes) / 1048576.0 << " MiB\n"
         << "    total " << profile.microseconds / 1000 << " ms, mean "
         << (sweeps > 0 ? profile.microseconds / sweeps : 0.0) << " us per sweep\n"
@@ -473,10 +481,11 @@ void printSweepComparison(const SweepComparison& comparison, std::ostream& out) 
         << "    streaming build+prepare mesh " << comparison.meshBuildPrepareCalls << " calls, total "
         << comparison.meshBuildPrepareMs << " ms, mean "
         << (comparison.meshBuildPrepareCalls > 0 ? comparison.meshBuildPrepareMs / comparison.meshBuildPrepareCalls : 0.0)
-        << " ms per call; " << name(comparison.other) << ' ' << comparison.otherBuildPrepareCalls
-        << " calls, total " << comparison.otherBuildPrepareMs << " ms, mean "
-        << (comparison.otherBuildPrepareCalls > 0 ? comparison.otherBuildPrepareMs / comparison.otherBuildPrepareCalls : 0.0)
-        << " ms per call\n"
+         << " ms per call, LOD0 chunks " << comparison.meshLod0Built << " total; " << name(comparison.other) << ' '
+        << comparison.otherBuildPrepareCalls
+          << " calls, total " << comparison.otherBuildPrepareMs << " ms, mean "
+          << (comparison.otherBuildPrepareCalls > 0 ? comparison.otherBuildPrepareMs / comparison.otherBuildPrepareCalls : 0.0)
+         << " ms per call, LOD0 chunks " << comparison.otherLod0Built << " total\n"
         << "    voxel-value storage mesh " << double(comparison.meshVoxelStorageBytes) / 1048576.0 << " MiB, "
         << name(comparison.other) << ' ' << double(comparison.otherVoxelStorageBytes) / 1048576.0 << " MiB\n"
         << "    mesh " << comparison.meshMicroseconds / 1000 << " ms, " << name(comparison.other) << ' '

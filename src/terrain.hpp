@@ -248,7 +248,7 @@ struct Chunk {
 struct BuildStats {
     double sampleMs{}, storageMs{}, meshMs{};
     int built{}, removed{};
-    std::size_t reusedTriangles{};
+    std::size_t reusedTriangles{}, lod0Built{};
 };
 
 using Layout = std::map<Key, int>;

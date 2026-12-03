@@ -494,6 +494,7 @@ void World::build(Batch& batch, const Layout& layout) {
         batch.stats.build.meshMs += item.stats.meshMs;
         batch.stats.build.built += item.stats.built;
         batch.stats.build.reusedTriangles += item.stats.reusedTriangles;
+        if (chunk->lod == 0) ++batch.stats.build.lod0Built;
         chunk->fieldBytes = fieldSize(*chunk);
         batch.stats.stagingBytes += chunkMetadata + chunk->fieldBytes + chunk->meshMemoryBytes()
                                  + Physics::preparedTerrainBytes(item.collider);

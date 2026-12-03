@@ -1563,9 +1563,13 @@ void selfTest() {
 int main(int argc, char** argv) {
     using namespace voxel;
     try {
-        const auto opts = options(argc, argv);
-        //opts.sweepStress = true;
-        //opts.sweepTest = true;
+        auto opts = options(argc, argv);
+        opts.sweepStress = true;
+        opts.sweepTest = true;
+        opts.frames = 1000;
+        opts.sweepBackend = 1;
+        opts.voxelDensity = 0.5;
+        //opts.streamEvery = 100;
         if (opts.help) { help(); return 0; }
         if (opts.selfTest || opts.selfTestGlobal || opts.sweepTest || opts.collisionTest) {
             if (opts.selfTest) selfTest();
