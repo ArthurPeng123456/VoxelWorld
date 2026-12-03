@@ -540,7 +540,7 @@ WorldStats World::update(const std::vector<Vec>& invokers, bool global, std::opt
     const auto start = Clock::now();
     auto sources = invokers;
     if (camera) sources.push_back(*camera);
-    return publish(prepareUpdate(invokers, global, densityShift_, lod0Cells_, start, false, forecast, invokers.size()));
+    return publish(prepareUpdate(sources, global, densityShift_, lod0Cells_, start, false, forecast, invokers.size()));
 }
 
 bool World::requestUpdate(const std::vector<Vec>& invokers, bool global, Vec camera, bool rolling, ClipmapForecast forecast) {

@@ -74,6 +74,103 @@ private:
     std::vector<float> values_;
 };
 
+// Brick storage: the (cells + 1)^3 sample lattice is cut into 8^3 bricks
+// addressed by a 4-byte tag table, the same sparse brick map an SDF renderer
+// keeps above its narrow band. A brick that owns any sample inside the band
+// stores all 512 of its samples in float; every brick entirely outside the band
+// collapses to one sign tag and answers +/-band without payload.
+//
+// A cell that contains a zero crossing has all eight corners within
+// sqrt(3) * spacing of that surface point, so any band at or above
+// sqrt(3) * spacing keeps every surface cell bit-exact. The band also covers
+// collision.cpp's 0.04 m contact margin, because contact probes read corners
+// that far away from the surface. Far samples therefore keep their sign and
+// lose only the magnitude, which is all that meshing, ray stepping and contact
+// tests consume. Meshes, ray fractions and contacts stay identical to Dense.
+class Brick final : public Storage {
+public:
+    static constexpr int side = 8;
+    static constexpr std::size_t volume = std::size_t(side) * side * side;
+
+    Brick(int count, const std::vector<float>& values, double spacing)
+        : count_(count), bricks_((count + side - 1) / side),
+          band_(std::max(2.0 * spacing, std::sqrt(3.0) * spacing + 0.04)) {
+        tags_.assign(std::size_t(bricks_) * bricks_ * bricks_, tagOutside);
+        for (int z = 0; z < count_; ++z) for (int y = 0; y < count_; ++y) {
+            for (int x = 0; x < count_; ++x) {
+                if (std::abs(values[linear(count_, x, y, z)]) <= float(band_)) {
+                    tags_[brick(x, y, z)] = pending;
+                }
+            }
+        }
+        for (int bz = 0; bz < bricks_; ++bz) for (int by = 0; by < bricks_; ++by) {
+            for (int bx = 0; bx < bricks_; ++bx) {
+                const std::size_t index = brick(bx * side, by * side, bz * side);
+                if (tags_[index] != pending) {
+                    tags_[index] = values[linear(count_, bx * side, by * side, bz * side)] > 0 ? tagOutside : tagInside;
+                    continue;
+                }
+                const std::size_t base = data_.size();
+                tags_[index] = std::uint32_t(tagData + base / volume);
+                data_.resize(base + volume, 0.0f);
+                for (int lz = 0; lz < side; ++lz) {
+                    const int z = bz * side + lz;
+                    if (z >= count_) continue;
+                    for (int ly = 0; ly < side; ++ly) {
+                        const int y = by * side + ly;
+                        if (y >= count_) continue;
+                        for (int lx = 0; lx < side; ++lx) {
+                            const int x = bx * side + lx;
+                            if (x >= count_) continue;
+                            data_[base + local(x, y, z)] = values[linear(count_, x, y, z)];
+                        }
+                    }
+                }
+            }
+        }
+        tags_.shrink_to_fit();
+        data_.shrink_to_fit();
+    }
+    float get(int x, int y, int z) const override {
+        const std::uint32_t tag = tags_[brick(x, y, z)];
+        if (tag < tagData) return (tag == tagOutside ? 1.0f : -1.0f) * float(band_);
+        return data_[std::size_t(tag - tagData) * volume + local(x, y, z)];
+    }
+    std::array<float, 8> corners(Key p) const override {
+        const std::uint32_t tag = tags_[brick(p.x, p.y, p.z)];
+        std::array<float, 8> result;
+        if (tag < tagData) {
+            result.fill((tag == tagOutside ? 1.0f : -1.0f) * float(band_));
+            return result;
+        }
+        // One tag read plus one contiguous plane pair per z slice; the extra
+        // corner belongs to the next brick when any index hits 7.
+        if (((p.x | p.y | p.z) & (side - 1)) != side - 1) {
+            const std::size_t base = std::size_t(tag - tagData) * volume + local(p.x, p.y, p.z);
+            return {data_[base], data_[base + 1], data_[base + side], data_[base + side + 1],
+                    data_[base + side * side], data_[base + side * side + 1],
+                    data_[base + side * side + side], data_[base + side * side + side + 1]};
+        }
+        return Storage::corners(p);
+    }
+    std::size_t bytes() const override {
+        return sizeof(*this) + tags_.capacity() * sizeof(std::uint32_t) + data_.capacity() * sizeof(float);
+    }
+    double band() const { return band_; }
+private:
+    static constexpr std::uint32_t tagOutside = 0, tagInside = 1, tagData = 2, pending = ~std::uint32_t(0);
+    std::size_t brick(int x, int y, int z) const {
+        return (std::size_t(z) / side * bricks_ + std::size_t(y) / side) * bricks_ + std::size_t(x) / side;
+    }
+    static std::size_t local(int x, int y, int z) {
+        return (std::size_t(z % side) * side + y % side) * side + x % side;
+    }
+    int count_, bricks_;
+    double band_;
+    std::vector<std::uint32_t> tags_;
+    std::vector<float> data_;
+};
+
 using NodeId = std::uint32_t;
 using Children = std::array<NodeId, 8>;
 
@@ -217,6 +314,12 @@ std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector
             static const bool initialized = [] { openvdb::initialize(); return true; }();
             (void)initialized;
             return std::make_unique<Vdb>(count, values, spacing, origin);
+        }
+        // Tiny chunks (cells <= 8) cannot recover the 8^3 padding, so they keep
+        // the dense layout; brick granularity only pays off from 16 cells up.
+        case Method::Brick: {
+            if (count > 9) return std::make_unique<Brick>(count, values, spacing);
+            return std::make_unique<Dense>(count, values, false);
         }
     }
     throw std::invalid_argument("Unknown terrain storage");

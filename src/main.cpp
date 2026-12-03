@@ -23,7 +23,7 @@ namespace {
 namespace fs = std::filesystem;
 
 struct Options {
-    std::vector<Method> methods{Method::Mesh, Method::Grid, Method::Dag, Method::Vdb};
+    std::vector<Method> methods{Method::Mesh, Method::Grid, Method::Dag, Method::Vdb, Method::Brick};
     std::uint64_t seed{42};
     int frames{90};
     int warmup{6};
@@ -40,14 +40,14 @@ struct Options {
 };
 
 void help() {
-    std::cout << "voxel_world [--scheme all|mesh|grid|dag|vdb] [--seed N] [--frames N]\n"
+    std::cout << "voxel_world [--scheme all|mesh|grid|dag|vdb|brick] [--seed N] [--frames N]\n"
               << "  [--invokers N] [--queries N] [--bodies N] [--warmup N] [--stream-every N]\n"
               << "  [--morton] [--global] [--obj] [--out DIRECTORY] [--capsule-stress]\n"
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
               << "  [--sweep-test] (sweep speed/mismatch/unresolved of each field backend vs mesh;\n"
               << "                    uses --invokers/--frames/--warmup/--stream-every/--voxel-density/--lod0-range,\n"
               << "                    invokers orbit a great circle at 1.5 m/frame)\n"
-              << "  [--sweep-backend mesh|grid|dag|vdb] (with --sweep-test: measure that backend alone)\n"
+              << "  [--sweep-backend mesh|grid|dag|vdb|brick] (with --sweep-test: measure that backend alone)\n"
               << "  [--sweep-stress] (with --sweep-test: big tilted capsules over tilted/grazing/cross-chunk/\n"
               << "                    clear-miss/initial-overlap scenarios)\n"
               << "  [--voxel-density 0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
@@ -84,11 +84,12 @@ Options options(int argc, char** argv) {
         };
         if (arg == "--scheme") {
             const auto method = next();
-            if (method == "all") opts.methods = {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb};
+            if (method == "all") opts.methods = {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb, Method::Brick};
             else if (method == "mesh" || method == "1") opts.methods = {Method::Mesh};
             else if (method == "grid" || method == "2") opts.methods = {Method::Grid};
             else if (method == "dag" || method == "3") opts.methods = {Method::Dag};
             else if (method == "vdb" || method == "4") opts.methods = {Method::Vdb};
+            else if (method == "brick" || method == "5") opts.methods = {Method::Brick};
             else throw std::invalid_argument("Invalid scheme: " + method);
         } else if (arg == "--seed") opts.seed = number();
         else if (arg == "--terrain") opts.terrain = parseTerrainPreset(next());
@@ -115,7 +116,8 @@ Options options(int argc, char** argv) {
             else if (value == "grid" || value == "2") opts.sweepBackend = 1;
             else if (value == "dag" || value == "3") opts.sweepBackend = 2;
             else if (value == "vdb" || value == "4") opts.sweepBackend = 3;
-            else throw std::invalid_argument("--sweep-backend requires mesh, grid, dag or vdb");
+            else if (value == "brick" || value == "5") opts.sweepBackend = 4;
+            else throw std::invalid_argument("--sweep-backend requires mesh, grid, dag, vdb or brick");
             opts.sweepTest = true;
         }
         else if (arg == "--help" || arg == "-h") opts.help = true;
@@ -653,7 +655,7 @@ void selfTestGlobalTerrain() {
     }
 
     // Global LOD must retain real field values and meshes away from every invoker.
-    for (Method method : {Method::Grid, Method::Dag, Method::Vdb, Method::Mesh}) {
+    for (Method method : {Method::Grid, Method::Dag, Method::Vdb, Method::Brick, Method::Mesh}) {
         World globe(planet, method, false);
         globe.update(first, true);
         for (int i = 0; i < 32; ++i) {
@@ -875,7 +877,7 @@ void sweepTest(const Options& opts, bool stress, int backend, const fs::path& ou
               << opts.streamEvery << " frames):\n";
     // A single requested backend runs alone through measureSweep: one world is built,
     // no mesh reference and no pairing, so only that scheme's sweeps are timed.
-    if (backend >= 0 && backend < 4) {
+    if (backend >= 0 && backend < 5) {
         const auto profile = measureSweep(settings, static_cast<Method>(backend), true, placement);
         printSweepProfile(profile, std::cout);
         const fs::path csvPath = outputDir / (prefix + std::string(name(profile.backend)) + ".csv");
@@ -887,7 +889,7 @@ void sweepTest(const Options& opts, bool stress, int backend, const fs::path& ou
         std::cout << "Sweep measurement finished.\n";
         return;
     }
-    for (Method method : {Method::Grid, Method::Dag, Method::Vdb}) {
+    for (Method method : {Method::Grid, Method::Dag, Method::Vdb, Method::Brick}) {
         const auto comparison = compareSweepToMesh(settings, method, true, placement);
         printSweepComparison(comparison, std::cout);
         const fs::path csvPath = outputDir / (prefix + std::string(name(method)) + ".csv");
@@ -900,7 +902,43 @@ void sweepTest(const Options& opts, bool stress, int backend, const fs::path& ou
     std::cout << "Sweep comparison finished.\n";
 }
 
+// Brick storage must agree with the dense grid on everything a query can see:
+// the sign of every sample, and the exact corner values of every cell that
+// carries a zero crossing. Far samples only keep their sign and their band
+// bound, which is what meshing, ray stepping and contact tests consume.
+void verifyBrickStorage() {
+    constexpr int side = 33;
+    std::vector<float> values(std::size_t(side) * side * side);
+    for (int z = 0; z < side; ++z) for (int y = 0; y < side; ++y) for (int x = 0; x < side; ++x) {
+        const double sx = x - 16.0, sy = y - 16.0, sz = z - 16.0;
+        values[(std::size_t(z) * side + y) * side + x] =
+            float(sz * 0.55 + 0.7 * std::sin(sx * 0.21) * std::cos(sy * 0.17) + 0.2 * std::sin(sy + sz * 0.3));
+    }
+    const auto dense = makeStorage(Method::Grid, side, values, false, 1.0, {});
+    const auto brick = makeStorage(Method::Brick, side, values, false, 1.0, {});
+    std::cout << "brick storage " << brick->bytes() << " bytes vs dense " << dense->bytes() << " bytes\n";
+    check(brick->bytes() < dense->bytes(), "brick storage is smaller than the dense grid");
+    std::size_t signMismatches = 0, exactMismatches = 0, crossingCells = 0, crossingMismatches = 0;
+    for (int z = 0; z < side; ++z) for (int y = 0; y < side; ++y) for (int x = 0; x < side; ++x) {
+        const float a = dense->get(x, y, z), b = brick->get(x, y, z);
+        if ((a < 0 && b > 0) || (a > 0 && b < 0)) ++signMismatches;
+        if (std::abs(a) <= 2.0f && a != b) ++exactMismatches;  // inside the band nothing may change
+    }
+    for (int z = 0; z + 1 < side; ++z) for (int y = 0; y + 1 < side; ++y) for (int x = 0; x + 1 < side; ++x) {
+        const auto a = dense->corners({x, y, z}), b = brick->corners({x, y, z});
+        const auto range = std::minmax_element(a.begin(), a.end());
+        if (*range.first > 0 || *range.second < 0) continue;
+        ++crossingCells;
+        for (int i = 0; i < 8; ++i) if (a[i] != b[i]) { ++crossingMismatches; break; }
+    }
+    check(signMismatches == 0, "brick storage preserves every sample sign");
+    check(exactMismatches == 0, "brick storage keeps in-band samples exact");
+    check(crossingCells > 100 && crossingMismatches == 0,
+          "brick storage is bit-exact on cells that carry the surface");
+}
+
 void selfTest() {
+    verifyBrickStorage();
     verifyInvokerNavigation();
     verifyLodRangePublication();
     {
@@ -1103,7 +1141,7 @@ void selfTest() {
                   value * sign > 2 * chunk->spacing && chunk->field->get(8, 8, 8) == value,
                   "blocks safely inside or outside the terrain use constant signed storage");
         }
-        for (const auto method : {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb}) {
+        for (const auto method : {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb, Method::Brick}) {
             World world(field, method, false);
             world.update({point}, false);
             const Vec start = point + center * 400, end = point - center * 400;
@@ -1211,7 +1249,7 @@ void selfTest() {
 
     const Vec oldPoint = first[0];
     const Vec newPoint = planet.surface(unit(oldPoint) * -1);
-    for (Method method : {Method::Grid, Method::Dag, Method::Vdb}) {
+    for (Method method : {Method::Grid, Method::Dag, Method::Vdb, Method::Brick}) {
         World world(planet, method, false);
         const auto probe = [&](Vec target) {
             const Vec up = unit(target);
@@ -1219,7 +1257,9 @@ void selfTest() {
             return std::make_pair(world.physics.ray(from, to), world.physics.sweep(sampleShape(2, up), from, to));
         };
         auto before = world.update({}, false, oldPoint);
-        check(before.build.built > 0 && world.chunks.at(keyAt(oldPoint))->lod == 0, "the camera alone can load LOD 0");
+        check(before.build.built > 0 && world.chunks.count(keyAt(oldPoint)) != 0 && world.chunks.at(keyAt(oldPoint))->lod == 0,
+              std::string("the camera alone can load LOD 0 (") + name(method) + ", built " +
+              std::to_string(before.build.built) + ")");
         const auto a = probe(oldPoint);
         check(a.first.state == Hit::State::Contact && a.second.state == Hit::State::Contact, "camera footprint supports ray and capsule casts");
         WorldStats after;
