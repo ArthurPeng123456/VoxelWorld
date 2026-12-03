@@ -4,6 +4,7 @@
 #include "post_process.hpp"
 #include "invoker_navigation.hpp"
 #include "sweep_test.hpp"
+#include "collision_test.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -30,12 +31,19 @@ struct Options {
     int invokers{2};
     int queries{12};
     int bodies{48};
+    int shapesPerInvoker{21};
+    int settle{180};
     int streamEvery{6};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
     TerrainPreset terrain{TerrainPreset::Classic};
     bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, help{}, capsuleStress{}, sweepTest{}, sweepStress{};
+    bool collisionTest{}, collisionTrajectory{};
+    bool invokersGiven{}, shapesGiven{};
+    double collisionSpacing{0};  // 0 = fit the spawn grid inside the loaded area
+    double collisionSpeed{0.2};  // trajectory invoker orbit speed, meters per frame
     int sweepBackend{-1};  // -1 = all field backends; 0..3 = mesh/grid/dag/vdb only
+    int collisionBackend{-1};  // same convention as sweepBackend
     fs::path output{"results"};
 };
 
@@ -50,6 +58,16 @@ void help() {
               << "  [--sweep-backend mesh|grid|dag|vdb|brick] (with --sweep-test: measure that backend alone)\n"
               << "  [--sweep-stress] (with --sweep-test: big tilted capsules over tilted/grazing/cross-chunk/\n"
               << "                    clear-miss/initial-overlap scenarios)\n"
+              << "  [--collision-test] (drop 21 shapes around each invoker and compare terrain manifolds,\n"
+              << "                    buried bodies and surface error of every field backend against mesh;\n"
+              << "                    writes collision-<backend>.csv; default 6 invokers x 21 shapes)\n"
+              << "  [--collision-trajectory] (with --collision-test: stream terrain and keep spawning,\n"
+              << "                    writes trajectory-*.csv instead of comparing against mesh)\n"
+              << "  [--collision-backend mesh|grid|dag|vdb|brick] (with --collision-test: that backend alone)\n"
+              << "  [--shapes-per-invoker N] (bodies per invoker in the collision drop; default 21)\n"
+              << "  [--settle N] (free-fall steps before collision measurement; default 180)\n"
+              << "  [--collision-spacing M] (spawn grid spacing; 0 = fit inside the loaded LOD0 half extent)\n"
+              << "  [--collision-speed M] (trajectory invoker orbit speed, meters per frame; default 0.2)\n"
               << "  [--voxel-density 0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global clipmap cells per edge; power of two >=32; default 128)\n"
               << "  [--terrain classic|mars|volcanic]\n"
@@ -95,7 +113,8 @@ Options options(int argc, char** argv) {
         else if (arg == "--terrain") opts.terrain = parseTerrainPreset(next());
         else if (arg == "--frames") opts.frames = bounded(1, 100000);
         else if (arg == "--warmup") opts.warmup = bounded(0, 10000);
-        else if (arg == "--invokers") opts.invokers = parseInvokerCount(next());
+        else if (arg == "--invokers") { opts.invokers = parseInvokerCount(next()); opts.invokersGiven = true; }
+        else if (arg == "--shapes-per-invoker") { opts.shapesPerInvoker = bounded(1, 1000); opts.shapesGiven = true; }
         else if (arg == "--queries") opts.queries = bounded(1, 10000);
         else if (arg == "--bodies") opts.bodies = bounded(0, 100000);
         else if (arg == "--stream-every") opts.streamEvery = bounded(1, 10000);
@@ -109,6 +128,21 @@ Options options(int argc, char** argv) {
         else if (arg == "--self-test-global") opts.selfTestGlobal = true;
         else if (arg == "--capsule-stress") opts.capsuleStress = true;
         else if (arg == "--sweep-test") opts.sweepTest = true;
+        else if (arg == "--collision-test") opts.collisionTest = true;
+        else if (arg == "--collision-trajectory") { opts.collisionTrajectory = true; opts.collisionTest = true; }
+        else if (arg == "--settle") opts.settle = bounded(0, 10000);
+        else if (arg == "--collision-spacing") opts.collisionSpacing = std::stod(next());
+        else if (arg == "--collision-speed") opts.collisionSpeed = std::stod(next());
+        else if (arg == "--collision-backend") {
+            const std::string value = next();
+            if (value == "mesh" || value == "1") opts.collisionBackend = 0;
+            else if (value == "grid" || value == "2") opts.collisionBackend = 1;
+            else if (value == "dag" || value == "3") opts.collisionBackend = 2;
+            else if (value == "vdb" || value == "4") opts.collisionBackend = 3;
+            else if (value == "brick" || value == "5") opts.collisionBackend = 4;
+            else throw std::invalid_argument("--collision-backend requires mesh, grid, dag, vdb or brick");
+            opts.collisionTest = true;
+        }
         else if (arg == "--sweep-stress") { opts.sweepStress = true; opts.sweepTest = true; }
         else if (arg == "--sweep-backend") {
             const std::string value = next();
@@ -937,8 +971,118 @@ void verifyBrickStorage() {
           "brick storage is bit-exact on cells that carry the surface");
 }
 
+// Brick has to feed Bullet the same geometry as the dense grid: same triangle
+// count, same analytic TOIs, real manifolds under resting bodies and a stable
+// stack. This is the narrow-phase path (FieldShape + Newton projection), which
+// the per-backend fixtures above only cover for the non-brick storages.
+void verifyBrickCollision() {
+    std::cout << "Testing brick collision" << std::endl;
+    const Key planeKey{0, 0, 0, 6};
+    Chunks chunks;
+    chunks.emplace(planeKey, fixture(Method::Brick, false));
+    const auto& chunk = *chunks.begin()->second;
+    check(chunk.triangleCount() == 2 * 32 * 32, "brick plane keeps the Marching Cubes triangle count");
+    Physics physics(Method::Brick, chunks);
+    physics.addTerrain(chunk);
+    const Vec origin{400, 400, 900};
+    const auto hit = physics.ray(origin, {400, 400, 760});
+    check(hit.state == Hit::State::Contact && std::abs(hit.position.z - 797) < 0.02 && hit.normal.z > 0.99,
+          "brick ray hits the sampled plane with the analytic normal");
+    check(physics.ray({400, 400, 780}, origin).initial, "brick ray starts inside the solid field");
+    for (int type = 1; type <= 3; ++type) {
+        const auto shape = sampleShape(type, {0, 0, 1});
+        const auto sweep = physics.sweep(shape, origin, {400, 400, 750});
+        check(sweep.state == Hit::State::Contact &&
+              std::abs(900 - sweep.fraction * 150 - (797 + shape.extents().z)) < 0.12,
+              "brick shape sweep has the analytic TOI, shape=" + std::to_string(type));
+        check(physics.sweep(shape, origin, {500, 500, 900}).state == Hit::State::Miss,
+              "brick shape sweep above the plane misses");
+        physics.addBody(shape, {double(200 * type), 400, 797 + shape.extents().z + 2});
+    }
+    for (int i = 0; i < 480; ++i) physics.step(1.0 / 60, false);
+    check(physics.terrainContacts() >= 3, "brick terrain manifolds exist");
+    for (int type = 1; type <= 3; ++type) {
+        const double z = physics.bodyPosition(std::size_t(type - 1)).z;
+        Shape settled = sampleShape(type, {0, 0, 1});
+        settled.axes = physics.bodyPose(std::size_t(type - 1)).axes;
+        check(std::abs(z - (797 + settled.extents().z)) < 0.12,
+              "brick body settles on the sampled plane, z=" + std::to_string(z));
+        check(physics.bodySpeed(std::size_t(type - 1)) < 0.1, "brick body comes to rest");
+    }
+    const Shape stackingBox = sampleShape(3, {0, 0, 1});
+    const double stackedHeight = physics.bodyPosition(2).z + 2 * stackingBox.size.z;
+    physics.addBody(stackingBox, {600, 400, stackedHeight + 0.01});
+    for (int i = 0; i < 240; ++i) physics.step(1.0 / 60, false);
+    check(std::abs(physics.bodyPosition(3).z - stackedHeight) < 0.15, "brick boxes stack under the brick field");
+}
+
+CollisionRunSettings collisionSettings(const Options& opts) {
+    CollisionRunSettings settings;
+    settings.seed = opts.seed;
+    settings.terrain = opts.terrain;
+    settings.density = opts.voxelDensity;
+    settings.lod0Cells = opts.lod0Cells;
+    settings.morton = opts.morton;
+    settings.global = opts.global;
+    settings.invokers = opts.invokersGiven ? opts.invokers : 6;
+    settings.shapesPerInvoker = opts.shapesGiven ? opts.shapesPerInvoker : 21;
+    settings.frames = opts.frames;
+    settings.settle = opts.settle;
+    settings.streamEvery = opts.streamEvery;
+    settings.spacing = opts.collisionSpacing;
+    settings.metersPerFrame = opts.collisionSpeed;
+    settings.spawnEvery = 10;
+    return settings;
+}
+
+void collisionTest(const Options& opts, int backend, bool trajectory, const fs::path& output) {
+    fs::create_directories(output);
+    const CollisionRunSettings settings = collisionSettings(opts);
+    std::vector<Method> backends;
+    if (backend >= 1 && backend <= 4) backends.push_back(static_cast<Method>(backend));
+    else backends = {Method::Grid, Method::Dag, Method::Vdb, Method::Brick};
+    if (trajectory) {
+        for (Method method : backends) {
+            const auto profile = measureTrajectory(settings, method, true);
+            printTrajectoryProfile(profile, std::cout);
+            auto csv = createFile(output / (std::string("trajectory-") + name(method) + ".csv"));
+            writeTrajectoryCsv(profile, csv);
+        }
+        std::cout << std::flush;
+        return;
+    }
+    const auto rows = compareAllBackendsToMesh(settings, backends, true);
+    printAlignmentTable(rows, std::cout);
+    for (const CollisionComparison& row : rows) {
+        auto csv = createFile(output / (std::string("collision-") + name(row.other) + ".csv"));
+        writeCollisionCsv(row, csv);
+    }
+    std::cout << std::flush;
+}
+
 void selfTest() {
     verifyBrickStorage();
+    verifyBrickCollision();
+    // The viewer's Drop command (nine bodies on a golden-angle spiral around one
+    // invoker) lives in collision_test.cpp now; it throws on a mismatch.
+    printDropParity(dropParity(CollisionRunSettings{}, Method::Grid, Method::Brick), std::cout);
+    // Every field backend answers the same sampling queries, so a 48-body drop
+    // must give exactly the same contact statistics on grid and brick. Unlike
+    // the printed report above this is a hard check: a sign flip or a coarse
+    // band that moves the zero set shows up as a different contact peak.
+    {
+        CollisionRunSettings settings;
+        settings.frames = 20;
+        const auto grid = compareCollisionToMesh(settings, Method::Grid);
+        const auto brick = compareCollisionToMesh(settings, Method::Brick);
+        check(grid.otherMaxContacts == brick.otherMaxContacts,
+              "48-body drop contact peak matches grid and brick (" + std::to_string(grid.otherMaxContacts) + " vs "
+                  + std::to_string(brick.otherMaxContacts) + ")");
+        check(grid.otherBelow == brick.otherBelow,
+              "48-body drop burial matches grid and brick (" + std::to_string(grid.otherBelow) + " vs "
+                  + std::to_string(brick.otherBelow) + ")");
+        check(grid.otherContactsPerStep == brick.otherContactsPerStep, "48-body drop mean contacts match exactly");
+    }
     verifyInvokerNavigation();
     verifyLodRangePublication();
     {
@@ -1423,10 +1567,11 @@ int main(int argc, char** argv) {
         //opts.sweepStress = true;
         //opts.sweepTest = true;
         if (opts.help) { help(); return 0; }
-        if (opts.selfTest || opts.selfTestGlobal || opts.sweepTest) {
+        if (opts.selfTest || opts.selfTestGlobal || opts.sweepTest || opts.collisionTest) {
             if (opts.selfTest) selfTest();
             if (opts.selfTestGlobal) selfTestGlobalTerrain();
             if (opts.sweepTest) sweepTest(opts, opts.sweepStress, opts.sweepBackend, opts.output);
+            if (opts.collisionTest) collisionTest(opts, opts.collisionBackend, opts.collisionTrajectory, opts.output);
             return 0;
         }
         fs::create_directories(opts.output);
