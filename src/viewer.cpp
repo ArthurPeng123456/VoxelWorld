@@ -48,8 +48,8 @@ constexpr double pi = 3.14159265358979323846;
 constexpr double dt = 1.0 / 60.0;
 constexpr double defaultSurfaceDistance = 12.0;
 constexpr double defaultFollowDistance = 6.0;
-constexpr std::array<Method, 4> methods{Method::Mesh, Method::Grid, Method::Dag, Method::Vdb};
-constexpr std::array<const wchar_t*, 4> methodLabels{L"Mesh BVH", L"VoxelField", L"HashDAG", L"OpenVDB"};
+constexpr std::array<Method, 5> methods{Method::Mesh, Method::Grid, Method::Dag, Method::Vdb, Method::Brick};
+constexpr std::array<const wchar_t*, 5> methodLabels{L"Mesh BVH", L"VoxelField", L"HashDAG", L"OpenVDB", L"Brick Field"};
 constexpr std::array terrainLabels{L"Classic", L"Mars Craters", L"Volcanic Highlands"};
 static_assert(terrainLabels.size() == terrainPresets.size());
 
@@ -61,12 +61,12 @@ Key terrainPage(Key chunk) {
     return {align(chunk.x), align(chunk.y), align(chunk.z), level, chunk.densityShift};
 }
 
-enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds,
+enum Command { Mesh = 1, Grid, Dag, Vdb, Brick, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds,
                RangeSettings, GraphicsSettings, InvokerOptions, SweepTest, SweepStress, Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
 constexpr std::array<ToolbarButton, SweepStress> toolbarButtons{{
-    {L"1  Mesh BVH", 100}, {L"2  VoxelField", 100}, {L"3  HashDAG", 100}, {L"4  OpenVDB", 100},
+    {L"1  Mesh BVH", 100}, {L"2  VoxelField", 100}, {L"3  HashDAG", 100}, {L"4  OpenVDB", 100}, {L"5  Brick Field", 108},
     {L"Surface [F]", 104}, {L"LOD [L]", 72}, {L"Pause", 68}, {L"Drop [B]", 76}, {L"Reset", 56},
     {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Shadows [J]", 108},
     {L"Clouds [V]", 100},
@@ -253,7 +253,8 @@ Options readOptions() {
             else if (value == L"grid" || value == L"2") result.method = 1;
             else if (value == L"dag" || value == L"3") result.method = 2;
             else if (value == L"vdb" || value == L"4") result.method = 3;
-            else throw std::invalid_argument("Choose mesh, grid, dag or vdb");
+            else if (value == L"brick" || value == L"5") result.method = 4;
+            else throw std::invalid_argument("Choose mesh, grid, dag, vdb or brick");
         } else if (option == L"--terrain-material") {
             const auto text=next(); bool found=false;
             for(std::size_t mode=0;mode<terrainMaterialNames.size();++mode) {
@@ -2850,7 +2851,7 @@ private:
     }
 
     void action(int command) {
-        if (command >= Mesh && command <= Vdb) {
+        if (command >= Mesh && command <= Brick) {
             if (method_ != command - Mesh) {
                 method_ = command - Mesh;
                 rebuild();
@@ -2972,7 +2973,7 @@ private:
             updateFooter();
             return true;
         }
-        if (code >= '1' && code <= '4') action(int(code - '1' + Mesh));
+        if (code >= '1' && code <= '5') action(int(code - '1' + Mesh));
         else if (code == 'F') action(View);
         else if (code == 'L') action(Tint);
         else if (code == 'K') action(Ranges);
@@ -3021,7 +3022,7 @@ private:
             const int width = toolbarButtons[i].width;
             if (x > 12 && x + width > client.right - 12) { x = 12; y += 40; }
             MoveWindow(buttons_[i], x, y, width, 34, TRUE);
-            x += width + (i == 3 ? 21 : 6);
+            x += width + (i == 4 ? 21 : 6);
         }
         for (const auto& control : combos_) {
             if (!control.field) continue;
