@@ -182,6 +182,8 @@ struct ChildrenHash {
     }
 };
 
+// Lossless DAG over arbitrary float samples: every leaf keeps its exact value,
+// so this backend answers the same samples as the dense grid bit for bit.
 class HashDag final : public Storage {
 public:
     HashDag(int count, const std::vector<float>& values) {
@@ -255,6 +257,147 @@ private:
     int size_{1};
 };
 
+// Content-addressed narrow-band storage for signed-distance chunks.
+//
+// HashDAG's leaf unit (a 4^3 block in two 32-bit words) exists because binary
+// occupancy packs 64 voxels into one 64-bit mask. A distance field also needs
+// magnitudes, and a 32^3 chunk holds 4096 such leaves: at four bytes of index
+// per leaf, the leaf table alone would cost as much as the dense field it is
+// meant to replace, and the old backend here measured worse than Dense for
+// exactly that reason. Two ideas survive the port, with the block widened to
+// the granularity a value-carrying leaf needs:
+//
+//   * the narrow band and sign tags of the Brick backend: every sample further
+//     than the band from the surface keeps only its sign and answers +/-band,
+//     which is all meshing, ray stepping and contact tests read; and every cell
+//     that carries a zero crossing keeps all eight corners inside the band;
+//   * content addressing, as HashDAG does it: payload blocks are interned by
+//     their content, so equal blocks share one copy. Inside one chunk the
+//     saving is modest; it becomes the dominant saving once Stage 3 shares one
+//     pool across every resident chunk.
+//
+// Magnitudes are int16 over the band (worst-case error band / 32767, about
+// 6e-5 m at the one-metre step) and the sign is forced to survive quantization,
+// so no sample ever changes side and Marching Cubes sees the same surface.
+// This backend is deliberately lossy in magnitude, like Brick is lossy in the
+// far field, so it stays out of the bit-exact self-test loop that covers Dag.
+class Quant final : public Storage {
+public:
+    static constexpr int side = 8;
+    static constexpr std::size_t volume = std::size_t(side) * side * side;
+
+    Quant(int count, const std::vector<float>& values, double spacing)
+        : count_(count), blocks_((count + side - 1) / side),
+          band_(std::max(2.0 * spacing, std::sqrt(3.0) * spacing + 0.04)) {
+        tags_.assign(std::size_t(blocks_) * blocks_ * blocks_, tagOutside);
+        // First mark every block that owns a sample inside the band.
+        for (int z = 0; z < count_; ++z) for (int y = 0; y < count_; ++y) {
+            for (int x = 0; x < count_; ++x) {
+                if (std::abs(values[linear(count_, x, y, z)]) <= float(band_)) tags_[block(x, y, z)] = pending;
+            }
+        }
+        std::array<std::int16_t, volume> payload{};
+        for (int bz = 0; bz < blocks_; ++bz) for (int by = 0; by < blocks_; ++by) {
+            for (int bx = 0; bx < blocks_; ++bx) {
+                const std::size_t index = block(bx * side, by * side, bz * side);
+                if (tags_[index] != pending) {
+                    // No band sample: this block answers one constant.
+                    tags_[index] = values[linear(count_, bx * side, by * side, bz * side)] > 0 ? tagOutside : tagInside;
+                    continue;
+                }
+                payload.fill(0);
+                for (int lz = 0; lz < side; ++lz) {
+                    const int z = bz * side + lz;
+                    if (z >= count_) continue;
+                    for (int ly = 0; ly < side; ++ly) {
+                        const int y = by * side + ly;
+                        if (y >= count_) continue;
+                        for (int lx = 0; lx < side; ++lx) {
+                            const int x = bx * side + lx;
+                            if (x >= count_) continue;
+                            payload[local(x, y, z)] = quantize(values[linear(count_, x, y, z)]);
+                        }
+                    }
+                }
+                tags_[index] = tagData + intern(payload);
+            }
+        }
+        tags_.shrink_to_fit();
+        data_.shrink_to_fit();
+    }
+    float get(int x, int y, int z) const override {
+        const std::uint32_t tag = tags_[block(x, y, z)];
+        if (tag < tagData) return (tag == tagOutside ? 1.0f : -1.0f) * float(band_);
+        return decode(data_[std::size_t(tag - tagData) * volume + local(x, y, z)]);
+    }
+    std::array<float, 8> corners(Key p) const override {
+        const std::uint32_t tag = tags_[block(p.x, p.y, p.z)];
+        std::array<float, 8> result;
+        if (tag < tagData) {
+            result.fill((tag == tagOutside ? 1.0f : -1.0f) * float(band_));
+            return result;
+        }
+        // One tag read plus one contiguous plane pair per z slice when all eight
+        // corners stay inside this block; the corner at index 7 belongs to the
+        // next block, so that case falls back to the generic path.
+        if (((p.x | p.y | p.z) & (side - 1)) != side - 1) {
+            const std::int16_t* start = &data_[std::size_t(tag - tagData) * volume + local(p.x, p.y, p.z)];
+            constexpr int row = side, plane = side * side;
+            return {decode(start[0]), decode(start[1]), decode(start[row]), decode(start[row + 1]),
+                    decode(start[plane]), decode(start[plane + 1]), decode(start[plane + row]),
+                    decode(start[plane + row + 1])};
+        }
+        return Storage::corners(p);
+    }
+    std::size_t bytes() const override {
+        return sizeof(*this) + tags_.capacity() * sizeof(std::uint32_t) + data_.capacity() * sizeof(std::int16_t);
+    }
+    double band() const { return band_; }
+private:
+    static constexpr std::uint32_t tagOutside = 0, tagInside = 1, tagData = 2, pending = ~std::uint32_t(0);
+
+    std::uint32_t intern(const std::array<std::int16_t, volume>& payload) {
+        const std::uint64_t hash = hash_block(payload.data());
+        auto& bucket = interned_[hash];
+        for (std::uint32_t candidate : bucket) {
+            if (std::memcmp(&data_[std::size_t(candidate) * volume], payload.data(), volume * sizeof(std::int16_t)) == 0)
+                return candidate;
+        }
+        const auto index = std::uint32_t(data_.size() / volume);
+        data_.insert(data_.end(), payload.begin(), payload.end());
+        bucket.push_back(index);
+        return index;
+    }
+    std::uint64_t hash_block(const std::int16_t* values) const {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(values);
+        std::uint64_t hash = 0xcbf29ce484222325ULL;
+        for (std::size_t i = 0; i < volume * sizeof(std::int16_t); ++i) hash = (hash ^ bytes[i]) * 0x100000001b3ULL;
+        return hash;
+    }
+    std::int16_t quantize(float value) const {
+        if (value == 0) return 0;
+        const double scaled = std::round(double(value) / band_ * 32767.0);
+        if (scaled >= 32767.0) return 32767;
+        if (scaled <= -32767.0) return -32767;
+        // A sample one quantization step inside the surface must not read back
+        // as air, so a rounded-to-zero magnitude keeps its sign.
+        if (scaled == 0) return value > 0 ? 1 : -1;
+        return std::int16_t(scaled);
+    }
+    float decode(std::int16_t value) const { return float(value) * float(band_ / 32767.0); }
+    std::size_t block(int x, int y, int z) const {
+        return (std::size_t(z) / side * blocks_ + std::size_t(y) / side) * blocks_ + std::size_t(x) / side;
+    }
+    static std::size_t local(int x, int y, int z) {
+        return (std::size_t(z % side) * side + y % side) * side + x % side;
+    }
+    int count_, blocks_;
+    double band_;
+    std::vector<std::uint32_t> tags_;
+    std::vector<std::int16_t> data_;
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> interned_;
+};
+
 using ChunkGrid = openvdb::Grid<openvdb::tree::Tree4<float, 3, 2, 2>::Type>;
 
 class Vdb final : public Storage {
@@ -309,7 +452,15 @@ std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector
     switch (method) {
         case Method::Mesh: return std::make_unique<Dense>(count, values, false);
         case Method::Grid: return std::make_unique<Dense>(count, values, morton);
+        // Tiny chunks (cells <= 8) keep the dense layout: one 512-voxel payload
+        // block is larger than the whole field they hold.
         case Method::Dag: return std::make_unique<HashDag>(count, values);
+        // Tiny chunks (cells <= 8) keep the dense layout: one 512-voxel payload
+        // block is larger than the whole field they hold.
+        case Method::Quant: {
+            if (count > 9) return std::make_unique<Quant>(count, values, spacing);
+            return std::make_unique<Dense>(count, values, false);
+        }
         case Method::Vdb: {
             static const bool initialized = [] { openvdb::initialize(); return true; }();
             (void)initialized;

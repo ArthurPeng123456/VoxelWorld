@@ -169,7 +169,7 @@ private:
 
 // The numeric order is serialized by --sweep-backend and the viewer, so new
 // backends are appended rather than inserted.
-enum class Method { Mesh, Grid, Dag, Vdb, Brick };
+enum class Method { Mesh, Grid, Dag, Vdb, Brick, Quant };
 const char* name(Method method);
 
 class Storage {

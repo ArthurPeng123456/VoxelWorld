@@ -35,6 +35,8 @@ GPU 测试包含 166 组数据，覆盖 df64 运算、毫米高度、地平线�
 | 2 | `--scheme grid` | 读取均匀体素块后生成 Marching Cubes 三角形 | 直接访问均匀体素块，可用 `--morton` 切换 4×4×4 块内 Morton 排布 |
 | 3 | `--scheme dag` | 读取 HashDAG 后生成 Marching Cubes 三角形 | 直接遍历块内 HashDAG，精确去重相同值及八叉子树 |
 | 4 | `--scheme vdb` | 读取 OpenVDB 后生成 Marching Cubes 三角形 | 通过 OpenVDB accessor 直接访问值。使用每块独立的 float 树，节点布局为 `Tree4<float, 3, 2, 2>` |
+| 5 | `--scheme brick` | 读取 8³ 砖块后生成 Marching Cubes 三角形 | 直接访问砖块；带内样本保持 float 原值，带外只保留符号并返回 ±band |
+| 6 | `--scheme quant` | 读取 8³ 砖块后生成 Marching Cubes 三角形 | 带内 int16 量化并按内容去重；带外只保留符号。量化步长 band/32767（1 m 步距下约 6×10⁻⁵ m），符号恒等，零面单元的八个角始终在带内 |
 
 场查询与刚体接触共用三线性场。RayCast 按 DDA 遍历单元并求第一个零点。ShapeCast 对平移的球、胶囊和定向盒做时间与空间细分，记录细分后仍不确定的结果。字段刚体碰撞通过自定义 Bullet dispatcher 算法生成持久接触，多点约束、刚体间碰撞和求解交给 Bullet。模拟使用 60 Hz 固定步长和独立施加给每个刚体的径向重力。
 

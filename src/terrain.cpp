@@ -235,6 +235,7 @@ const char* name(Method method) {
         case Method::Dag: return "dag";
         case Method::Vdb: return "vdb";
         case Method::Brick: return "brick";
+        case Method::Quant: return "quant";
     }
     return "unknown";
 }
