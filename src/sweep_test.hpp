@@ -42,10 +42,10 @@ struct SweepRunSettings {
     std::uint32_t lod0Cells{defaultLod0Cells};
     bool morton{};
     bool global{};
-    int invokers{2};
-    int shapesPerInvoker{21};
-    int frames{90};
-    int warmup{6};
+    int invokers{80};
+    int shapesPerInvoker{13};
+    int frames{1};
+    int warmup{0};
     int streamEvery{6};
 };
 

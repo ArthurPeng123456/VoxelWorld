@@ -112,23 +112,45 @@ void fillFrame(const std::vector<Vec>& anchors, const Planet& planet, double sca
     for (std::size_t i = 0; i < anchors.size(); ++i) {
         const Vec up = unit(anchors[i]);
         const auto axes = frameAt(up);
+        // "Forward" is the direction this invoker is walking: one metre further along
+        // its own great circle, flattened into the local tangent plane.
+        const Vec ahead = planet.surface(
+            planet.invokerOrbitDirection(int(i), frame + 1.0 / invokerMetersPerFrame, invokerMetersPerFrame));
+        const Vec travel = ahead - anchors[i];
+        const Vec tangent = travel - up * dot(travel, up);
+        const Vec forward = length(tangent) > 1e-6 ? unit(tangent) : axes[0];
+        const Vec ground = planet.surface(up);
         for (int k = 0; k < shapesPerInvoker; ++k) {
-            // Rotate through the three kinds; the up axis is tilted by up to ~0.2 rad
-            // in a random azimuth, and the size is scaled 0.7x..1.5x.
+            // Two sweep directions alternate: even k casts ahead along the path, odd k
+            // casts straight down towards the planet centre, so with the default two
+            // shapes every invoker issues exactly one of each.
+            const bool towardsCenter = (k % 2) != 0;
+            const Vec dir = towardsCenter ? up * -1 : forward;
+            // Capsule stays the shape that stresses support mapping; its axis follows
+            // the cast, tilted by up to ~0.2 rad in a random azimuth, and the size is
+            // scaled 0.7x..1.5x.
             const double azimuth = 6.283185307179586 * random();
             const double tilt = 0.45 * (random() - 0.5);
-            const Vec tilted = unit(up + (axes[0] * std::cos(azimuth) + axes[1] * std::sin(azimuth)) * tilt);
-            Shape shape = sampleShape(2, tilted);  // 1 sphere, 2 capsule, 3 box
+            const auto basis = frameAt(dir);
+            const Vec axis = unit(dir + (basis[0] * std::cos(azimuth) + basis[1] * std::sin(azimuth)) * tilt);
+            Shape shape = sampleShape(2, axis);  // 1 sphere, 2 capsule, 3 box
             shape.size = shape.size * (0.7 + 0.8 * random());
-            // Targets stay within ~100 m of the invoker, inside the local clipmap
-            // coverage, so neither backend turns the whole cast into a miss outside
-            // loaded terrain. The margins scale with the voxel step.
-            const Vec dir = unit(up * planetRadius + axes[0] * (100.0 * scale * (random() - 0.5))
-                                                  + axes[1] * (100.0 * scale * (random() - 0.5)));
-            const Vec surface = planet.surface(dir);
-            const double support = dot(abs(dir), shape.extents());
-            casts.push_back({shape, surface + dir * (support + 60.0 * scale),
-                                    surface - dir * (support + 45.0 * scale)});
+            // Support along the cast's own direction; every margin scales with the voxel
+            // step, so the same list still fits the local clipmap at 1 m, 0.5 m or
+            // 0.125 m spacing.
+            const double support = dot(abs(axis), shape.extents());
+            if (towardsCenter) {
+                // Starts well above the surface and ends buried, crossing the whole
+                // local terrain slab on the way in.
+                casts.push_back({shape, ground + up * (support + 60.0 * scale),
+                                        ground - up * (support + 45.0 * scale)});
+            } else {
+                // Rides one step above the ground under the invoker and reaches ~100 m
+                // out in front, so the sweep meets the terrain ahead of the invoker and
+                // does not start already embedded in it.
+                const Vec from = ground + up * (support + 1.0 * scale);
+                casts.push_back({shape, from, from + forward * (80.0 * scale)});
+            }
         }
     }
 }

@@ -40,6 +40,7 @@ struct Options {
     bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, help{}, capsuleStress{}, sweepTest{}, sweepStress{};
     bool collisionTest{}, collisionTrajectory{};
     bool invokersGiven{}, shapesGiven{};
+    bool terrainGiven{}, densityGiven{}, framesGiven{};
     double collisionSpacing{0};  // 0 = fit the spawn grid inside the loaded area
     double collisionSpeed{0.2};  // trajectory invoker orbit speed, meters per frame
     int sweepBackend{-1};  // -1 = all field backends; 0..3 = mesh/grid/dag/vdb only
@@ -54,7 +55,9 @@ void help() {
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
               << "  [--sweep-test] (sweep speed/mismatch/unresolved of each field backend vs mesh;\n"
               << "                    uses --invokers/--frames/--warmup/--stream-every/--voxel-density/--lod0-range,\n"
-              << "                    invokers orbit a great circle at 1.5 m/frame)\n"
+              << "                    invokers orbit a great circle at 1.5 m/frame;\n"
+              << "                    defaults: --terrain volcanic --voxel-density 0.5 --invokers 500\n"
+              << "                              --shapes-per-invoker 2 --frames 1)\n"
               << "  [--sweep-backend mesh|grid|dag|vdb|brick] (with --sweep-test: measure that backend alone)\n"
               << "  [--sweep-stress] (with --sweep-test: big tilted capsules over tilted/grazing/cross-chunk/\n"
               << "                    clear-miss/initial-overlap scenarios)\n"
@@ -110,8 +113,8 @@ Options options(int argc, char** argv) {
             else if (method == "brick" || method == "5") opts.methods = {Method::Brick};
             else throw std::invalid_argument("Invalid scheme: " + method);
         } else if (arg == "--seed") opts.seed = number();
-        else if (arg == "--terrain") opts.terrain = parseTerrainPreset(next());
-        else if (arg == "--frames") opts.frames = bounded(1, 100000);
+        else if (arg == "--terrain") { opts.terrain = parseTerrainPreset(next()); opts.terrainGiven = true; }
+        else if (arg == "--frames") { opts.frames = bounded(1, 100000); opts.framesGiven = true; }
         else if (arg == "--warmup") opts.warmup = bounded(0, 10000);
         else if (arg == "--invokers") { opts.invokers = parseInvokerCount(next()); opts.invokersGiven = true; }
         else if (arg == "--shapes-per-invoker") { opts.shapesPerInvoker = bounded(1, 1000); opts.shapesGiven = true; }
@@ -121,7 +124,7 @@ Options options(int argc, char** argv) {
         else if (arg == "--out") opts.output = next();
         else if (arg == "--morton") opts.morton = true;
         else if (arg == "--global") opts.global = true;
-        else if (arg == "--voxel-density" || arg == "--density") opts.voxelDensity = parseVoxelDensity(next());
+        else if (arg == "--voxel-density" || arg == "--density") { opts.voxelDensity = parseVoxelDensity(next()); opts.densityGiven = true; }
         else if (arg == "--lod0-range") opts.lod0Cells = parseLod0Cells(next());
         else if (arg == "--obj") opts.obj = true;
         else if (arg == "--self-test") opts.selfTest = true;
@@ -898,6 +901,7 @@ void sweepTest(const Options& opts, bool stress, int backend, const fs::path& ou
     settings.morton = opts.morton;
     settings.global = opts.global;
     settings.invokers = opts.invokers;
+    settings.shapesPerInvoker = opts.shapesPerInvoker;
     settings.frames = opts.frames;
     settings.warmup = opts.warmup;
     settings.streamEvery = opts.streamEvery;
@@ -1564,13 +1568,18 @@ int main(int argc, char** argv) {
     using namespace voxel;
     try {
         auto opts = options(argc, argv);
-        opts.sweepStress = true;
-        opts.sweepTest = true;
-        opts.frames = 1;
-        //opts.sweepBackend = 1;
-        opts.invokers = 80;
-        opts.voxelDensity = 0.5;
-        //opts.streamEvery = 100;
+        // Sweep-test defaults, selected only where the command line stayed silent:
+        //   --terrain volcanic --voxel-density 0.5 --invokers 500
+        //   --shapes-per-invoker 2 --frames 1
+        // so a bare --sweep-test / --sweep-stress reproduces the reference benchmark,
+        // while an explicit option still wins.
+        if (opts.sweepTest) {
+            if (!opts.terrainGiven) opts.terrain = TerrainPreset::Volcanic;
+            if (!opts.densityGiven) opts.voxelDensity = 0.5;
+            if (!opts.invokersGiven) opts.invokers = 500;
+            if (!opts.shapesGiven) opts.shapesPerInvoker = 2;
+            if (!opts.framesGiven) opts.frames = 1;
+        }
         if (opts.help) { help(); return 0; }
         if (opts.selfTest || opts.selfTestGlobal || opts.sweepTest || opts.collisionTest) {
             if (opts.selfTest) selfTest();

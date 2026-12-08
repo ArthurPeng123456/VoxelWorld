@@ -28,6 +28,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -1197,21 +1198,22 @@ private:
         // Mesh has no field reference, so the button always compares against one:
         // with Mesh selected the reference pair becomes Grid vs Mesh.
         const Method other = method == 0 ? Method::Grid : static_cast<Method>(method);
-        // The run mirrors the viewer's own settings: the same planet, voxel spacing
-        // and LOD0 range, the same invoker count the scene is currently streaming,
-        // and the invokers walk their replay path so every frame sweeps a new patch.
+        // Both buttons run the reference benchmark instead of mirroring the viewer's live
+        // settings, so the frontend and the command line measure the same thing:
+        //   voxel_world.exe --sweep-test --terrain volcanic --voxel-density 0.5
+        //                   --invokers 500 --shapes-per-invoker 2 --frames 1
+        // --sweep-stress only swaps in the capsule boundary scenarios; the numbers are
+        // the same. Only the LOD0 range, seed and Morton switch still follow the viewer.
         SweepRunSettings settings;
         settings.seed = opts_.seed;
-        settings.terrain = opts_.terrain;
-        settings.density = world_->voxelDensity();
+        settings.terrain = TerrainPreset::Volcanic;
+        settings.density = 0.5;
         settings.lod0Cells = lod0Cells_;
         settings.morton = opts_.morton;
-        settings.invokers = std::max(1, int(invokers_.size()));
-        // The capsule stress list issues five scenarios per invoker every frame, so
-        // it needs fewer frames than the random list; both stay small enough that the
-        // background job finishes while the viewer keeps rendering.
-        settings.frames = stress ? 12 : 24;
-        settings.warmup = 3;
+        settings.invokers = 10;
+        settings.shapesPerInvoker = 2;
+        settings.frames = 1;
+        settings.warmup = 6;  // CLI default; the listed options cover the rest
         // Six frames at 1.5 m/frame is 9 m, negligible against the LOD0 window, so the
         // job streams on the same cadence as the CLI instead of every frame.
         settings.streamEvery = 6;
@@ -1344,9 +1346,18 @@ private:
     // Every cast of the comparison goes to CSV, so the per-cast contact distance can
     // be inspected offline next to the drawn overlay.
     std::filesystem::path writeSweepReport(const SweepComparison& comparison) const {
-        const std::string prefix = comparison.placement == SweepPlacement::CapsuleStress ? "sweep-stress-" : "sweep-test-";
+        const bool stress = comparison.placement == SweepPlacement::CapsuleStress;
+        const std::string prefix = stress ? "sweep-stress-" : "sweep-test-";
+        // The stress report lands in the same directory the CLI benchmark writes to
+        // (--out results\sweep-volcanic-stress), so both runs can be diffed directly.
+        std::filesystem::path directory;
+        if (stress) {
+            directory = std::filesystem::path("results") / "sweep-volcanic-stress";
+            std::error_code ignored;
+            std::filesystem::create_directories(directory, ignored);
+        }
         const std::filesystem::path path =
-            std::filesystem::path(prefix + std::string(name(comparison.other)) + ".csv");
+            directory / (prefix + std::string(name(comparison.other)) + ".csv");
         std::ofstream file(path, std::ios::trunc);
         if (!file) return {};
         writeSweepCsv(comparison, file);
@@ -1401,11 +1412,12 @@ private:
         }
         if (!sweepComparison_) {
             out << L"No sweep comparison yet.\r\n"
-                << L"G: sweep test (random spheres/capsules/boxes vs mesh)\r\n"
+                << L"G: sweep test (capsules ahead + towards the centre vs mesh)\r\n"
                 << L"S: sweep stress (big tilted capsules, five boundary scenarios)\r\n"
+                << L"Both use fixed defaults: volcanic, 0.5 m voxels, 500 invokers, 2 shapes, 1 frame\r\n"
                 << L"1-4: switch backend and revalidate\r\n"
                 << L"Left/Right: step through casts (contact gap descending, then unpaired)\r\n"
-                << L"Each run also writes a per-cast CSV (sweep-test-*.csv / sweep-stress-*.csv).";
+                << L"Each run also writes a per-cast CSV (sweep-test-*.csv / results\\sweep-volcanic-stress\\sweep-stress-*.csv).";
             return;
         }
         static constexpr const wchar_t* shapeNames[] = {L"sphere", L"capsule", L"box"};
