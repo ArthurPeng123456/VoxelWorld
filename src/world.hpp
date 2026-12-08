@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <future>
+#include <mutex>
 #include <set>
 
 namespace voxel {
@@ -87,6 +88,11 @@ public:
     TerrainMemory terrainMemory() const;
     std::size_t meshBytes() const;
     const std::vector<ClipmapWindow>& clipmapWindows() const { return publishedWindows_; }
+    // Stage 1: the field content (not the layout) changed inside box. Every
+    // leaf touching it is rebuilt from scratch on the next update, without
+    // reusing the previous chunk's samples or its uniform-certification proof.
+    void invalidate(const Box& box);
+    std::size_t pendingInvalidations() const;
 
     Chunks chunks;
     Physics physics;
@@ -102,6 +108,7 @@ private:
         Clock::time_point start;
         WorldStats stats;
         std::vector<Key> build, remove;
+        std::set<Key> forced;   // content edits: never reuse the previous chunk
         Chunks staged;
         std::map<Key, Physics::Terrain> colliders;
         StreamingState streaming;
@@ -135,6 +142,8 @@ private:
     TerrainPreparation prepareTerrain_;
     Chunks retiredChunks_;
     std::vector<Physics::Terrain> retiredColliders_;
+    mutable std::mutex invalidationMutex_;
+    std::set<Key> invalidation_;
     std::optional<Batch> ready_;
     std::future<Batch> building_;
 };

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -132,9 +133,58 @@ bool intersectsPlanetShell(Key key, TerrainElevationRange range = elevationRange
 
 struct PlanetSurfaceSample { double elevation; Vec normal; double craterMaterial; };
 
+// ---------------------------------------------------------------- Stage 1 edits
+// Analytic CSG brushes layered over the radial base field. Every sampler that
+// asks Planet::sdf sees the same modified surface, so chunk builds, boundary
+// interpolation, uniform certification and collision cannot disagree about
+// where the ground is. Brushes are stored as an immutable snapshot that the
+// sampler reads with one atomic load, which keeps worker builds race-free
+// while the main thread keeps editing.
+enum class EditOp { Carve, Fill };
+
+struct EditBrush {
+    EditOp op{EditOp::Carve};
+    Vec a, b;          // capsule endpoints; a == b is a sphere
+    double radius{};
+    static EditBrush sphere(Vec center, double radius, EditOp op = EditOp::Carve);
+    static EditBrush capsule(Vec a, Vec b, double radius, EditOp op = EditOp::Carve);
+    double halfLength() const { return length(b - a) * 0.5; }
+    double extent() const { return radius + halfLength(); }
+    Box bounds() const;
+    double distance(Vec p) const;  // negative inside the primitive
+};
+
+class EditField {
+public:
+    EditField() = default;
+    explicit EditField(std::vector<EditBrush> brushes);
+    bool empty() const { return brushes_.empty(); }
+    std::size_t size() const { return brushes_.size(); }
+    double extent() const { return extent_; }
+    const Box& bounds() const { return bounds_; }
+    const std::vector<EditBrush>& brushes() const { return brushes_; }
+    bool touches(const Box& box) const;
+    // CSG-combine every brush that can reach p into the base radial distance.
+    float apply(Vec p, float base) const;
+private:
+    std::size_t cellOf(Vec p) const;
+    std::vector<EditBrush> brushes_;
+    // Brush ids bucketed by a uniform cell grid: a sample only tests the
+    // brushes whose own bounds contain it.
+    std::vector<std::uint32_t> offsets_, indices_, wide_;
+    Vec origin_{};
+    double cell_{1};
+    std::array<int, 3> size_{{1, 1, 1}};
+    double extent_{};
+    Box bounds_{};
+};
+
 class Planet {
 public:
     explicit Planet(std::uint64_t seed, TerrainPreset preset = TerrainPreset::Classic);
+    // Moves the procedural field and starts with an empty brush history; see the
+    // definition for why the implicit assignment is unavailable.
+    Planet& operator=(Planet&& other) noexcept;
     TerrainPreset preset() const { return preset_; }
     TerrainElevationRange elevationRange() const { return voxel::elevationRange(preset_); }
     double elevation(Vec direction) const;
@@ -148,7 +198,25 @@ public:
     // so the position keeps moving forward in one direction like a body gliding on
     // an orbit ring rather than swinging back and forth.
     Vec invokerOrbitDirection(int index, double frame, double metersPerFrame) const;
+    // ---- Stage 1 edit layer ----
+    // The current brush snapshot, or nullptr when the planet is unedited.
+    const EditField* edits() const { return edit_.load(std::memory_order_acquire); }
+    std::size_t editCount() const { const auto* field = edits(); return field ? field->size() : 0; }
+    double editExtent() const { const auto* field = edits(); return field ? field->extent() : 0; }
+    void applyBrush(const EditBrush& brush);
+    void carve(Vec center, double radius) { applyBrush(EditBrush::sphere(center, radius, EditOp::Carve)); }
+    void fill(Vec center, double radius) { applyBrush(EditBrush::sphere(center, radius, EditOp::Fill)); }
+    void carveCapsule(Vec a, Vec b, double radius) { applyBrush(EditBrush::capsule(a, b, radius, EditOp::Carve)); }
+    void fillCapsule(Vec a, Vec b, double radius) { applyBrush(EditBrush::capsule(a, b, radius, EditOp::Fill)); }
+    bool undoEdit();
+    bool redoEdit();
+    void clearEdits();
+    // Increments whenever the published brush list changes; caches keyed by it
+    // must not be reused across an edit.
+    std::uint64_t editGeneration() const { return editGeneration_.load(std::memory_order_acquire); }
 private:
+    void publishEditStack();
+    void commitEdit(std::vector<EditBrush> brushes);
     struct Crater { Vec axis; double width, depth, rim; };
     struct Impact { Vec axis, along; double width, depth, rim, peak; };
     template<bool withGradient> double sampleElevation(Vec direction, Vec& gradient) const;
@@ -164,6 +232,13 @@ private:
     std::vector<float> noise_;
     std::uint32_t craterSeed_{};
     std::uint64_t geologyGeneration_{};
+    // Immutable snapshots. editStack_ is the undo history; editRetired_ only
+    // keeps snapshots that were dropped from it alive for in-flight builds.
+    mutable std::atomic<const EditField*> edit_{nullptr};
+    mutable std::vector<std::shared_ptr<const EditField>> editStack_{nullptr};
+    mutable std::vector<std::shared_ptr<const EditField>> editRetired_;
+    mutable std::size_t editCursor_{1};
+    mutable std::atomic<std::uint64_t> editGeneration_{0};
 };
 
 

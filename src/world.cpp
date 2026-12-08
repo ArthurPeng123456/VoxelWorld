@@ -429,10 +429,18 @@ World::Batch World::planUpdate(const std::vector<Vec>& sources, bool global, int
     const auto& layout = clipmap_.layout();
     const auto& published = chunks;
     batch.stats.changedOwners = changed.size();
-    auto dirty = changed;
+    {
+        std::lock_guard<std::mutex> lock(invalidationMutex_);
+        batch.forced = invalidation_;
+    }
+    // A forced rebuild is a content change, not a layout change: the same leaf
+    // must be rebuilt and its neighbours re-stitched, exactly like a moved chunk.
+    std::set<Key> seeds = changed;
+    for (const Key key : batch.forced) if (layout.find(key) != layout.end()) seeds.insert(key);
+    auto dirty = seeds;
     if (recoverPlan_) for (const auto& entry : published) dirty.insert(entry.first);
     std::set<Key> neighborProbes;
-    if (!published.empty()) for (const Key key : changed) {
+    if (!published.empty()) for (const Key key : seeds) {
         if (global) {
             if (!key.level && key.densityShift == densityShift) {
                 // Every leaf touching a base chunk owns one of these sectors.
@@ -454,7 +462,8 @@ World::Batch World::planUpdate(const std::vector<Vec>& sources, bool global, int
         const auto desired = layout.find(key);
         const auto previous = published.find(key);
         if (desired != layout.end()) {
-            if (previous != published.end() && previous->second->lod == desired->second &&
+            const bool forced = batch.forced.count(key) != 0;
+            if (!forced && previous != published.end() && previous->second->lod == desired->second &&
                 (!intersectsPlanetShell(key, planet_.elevationRange()) ||
                  previous->second->neighborhood == neighborhood(layout, key))) continue;
             batch.build.push_back(key);
@@ -480,8 +489,11 @@ void World::build(Batch& batch, const Layout& layout) {
             for (auto i = range.begin(); i != range.end(); ++i) {
                 const auto key = batch.build[i];
                 const auto previous = chunks.find(key);
+                // An edited chunk must not inherit samples or the uniform proof
+                // of the geometry it is about to replace.
+                const bool forced = batch.forced.count(key) != 0;
                 built[i].chunk = buildChunk(planet_, layout, key, method_, morton_, built[i].stats,
-                                            previous == chunks.end() ? nullptr : previous->second.get(), samplingEpoch);
+                                            forced || previous == chunks.end() ? nullptr : previous->second.get(), samplingEpoch);
                 built[i].chunk->indexMesh();
                 built[i].collider = Physics::prepareTerrain(*built[i].chunk, method_);
             }
@@ -503,8 +515,25 @@ void World::build(Batch& batch, const Layout& layout) {
     }
 }
 
+void World::invalidate(const Box& box) {
+    const auto& layout = clipmap_.layout();
+    if (layout.empty()) return;
+    std::lock_guard<std::mutex> lock(invalidationMutex_);
+    // A hair of expansion keeps a leaf that merely touches the brush bounds.
+    for (const Key key : intersectingLeaves(layout, box.expanded(splat(1e-3)))) invalidation_.insert(key);
+}
+
+std::size_t World::pendingInvalidations() const {
+    std::lock_guard<std::mutex> lock(invalidationMutex_);
+    return invalidation_.size();
+}
+
 WorldStats World::publish(Batch batch) {
     const auto activation = Clock::now();
+    if (!batch.forced.empty()) {
+        std::lock_guard<std::mutex> lock(invalidationMutex_);
+        for (const Key key : batch.forced) invalidation_.erase(key);
+    }
     if (!batch.remove.empty() || !batch.staged.empty()) ++terrainRevision_;
     for (const Key key : batch.remove) {
         const auto old = chunks.find(key);

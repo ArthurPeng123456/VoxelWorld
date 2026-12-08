@@ -92,6 +92,29 @@ TerrainPreset parseTerrainPreset(std::string_view value) {
     throw std::invalid_argument("Choose classic, mars or volcanic for --terrain");
 }
 
+// The brush snapshot is held in a std::atomic, which deletes the implicit
+// assignment. Preset switching replaces the whole planet anyway, and the brush
+// history belongs to the planet being thrown away, so the target starts clean.
+Planet& Planet::operator=(Planet&& other) noexcept {
+    if (this == &other) return *this;
+    preset_ = other.preset_;
+    craters_ = std::move(other.craters_);
+    craterOctants_ = std::move(other.craterOctants_);
+    phase_ = other.phase_;
+    impacts_ = std::move(other.impacts_);
+    impactOffsets_ = std::move(other.impactOffsets_);
+    impactIndices_ = std::move(other.impactIndices_);
+    noise_ = std::move(other.noise_);
+    craterSeed_ = other.craterSeed_;
+    geologyGeneration_ = other.geologyGeneration_;
+    edit_.store(nullptr, std::memory_order_release);
+    editStack_.assign(1, nullptr);
+    editRetired_.clear();
+    editCursor_ = 1;
+    editGeneration_.store(0, std::memory_order_release);
+    return *this;
+}
+
 Planet::Planet(std::uint64_t seed, TerrainPreset preset) : preset_(preset) {
     if (preset_ != TerrainPreset::Classic) {
         buildGeology(seed);
@@ -192,10 +215,15 @@ float Planet::sdf(Vec p) const {
     const double r = length(p);
     // Coarse planetary cells need actual radial distances: clamping them to a
     // 2400m band would move roots toward cell midpoints hundreds of km away.
-    return float(r - planetRadius - elevation(unit(p)));
+    const float base = float(r - planetRadius - elevation(unit(p)));
+    const auto* field = edit_.load(std::memory_order_acquire);
+    return field ? field->apply(p, base) : base;
 }
 
 bool Planet::mayContainSurface(Box box) const {
+    // A brush can put a surface anywhere inside its own bounds, even deep in
+    // solid rock or high above the base shell.
+    if (const auto* field = edits(); field && field->touches(box)) return true;
     const Vec center = box.center();
     const double radius = length(box.hi - center), minimumRadius = length(center) - radius;
     if (minimumRadius <= 0) return true;
@@ -688,7 +716,10 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     const int cells = chunkCells(key, lod);
     const int count = cells + 1;
     const auto box = bounds(key);
-    const bool shell = intersectsPlanetShell(key, planet.elevationRange());
+    // A brush that reaches into this key owns surface regardless of the base
+    // shell: a fill can float above the range and a carve can open rock below it.
+    const auto* editField = planet.edits();
+    const bool shell = intersectsPlanetShell(key, planet.elevationRange()) || (editField && editField->touches(box));
     auto chunk = std::make_unique<Chunk>(Chunk{key, lod, cells, box, (box.hi.x - box.lo.x) / cells,
                                                shell ? neighborhood(layout, key) : std::array<int, 27>{}, {}, {}, {}, {}});
     auto start = Clock::now();

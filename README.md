@@ -660,8 +660,39 @@ cmake --build build --parallel
 
 Windows 下把上面的 `./build/voxel_world` 换成 `build-windows-native\dist\voxel_world.exe`（Release）或 `build-windows-native\dist-debug\voxel_world.exe`（Debug），参数名不变；直接用 CMake 构建时则是 `out\build\x64-Release\voxel_world.exe`。
 
+## 实时地表编辑（Stage 1）
+
+地形几何只有 `Planet::sdf` 一个入口：块内采样、边界缝合、chunk 中心符号、`mayContainSurface` 剪枝、Bullet 形状都从这里取值。所以编辑层不新增第二条数据通路，而是在 `sdf` 末尾把笔刷以硬 CSG 合成到径向解析场上。一次编辑不会让渲染、碰撞和 sweep 出现三套不同的地表。
+
+```cpp
+voxel::Planet planet(seed, TerrainPreset::Mars);
+planet.carve(center, 30.0);          // 半球挖除
+planet.fill(center, 30.0);           // 半球填充
+planet.carveCapsule(a, b, 4.0);      // 沿轴挖通道
+planet.undoEdit(); planet.redoEdit(); planet.clearEdits();
+```
+
+合成是 `Carve → max(value, -d)`、`Fill → min(value, d)`，`d` 为笔刷距离场，因此结果仍是 1-Lipschitz，`certifyUniform` 依赖的梯度上界（12 m/m）继续成立。
+
+撤销历史是一串不可变快照。`Planet` 持有 `std::atomic<const EditField*> edit_`，写者先把新快照 `push` 进 `editStack_`，再用 release 语义 `store`；工作线程的 `sdf` 只做一次 acquire load，因此没有锁也没有中间态，一次采样内看到的永远是同一个笔刷集合。被丢弃的快照由 `editRetired_` 保活，避免正在进行的构建读到已释放对象。撤销/重做因此只是一个游标，和 HashDAG 只存根索引的做法同源。
+
+`EditField` 用均匀网格给笔刷分桶（边长 `max(extent, 16 m)`，CSR 布局），单次采样只测与它同格子的笔刷；超过 4096 格的超宽笔刷进独立列表。没有笔刷时 `edits()` 返回 `nullptr`，采样路径直接退化为原来的解析场，无编辑的场景不受影响。
+
+只有被笔刷扫到的叶子会被重建：`World::invalidate(box)` 把相交叶子塞进 `invalidation_`，下一帧 `planUpdate` 把它们并入 `forced`，`forced` 的键跳过"LOD 与邻域都没变就复用"的早退，并禁止继承旧样本与旧的 `certifiedDistance` 证明。同一批 `seeds` 会顺带重缝邻居边界，所以编辑后不会留下细/粗缝。
+
+采样契约与"深部逐位不变"不同：CSG 减法会用"到新洞壁的距离"替换深部固体距离（`max(-40, -10) = -10`），这更紧但不是原值。因此自检断言的是**空气侧逐位不变**、**固体侧符号不变且绝对值不增大**。`--self-test` 的 `verifyEditLayer` 覆盖：无编辑时无快照、挖 30 m 后中心为空气、空气侧逐位一致、undo 精确还原、redo 精确重放、redo 到顶后返回 false、capsule 沿轴挖通、编辑后 `pendingInvalidations()` 非零、重建叶子数远小于总叶子数、重建块内部采样与解析场误差为 0。
+
+查看器第二行工具栏有 `Dig [X]`、`Fill [Ctrl+X]`、`Undo [Ctrl+Z]`、`Redo [Ctrl+Y]` 四个按钮，和同名快捷键等价：
+
+- `Dig` 在准星命中处挖半径 `max(6 m, 4×地表笔刷半径)` 的球
+- `Fill` 在同一位置填球
+- `Undo` / `Redo` 每次只重建被该笔刷扫到的叶子
+- 命中点距离相机超过 4 km 时不做修改，状态栏会提示先按 `Orbit [F]` 或 `Free [C]` 靠近地表（轨道视角下 6 m 的球不足一个像素）
+
+编辑请求在 `World` 空闲时才提交（`updatePending()` 为真则忽略），避免一次构建读到两代快照。
+
 ## 原型边界
 
-此项目输出渲染网格文件，并通过独立 CLI 测量地形碰撞。混合 LOD 使用边界 SDF 插值，并把细网格边界折线贴到无歧义的粗网格轮廓上。交错符号的鞍形面仍可能有缝隙。碰撞覆盖以当前驻留的块为准，超出加载范围的查询结果只能解释为当前数据的结果。ShapeCast 固定朝向，时间和空间细分有预算，返回 `Unresolved` 时应把该次计为未判定。刚体使用离散接触，速度过高或特征小于采样间距时可能穿透。CCD、编辑挖掘和原生 UE 集成超出本次基准范围。
+此项目输出渲染网格文件，并通过独立 CLI 测量地形碰撞。混合 LOD 使用边界 SDF 插值，并把细网格边界折线贴到无歧义的粗网格轮廓上。交错符号的鞍形面仍可能有缝隙。碰撞覆盖以当前驻留的块为准，超出加载范围的查询结果只能解释为当前数据的结果。ShapeCast 固定朝向，时间和空间细分有预算，返回 `Unresolved` 时应把该次计为未判定。刚体使用离散接触，速度过高或特征小于采样间距时可能穿透。CCD 和原生 UE 集成超出本次基准范围。地表编辑目前是解析式 CSG + 增量重建（Stage 1）：笔刷本身仍是解析场，体素表还不是权威数据，因此编辑结果不落盘、也不能脱离 `Planet` 单独重放；真体素权威与全局页池（Stage 3）、GPU 侧编辑（Stage 4）尚未实现。
 
 Marching Cubes 查表数据来自 VTK 9.3.1，许可见 [VTK-Copyright.txt](third_party/VTK-Copyright.txt)。

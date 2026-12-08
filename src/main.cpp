@@ -1024,6 +1024,103 @@ void verifyQuantStorage() {
           "quant storage keeps surface cells inside one quantization step");
 }
 
+// Stage 1: the analytic edit layer has to change the surface only inside a
+// brush, survive undo/redo bit for bit, and let World rebuild just the leaves
+// the brush touches without inheriting their old samples.
+void verifyEditLayer() {
+    std::cout << "Testing edit layer" << std::endl;
+    Planet planet(42);
+    const Vec up = unit(invokerPositions(planet, 1, 0).front());
+    const Vec surface = planet.surface(up);
+    check(!planet.edits() && planet.editCount() == 0 && planet.editExtent() == 0,
+          "an unedited planet has no brush snapshot");
+
+    std::array<Vec, 5> probes{};
+    for (int i = 0; i < 5; ++i) probes[i] = surface + up * (double(i - 2) * 20.0);
+    std::array<float, 5> before{};
+    for (int i = 0; i < 5; ++i) before[i] = planet.sdf(probes[i]);
+    check(std::abs(before[2]) < 1e-3f && before[3] > 19 && before[1] < -19,
+          "the base field is a signed distance around the sampled surface point");
+
+    planet.carve(probes[2], 30.0);
+    check(planet.edits() && planet.editCount() == 1 && planet.editExtent() == 30.0,
+          "carving publishes one immutable brush snapshot");
+    check(planet.sdf(probes[2]) > 29.0f, "a carve turns its own centre into air");
+    // Air-side samples are untouched bit for bit. On the solid side CSG clipping
+    // legitimately replaces a deep distance with the distance to the new cavity
+    // wall, so only the sign and the conservative magnitude are required.
+    check(planet.sdf(probes[4]) == before[4], "air above the brush keeps its base distance bit for bit");
+    check(planet.sdf(probes[0]) < 0 && planet.sdf(probes[0]) >= before[0],
+          "solid below the brush keeps its sign and never claims more depth than the cavity allows");
+
+    const float carved = planet.sdf(probes[2]);
+    check(planet.undoEdit() && !planet.edits() && planet.sdf(probes[2]) == before[2],
+          "undo restores the unedited field exactly");
+    check(planet.redoEdit() && planet.sdf(probes[2]) == carved, "redo restores the carved field exactly");
+    check(!planet.redoEdit() && planet.sdf(probes[2]) == carved, "redo stops at the newest snapshot");
+
+    const Vec along = unit(cross(up, Vec{0, 0, 1}));
+    const float far = planet.sdf(probes[2] + along * 100.0);
+    planet.clearEdits();
+    check(!planet.edits() && planet.editCount() == 0, "clearing edits drops the whole stack");
+    planet.fill(probes[2] + up * 10.0, 25.0);
+    check(planet.sdf(probes[2] + up * 10.0) < -24.0f && planet.sdf(probes[2] + up * 45.0) > 0,
+          "a fill makes solid material above the surface without stretching to the far side");
+    planet.clearEdits();
+    planet.carveCapsule(probes[2] - along * 60.0, probes[2] + along * 60.0, 12.0);
+    check(planet.sdf(probes[2]) > 11.5f && planet.sdf(probes[2] + along * 100.0) == far,
+          "a capsule brush carves along its axis and leaves the far side alone");
+    planet.clearEdits();
+
+    {
+        Planet edited(42);
+        const auto invokers = invokerPositions(edited, 1, 0);
+        const Vec u = unit(invokers.front());
+        const Vec ground = edited.surface(u);
+        World world(edited, Method::Grid, false);
+        world.setLod0Cells(64);
+        const auto first = world.update(invokers, false, ground + u * 40.0);
+        check(first.build.built > 0 && !world.chunks.empty(), "the edit test publishes a local clipmap");
+
+        Key target{};
+        bool found = false;
+        for (const auto& entry : world.chunks) {
+            if (bounds(entry.first).contains(ground)) { target = entry.first; found = true; break; }
+        }
+        check(found, "the ground point belongs to a published leaf");
+        std::map<Key, const Chunk*> published;
+        for (const auto& entry : world.chunks) published.emplace(entry.first, entry.second.get());
+
+        edited.carve(ground, 24.0);
+        world.invalidate(EditBrush::sphere(ground, 24.0).bounds());
+        check(world.pendingInvalidations() > 0, "the brush invalidates at least one leaf");
+        const auto second = world.update(invokers, false, ground + u * 40.0);
+        check(second.build.built > 0 && world.chunks.count(target), "the edited leaf is rebuilt");
+        check(second.build.built < first.build.built && second.build.built <= 12,
+              "an edit rebuilds a handful of leaves, not the whole clipmap");
+        std::size_t surviving = 0;
+        for (const auto& entry : published) {
+            const auto now = world.chunks.find(entry.first);
+            if (now != world.chunks.end() && now->second.get() == entry.second) ++surviving;
+        }
+        check(surviving > 0, "leaves outside the brush survive the edit as the same objects");
+        check(world.pendingInvalidations() == 0, "the rebuild consumes its invalidation");
+
+        const auto& chunk = *world.chunks.at(target);
+        double worst = 0;
+        for (int z = 1; z < chunk.cells; z += 4) for (int y = 1; y < chunk.cells; y += 4)
+            for (int x = 1; x < chunk.cells; x += 4) {
+                const Vec p = chunk.box.lo + Vec{double(x), double(y), double(z)} * chunk.spacing;
+                worst = std::max(worst, std::abs(double(chunk.field->get(x, y, z)) - double(edited.sdf(p))));
+            }
+        check(worst < 1e-3, "the rebuilt chunk matches the edited analytic field");
+        check(edited.sdf(ground) > 23.0f && !chunk.meshEmpty() && chunk.surfaceBounds.has_value(),
+              "the carved leaf keeps the mesh of its new, open surface");
+        std::cout << "edit layer: " << world.pendingInvalidations() << " pending, rebuilt " << second.build.built
+                  << " leaves, worst sample error " << worst << " m\n";
+    }
+}
+
 // Brick has to feed Bullet the same geometry as the dense grid: same triangle
 // count, same analytic TOIs, real manifolds under resting bodies and a stable
 // stack. This is the narrow-phase path (FieldShape + Newton projection), which
@@ -1116,6 +1213,7 @@ void collisionTest(const Options& opts, int backend, bool trajectory, const fs::
 void selfTest() {
     verifyBrickStorage();
     verifyQuantStorage();
+    verifyEditLayer();
     verifyBrickCollision();
     // The viewer's Drop command (nine bodies on a golden-angle spiral around one
     // invoker) lives in collision_test.cpp now; it throws on a mismatch.
@@ -1614,8 +1712,14 @@ void selfTest() {
 }  // namespace
 }  // namespace voxel
 
+namespace voxel {
+// Defined in crash_trace.cpp; reports an unhandled access violation as file:line.
+void installCrashTrace();
+}  // namespace voxel
+
 int main(int argc, char** argv) {
     using namespace voxel;
+    installCrashTrace();
     try {
         auto opts = options(argc, argv);
         // Sweep-test defaults, selected only where the command line stayed silent:

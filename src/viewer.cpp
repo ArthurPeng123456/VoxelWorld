@@ -63,17 +63,21 @@ Key terrainPage(Key chunk) {
 }
 
 enum Command { Mesh = 1, Grid, Dag, Vdb, Brick, Quant, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds,
-               RangeSettings, GraphicsSettings, InvokerOptions, SweepTest, SweepStress, Density = 100, CameraTarget, TerrainStyle };
+               RangeSettings, GraphicsSettings, InvokerOptions, SweepTest, SweepStress, BrushDig, BrushFill,
+               BrushUndo, BrushRedo,
+               Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
-constexpr std::array<ToolbarButton, SweepStress> toolbarButtons{{
+constexpr std::array<ToolbarButton, BrushRedo> toolbarButtons{{
     {L"1  Mesh BVH", 100}, {L"2  VoxelField", 100}, {L"3  HashDAG", 100}, {L"4  OpenVDB", 100}, {L"5  Brick Field", 108},
     {L"6  Quant Field", 108},
     {L"Surface [F]", 104}, {L"LOD [L]", 72}, {L"Pause", 68}, {L"Drop [B]", 76}, {L"Reset", 56},
     {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Shadows [J]", 108},
     {L"Clouds [V]", 100},
     {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144},
-    {L"Sweep test [G]", 118}, {L"Sweep stress [S]", 124}
+    {L"Sweep test [G]", 118}, {L"Sweep stress [S]", 124},
+    {L"Dig [X]", 88}, {L"Fill [Ctrl+X]", 112},
+    {L"Undo [Ctrl+Z]", 124}, {L"Redo [Ctrl+Y]", 124}
 }};
 
 struct Options {
@@ -2881,6 +2885,14 @@ private:
             startSweepTest(false);
         } else if (command == SweepStress) {
             startSweepTest(true);
+        } else if (command == BrushDig) {
+            editTerrain(true);
+        } else if (command == BrushFill) {
+            editTerrain(false);
+        } else if (command == BrushUndo) {
+            stepTerrainEdit(false);
+        } else if (command == BrushRedo) {
+            stepTerrainEdit(true);
         } else if (command == Density) {
             const auto selected = SendMessageW(combo(Density), CB_GETCURSEL, 0, 0);
             if (selected >= 0 && selected < LRESULT(voxelDensities.size())) {
@@ -2975,6 +2987,56 @@ private:
         SetFocus(viewport_);
     }
 
+    // Stage 1 terrain brushes. The edit is analytic (a sphere unioned into or
+    // subtracted from the radial field), so the chunk build, the boundary
+    // stitching, the collision shapes and the sweep queries all agree on the new
+    // surface. Only the leaves the brush touches are rebuilt.
+    void editTerrain(bool carve) {
+        if (!world_) return;
+        if (world_->updatePending()) {
+            editHint_ = L"Terrain update in flight - try the brush again in a moment";
+            updateFooter();
+            return;
+        }
+        const auto view = camera();
+        const auto hit = meshRay(world_->chunks, view.eye, view.eye + view.forward * 100000.0);
+        if (hit.state != Hit::State::Contact) {
+            editHint_ = L"Brush needs the crosshair on terrain - aim at the surface, drop a body [B] if needed";
+            updateFooter();
+            return;
+        }
+        // A 6 m brush carved from orbit is sub-pixel; require a near hit so a
+        // click always produces a visible change.
+        if (length(hit.position - view.eye) > 4000.0) {
+            editHint_ = L"Brush needs a hit within 4 km - switch to Orbit [F] or Free [C] and fly closer";
+            updateFooter();
+            return;
+        }
+        editHint_.clear();
+        const Vec local = hit.position - view.planetCenter;
+        const double radius = std::max(6.0, 4.0 * opts_.render.surfaceBrushRadius);
+        if (carve) planet_.carve(local, radius); else planet_.fill(local, radius);
+        const Box box{local - splat(radius), local + splat(radius)};
+        editBounds_.push_back(box);
+        redoBounds_.clear();  // a fresh edit replaces whatever redo still held
+        world_->invalidate(box);
+        requestTerrainUpdate(view.eye);
+        updateFooter();
+    }
+
+    void stepTerrainEdit(bool redo) {
+        if (!world_ || world_->updatePending()) return;
+        if (redo ? !planet_.redoEdit() : !planet_.undoEdit()) return;
+        std::vector<Box>& from = redo ? redoBounds_ : editBounds_;
+        std::vector<Box>& to = redo ? editBounds_ : redoBounds_;
+        if (from.empty()) return;
+        to.push_back(from.back());
+        from.pop_back();
+        world_->invalidate(to.back());
+        requestTerrainUpdate(camera().eye);
+        updateFooter();
+    }
+
     bool key(WPARAM code, bool first) {
         if (code == VK_ESCAPE) {
             if (first) {
@@ -3008,6 +3070,12 @@ private:
             }
             renderer_->setMaterialEdits(paint);updateFooter();
         }
+        else if (code == 'X') {
+            if (GetKeyState(VK_CONTROL) & 0x8000) editTerrain(false);
+            else editTerrain(true);
+        }
+        else if (code == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000)) stepTerrainEdit(false);
+        else if (code == 'Y' && (GetKeyState(VK_CONTROL) & 0x8000)) stepTerrainEdit(true);
         else if (code == 'H') action(Atmosphere);
         else if (code == 'V') action(Clouds);
         else if (code == 'J') action(Shadows);
@@ -3176,6 +3244,8 @@ private:
              << std::fixed << std::setprecision(1) << streamMs_ << L" ms LOD update (" << streamBuilt_ << L" built)";
         if (fps_ > 0) info << L"   |   " << std::setprecision(0) << fps_ << L" FPS";
         if (paused_) info << L"   |   Paused";
+        if (planet_.editCount()) info << L"   |   Terrain edits " << planet_.editCount();
+        if (!editHint_.empty()) info << L"   |   " << editHint_;
         if (renderer_->isWarp()) info << L"   |   WARP";
         status_ = info.str();
         const double spacing = chunkSize / fineCells * world_->voxelDensity();
@@ -3246,6 +3316,11 @@ private:
         else if (sweepComparison_)
             overview << L"\r\nSweep: " << methodLabels[int(sweepComparison_->other)] << L" vs mesh, "
                      << int(sweepComparison_->casts.size()) << L" casts (see the Sweep page)";
+        // Brush feedback has to live on the Overview page: status_ only reaches
+        // the profile CSV, not this panel.
+        if (const std::size_t edits = planet_.editCount())
+            overview << L"\r\nTerrain edits " << edits << L" (analytic CSG, Dig [X] / Fill [Ctrl+X])";
+        if (!editHint_.empty()) overview << L"\r\n" << editHint_;
         footerPages_[FooterOverview] = overview.str();
 
         std::wostringstream lodInfo;
@@ -3538,6 +3613,9 @@ private:
 
     Options opts_;
     std::array<std::vector<SurfaceMaterialEdit>,3> materialPaint_;
+    // Brush boxes of the applied edits, mirrored so undo/redo know what to rebuild.
+    std::vector<Box> editBounds_, redoBounds_;
+    std::wstring editHint_;
     struct CameraTerrainCache {Vec eye{},direction{};double analyticRadius{},radius{};std::uint64_t revision{};InvokerGround support;bool valid{};};
     CameraTerrainCache cameraTerrain_;
     std::uint64_t cameraTerrainRevision_{};
