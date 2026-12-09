@@ -112,6 +112,9 @@ Planet& Planet::operator=(Planet&& other) noexcept {
     editRetired_.clear();
     editCursor_ = 1;
     editGeneration_.store(0, std::memory_order_release);
+    // The page file belongs to the planet being replaced; the new preset starts
+    // with an empty volume.
+    volume_.reset();
     return *this;
 }
 
@@ -222,8 +225,10 @@ float Planet::sdf(Vec p) const {
 
 bool Planet::mayContainSurface(Box box) const {
     // A brush can put a surface anywhere inside its own bounds, even deep in
-    // solid rock or high above the base shell.
+    // solid rock or high above the base shell. The same holds for a page file
+    // that outlived the brush stack: it is the authority for its own region.
     if (const auto* field = edits(); field && field->touches(box)) return true;
+    if (volume_ && volume_->touches(box)) return true;
     const Vec center = box.center();
     const double radius = length(box.hi - center), minimumRadius = length(center) - radius;
     if (minimumRadius <= 0) return true;
@@ -393,7 +398,7 @@ public:
         const Key base{floorTo(grid.x, stride), floorTo(grid.y, stride), floorTo(grid.z, stride)};
         const Vec fraction = (asVec(grid) - asVec(base)) / stride;
         if (fraction.x == 0 && fraction.y == 0 && fraction.z == 0)
-            return planet_.sdf(asVec(grid) * finestSpacing_);
+            return planet_.field(asVec(grid) * finestSpacing_);
         double interpolated = 0;
         for (int i = 0; i < 8; ++i) {
             const double weight = ((i & 1) ? fraction.x : 1 - fraction.x)
@@ -435,7 +440,7 @@ int boundaryLod(const Chunk& chunk, int x, int y, int z) {
 
 bool certifyUniform(const Planet& planet, Vec center, double radius, double sign, double margin,
                     int subdivisions, double& closest) {
-    const double distance = sign * planet.sdf(center);
+    const double distance = sign * planet.field(center);
     if (distance <= margin) return false;
     // All presets have a relief-gradient bound below 12 m/m on the reference
     // sphere (Classic's maximum bowl/rim slopes and three waves total < 6).
@@ -749,7 +754,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
         const auto center = box.center();
         const double prior = previous && previous->key == key ? previous->certifiedDistance : 0;
         const bool reuseProof = std::abs(prior) > margin;
-        const double sign = (reuseProof ? prior : planet.sdf(center)) < 0 ? -1.0 : 1.0;
+        const double sign = (reuseProof ? prior : planet.field(center)) < 0 ? -1.0 : 1.0;
         double closest = reuseProof ? std::abs(prior) : std::numeric_limits<double>::infinity();
         const int depth = cells >= 16 ? 3 : cells >= 8 ? 2 : 1;
         bool uniform = reuseProof || certifyUniform(planet, center, length(box.hi - center), sign, margin, depth, closest);
@@ -788,7 +793,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
             if (coarsest != lod) samples.push_back(sampleBoundary(x, y, z, coarsest));
             else if (!onBoundary && priorStride && ((x * stride | y * stride | z * stride) & (priorStride - 1)) == 0)
                 samples.push_back(previous->field->get(x * stride / priorStride, y * stride / priorStride, z * stride / priorStride));
-            else samples.push_back(planet.sdf(box.lo + Vec{double(x), double(y), double(z)} * chunk->spacing));
+            else samples.push_back(planet.field(box.lo + Vec{double(x), double(y), double(z)} * chunk->spacing));
         }
     }
     stats.sampleMs += milliseconds(start);

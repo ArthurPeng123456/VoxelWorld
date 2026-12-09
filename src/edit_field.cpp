@@ -134,6 +134,9 @@ void Planet::applyBrush(const EditBrush& brush) {
     if (const auto* field = edits()) brushes = field->brushes();
     brushes.push_back(brush);
     commitEdit(std::move(brushes));
+    // The volume rasterises the published field, so it already contains the new
+    // brush. Chunk builds read it back instead of re-evaluating the CSG.
+    if (volume_) volume_->beginEdit(brush.bounds(), *this);
 }
 
 void Planet::commitEdit(std::vector<EditBrush> brushes) {
@@ -150,6 +153,9 @@ void Planet::commitEdit(std::vector<EditBrush> brushes) {
 bool Planet::undoEdit() {
     if (editCursor_ <= 1) return false;
     --editCursor_;
+    // Undo restores the shared page pointers taken before the brush; nothing is
+    // re-rasterised, so an undo costs one map copy.
+    if (volume_) volume_->undo();
     publishEditStack();
     return true;
 }
@@ -157,6 +163,7 @@ bool Planet::undoEdit() {
 bool Planet::redoEdit() {
     if (editCursor_ >= editStack_.size()) return false;
     ++editCursor_;
+    if (volume_) volume_->redo();
     publishEditStack();
     return true;
 }
@@ -166,6 +173,7 @@ void Planet::clearEdits() {
     for (std::size_t i = 1; i < editStack_.size(); ++i) editRetired_.push_back(editStack_[i]);
     editStack_.resize(1);
     editCursor_ = 1;
+    if (volume_) volume_->clearHistory();
     publishEditStack();
 }
 

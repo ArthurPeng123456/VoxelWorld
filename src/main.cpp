@@ -45,6 +45,11 @@ struct Options {
     double collisionSpeed{0.2};  // trajectory invoker orbit speed, meters per frame
     int sweepBackend{-1};  // -1 = all field backends; 0..3 = mesh/grid/dag/vdb only
     int collisionBackend{-1};  // same convention as sweepBackend
+    // Stage 3 page file: empty path keeps everything analytic.
+    std::string volume;
+    double volumeStep{1.0};
+    double carveRadius{0};
+    bool volumeGc{};
     fs::path output{"results"};
 };
 
@@ -74,6 +79,9 @@ void help() {
               << "  [--voxel-density 0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global clipmap cells per edge; power of two >=32; default 128)\n"
               << "  [--terrain classic|mars|volcanic]\n"
+              << "  [--volume PATH] [--volume-step M] [--carve R] [--volume-gc] (Stage 3 page file:\n"
+              << "                    build from the voxel volume instead of the analytic field;\n"
+              << "                    --carve digs one sphere at the first invoker, --volume-gc compacts)\n"
               << "Defaults: 90 frames, 6 warmup, 2 moving invokers plus a camera, 12 queries per type per frame,\n"
               << "48 bodies and a terrain update every 6 frames. Units are meters.\n";
 }
@@ -129,6 +137,10 @@ Options options(int argc, char** argv) {
         else if (arg == "--lod0-range") opts.lod0Cells = parseLod0Cells(next());
         else if (arg == "--obj") opts.obj = true;
         else if (arg == "--self-test") opts.selfTest = true;
+        else if (arg == "--volume") opts.volume = next();
+        else if (arg == "--volume-step") opts.volumeStep = std::stod(next());
+        else if (arg == "--carve") opts.carveRadius = std::stod(next());
+        else if (arg == "--volume-gc") opts.volumeGc = true;
         else if (arg == "--self-test-global") opts.selfTestGlobal = true;
         else if (arg == "--capsule-stress") opts.capsuleStress = true;
         else if (arg == "--sweep-test") opts.sweepTest = true;
@@ -336,6 +348,21 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
     World world(planet, method, opts.morton, opts.voxelDensity);
     world.setLod0Cells(opts.lod0Cells);
     auto invokers = invokerPositions(planet, opts.invokers, 0);
+    // Stage 3: attach the sparse page file before any build, optionally carve
+    // once so the run demonstrates that builds read the volume, not the CSG.
+    std::shared_ptr<VoxelVolume> volume;
+    if (!opts.volume.empty()) {
+        volume = std::make_shared<VoxelVolume>(opts.volumeStep, opts.volume);
+        volume->load();
+        planet.attachVolume(volume);
+        const auto loaded = volume->stats();
+        summary << "volume " << opts.volume << ": " << loaded.pages << " pages, " << loaded.fileBytes
+                << " B file, band " << volume->band() << " m\n";
+        if (opts.carveRadius > 0) {
+            planet.carve(planet.surface(unit(invokers.front())), opts.carveRadius);
+            summary << "volume carve: r=" << opts.carveRadius << " m, " << volume->stats().pages << " pages after rasterise\n";
+        }
+    }
     Vec camera = replayCamera(invokers.front(), 0);
     const WorldStats initial = world.update(invokers, opts.global, camera);
     auto memory = world.terrainMemory();
@@ -479,6 +506,21 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
             } else *capsuleReport << ",,";
             *capsuleReport << '\n';
         }
+    }
+    // Stage 3: the page file outlives the run, so a later process sees the same
+    // edited geometry even though the brush stack was never serialised.
+    if (volume) {
+        if (opts.volumeGc) {
+            const auto freed = volume->collect();
+            summary << "volume gc: " << freed << " slots reclaimed\n";
+            std::cout << "volume gc: " << freed << " slots reclaimed\n";
+        }
+        volume->flush();
+        const auto stats = volume->stats();
+        summary << "volume flush: " << stats.slotWrites << " slot writes, " << stats.fileBytes << " B file, "
+                << stats.pages << " pages, " << stats.coWrites << " copy-on-write clones\n";
+        std::cout << "volume flush: " << stats.slotWrites << " slot writes, " << stats.fileBytes << " B file, "
+                  << stats.pages << " pages, " << stats.coWrites << " copy-on-write clones\n";
     }
     return metrics;
 }
@@ -1027,6 +1069,83 @@ void verifyQuantStorage() {
 // Stage 1: the analytic edit layer has to change the surface only inside a
 // brush, survive undo/redo bit for bit, and let World rebuild just the leaves
 // the brush touches without inheriting their old samples.
+// Stage 3: the page file has to be the authority, not a cache. These checks
+// carve into a volume, throw the brush stack away, reload the file in a fresh
+// planet and require the hole to still be there; the analytic field it was
+// carved from no longer knows about it.
+void verifyVoxelVolume() {
+    std::cout << "Testing voxel volume" << std::endl;
+    const fs::path file = fs::temp_directory_path() / "voxelworld-stage3.vxvl";
+    std::error_code ignored;
+    fs::remove(file, ignored);
+
+    constexpr double step = 4.0;   // 128 m pages: a 24 m brush stays inside one or two
+    auto volume = std::make_shared<VoxelVolume>(step, file.string());
+    Planet planet(42);
+    planet.attachVolume(volume);
+    const Vec up = unit(invokerPositions(planet, 1, 0).front());
+    const Vec ground = planet.surface(up);
+    planet.carve(ground, 24.0);
+    check(volume->pageCount() > 0, "a brush rasterises at least one page");
+    const auto carved = volume->stats();
+    check(carved.samples > 0 && carved.residentBytes > 0, "the rasteriser fills corners and reports residency");
+
+    // Builds sample planet.field(), so proving field() reads the lattice is the
+    // same as proving a chunk build does.
+    check(volume->covers(ground), "the carved point is covered by a page");
+    check(volume->touches(EditBrush::sphere(ground, 20.0).bounds()), "the brush box touches the page table");
+
+    float stored = 0;
+    const bool sampled = volume->sample(ground, stored);
+    // Values saturate at the page band, exactly like the Brick/Quant storages:
+    // the sign and the surface-crossing accuracy survive, the magnitude does not.
+    const float band = float(volume->band());
+    check(sampled && stored > 0.9f * band, "the lattice holds air at the brush centre");
+    planet.undoEdit();
+    float restored = 0;
+    // Undo restores the empty page table, so nothing covers the point any more
+    // and builds fall back to the analytic field.
+    check(volume->pageCount() == 0 && !volume->sample(ground, restored),
+          "undo drops the pages the brush created");
+    planet.redoEdit();
+    check(volume->sample(ground, stored) && stored > 0.9f * band, "redo restores the carved lattice exactly");
+
+    // Persist, then rebuild the same field from a planet that never saw a brush.
+    volume->flush();
+    check(fs::exists(file) && fs::file_size(file) > 0, "flush writes the page file");
+    auto reloaded = std::make_shared<VoxelVolume>(step, file.string());
+    reloaded->load();
+    Planet fresh(42);
+    fresh.attachVolume(reloaded);
+    check(fresh.editCount() == 0, "the reloaded planet has no brush stack");
+    check(std::abs(fresh.sdf(ground)) < 1.0f, "the analytic field alone has no hole at the surface");
+    check(fresh.sdf(ground - up * 10.0) < -9.0f, "the analytic field is still solid ten metres down");
+    float fromFile = 0;
+    check(reloaded->sample(ground, fromFile) && fromFile > 0.9f * band,
+          "the page file remembers the carve without any brush");
+    check(fresh.field(ground) > 0.9f * band, "chunk builds sample the page file, not the analytic field");
+    // ~3.2 km above the ground: no page reaches that far, so the build must
+    // read the analytic field, which the brush leaves untouched up there.
+    const Vec farAway = ground * 1.0005;
+    const double analyticFar = double(fresh.sdf(farAway));
+    check(!reloaded->covers(farAway) &&
+              std::abs(double(fresh.field(farAway)) - analyticFar) < 1e-4 * std::abs(analyticFar),
+          "uncovered points still fall back to the analytic field");
+
+    // GC rewrites the file to the live page set.
+    const std::size_t before = reloaded->collect();
+    (void)before;
+    check(fs::file_size(file) == 64 + reloaded->pageCount() * (16 + VoxelVolume::cornerCount * 2),
+          "collect compacts the file to the live slots");
+    reloaded->load();
+    check(reloaded->pageCount() == volume->pageCount(), "the compacted file keeps every live page");
+
+    const auto summary = reloaded->stats();
+    std::cout << "voxel volume: " << summary.pages << " pages, " << summary.residentBytes / 1024 << " KiB resident, "
+              << summary.fileBytes / 1024 << " KiB file, band " << reloaded->band() << " m\n";
+    fs::remove(file, ignored);
+}
+
 void verifyEditLayer() {
     std::cout << "Testing edit layer" << std::endl;
     Planet planet(42);
@@ -1213,6 +1332,7 @@ void collisionTest(const Options& opts, int backend, bool trajectory, const fs::
 void selfTest() {
     verifyBrickStorage();
     verifyQuantStorage();
+    verifyVoxelVolume();
     verifyEditLayer();
     verifyBrickCollision();
     // The viewer's Drop command (nine bodies on a golden-angle spiral around one

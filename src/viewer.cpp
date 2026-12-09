@@ -64,11 +64,11 @@ Key terrainPage(Key chunk) {
 
 enum Command { Mesh = 1, Grid, Dag, Vdb, Brick, Quant, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds,
                RangeSettings, GraphicsSettings, InvokerOptions, SweepTest, SweepStress, BrushDig, BrushFill,
-               BrushUndo, BrushRedo,
+               BrushUndo, BrushRedo, BrushSave,
                Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
-constexpr std::array<ToolbarButton, BrushRedo> toolbarButtons{{
+constexpr std::array<ToolbarButton, BrushSave> toolbarButtons{{
     {L"1  Mesh BVH", 100}, {L"2  VoxelField", 100}, {L"3  HashDAG", 100}, {L"4  OpenVDB", 100}, {L"5  Brick Field", 108},
     {L"6  Quant Field", 108},
     {L"Surface [F]", 104}, {L"LOD [L]", 72}, {L"Pause", 68}, {L"Drop [B]", 76}, {L"Reset", 56},
@@ -77,7 +77,7 @@ constexpr std::array<ToolbarButton, BrushRedo> toolbarButtons{{
     {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144},
     {L"Sweep test [G]", 118}, {L"Sweep stress [S]", 124},
     {L"Dig [X]", 88}, {L"Fill [Ctrl+X]", 112},
-    {L"Undo [Ctrl+Z]", 124}, {L"Redo [Ctrl+Y]", 124}
+    {L"Undo [Ctrl+Z]", 124}, {L"Redo [Ctrl+Y]", 124}, {L"Save [Ctrl+S]", 120}
 }};
 
 struct Options {
@@ -90,6 +90,9 @@ struct Options {
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
     TerrainPreset terrain{TerrainPreset::Classic};
+    // Stage 3 page file: empty keeps the viewer fully analytic.
+    std::string volume;
+    double volumeStep{1.0};
     RenderSettings render;
     std::filesystem::path captures;
     std::filesystem::path streamProfile;
@@ -233,6 +236,11 @@ Options readOptions() {
         else if (option == L"--profile-stream") result.streamProfile = next();
         else if (option == L"--voxel-density" || option == L"--density") result.voxelDensity = parseVoxelDensity(next());
         else if (option == L"--lod0-range") result.lod0Cells = parseLod0Cells(next());
+        else if (option == L"--volume") {
+            const std::wstring value = next();
+            result.volume.assign(value.begin(), value.end());
+        }
+        else if (option == L"--volume-step") result.volumeStep = std::stod(next());
         else if (option == L"--seed") result.seed = integer();
         else if (option == L"--terrain") {
             const auto value = next();
@@ -453,9 +461,20 @@ double shapeSupport(const Shape& shape, Vec direction) {
 class App {
 public:
     explicit App(Options options) : opts_(std::move(options)), planet_(opts_.seed, opts_.terrain), method_(opts_.method),
-                                    lod0Cells_(opts_.lod0Cells) {}
+                                    lod0Cells_(opts_.lod0Cells) {
+        // Stage 3: with a page file attached every brush lands in the voxel
+        // volume, so the hole is still there when the viewer is restarted.
+        if (!opts_.volume.empty()) {
+            volume_ = std::make_shared<VoxelVolume>(opts_.volumeStep, opts_.volume);
+            volume_->load();
+            planet_.attachVolume(volume_);
+        }
+    }
     ~App() {
         world_.reset();
+        if (volume_) {
+            try { volume_->flush(); } catch (...) {}
+        }
         renderer_.reset();
         if (IsWindow(window_)) DestroyWindow(window_);
         if (font_) DeleteObject(font_);
@@ -2893,6 +2912,8 @@ private:
             stepTerrainEdit(false);
         } else if (command == BrushRedo) {
             stepTerrainEdit(true);
+        } else if (command == BrushSave) {
+            saveVolume();
         } else if (command == Density) {
             const auto selected = SendMessageW(combo(Density), CB_GETCURSEL, 0, 0);
             if (selected >= 0 && selected < LRESULT(voxelDensities.size())) {
@@ -2908,6 +2929,13 @@ private:
                 const auto preset = terrainPresets[std::size_t(selected)];
                 if (preset != opts_.terrain) {
                     Planet next(opts_.seed, preset);
+                    // Pages were rasterised from the old preset's analytic field,
+                    // so they must not follow the planet across a preset switch.
+                    if (volume_) {
+                        try { volume_->flush(); } catch (const std::exception&) {}
+                        planet_.attachVolume(nullptr);
+                        editHint_ = L"Terrain preset changed: voxel volume saved, edits detached (restart with --volume to keep editing)";
+                    }
                     // The old streamer holds a reference to this planet. Join
                     // its work before installing the new procedural field.
                     world_.reset();
@@ -3037,12 +3065,42 @@ private:
         updateFooter();
     }
 
+    // Stage 3: brush edits only outlive the process through the page file, so
+    // there has to be a visible command that writes it and says what it wrote.
+    void saveVolume() {
+        VoxelVolume* pages = planet_.volume();
+        if (!pages) {
+            editHint_ = L"No voxel volume attached - restart with --volume PATH to persist edits";
+            updateFooter();
+            return;
+        }
+        try {
+            pages->flush();
+        } catch (const std::exception&) {
+            editHint_ = L"Voxel volume flush failed - check the path is writable";
+            updateFooter();
+            return;
+        }
+        const auto stats = pages->stats();
+        std::wostringstream hint;
+        hint << L"Voxel volume saved: " << pages->pageCount() << L" pages, " << stats.fileBytes / 1024
+             << L" KiB -> " << pages->path().c_str();
+        editHint_ = hint.str();
+        updateFooter();
+    }
+
     bool key(WPARAM code, bool first) {
         if (code == VK_ESCAPE) {
             if (first) {
                 if (controlling_) action(View);
                 else PostMessageW(window_, WM_CLOSE, 0, 0);
             }
+            return true;
+        }
+        // The page file is the only Stage 3 state that survives a restart, so
+        // Ctrl+S must beat the free-camera WASD guard below.
+        if (code == 'S' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            if (first) saveVolume();
             return true;
         }
         if ((freeView_ || controlling_) && (code == 'W' || code == 'A' || code == 'S' || code == 'D' || code == VK_SHIFT)) return true;
@@ -3245,6 +3303,10 @@ private:
         if (fps_ > 0) info << L"   |   " << std::setprecision(0) << fps_ << L" FPS";
         if (paused_) info << L"   |   Paused";
         if (planet_.editCount()) info << L"   |   Terrain edits " << planet_.editCount();
+        // Shown on every footer tab, not just Overview: the page table is the
+        // only Stage 3 state the user can act on.
+        if (const VoxelVolume* pages = planet_.volume())
+            info << L"   |   Volume " << pages->pageCount() << L" pages";
         if (!editHint_.empty()) info << L"   |   " << editHint_;
         if (renderer_->isWarp()) info << L"   |   WARP";
         status_ = info.str();
@@ -3320,8 +3382,26 @@ private:
         // the profile CSV, not this panel.
         if (const std::size_t edits = planet_.editCount())
             overview << L"\r\nTerrain edits " << edits << L" (analytic CSG, Dig [X] / Fill [Ctrl+X])";
+        if (const VoxelVolume* pages = planet_.volume(); pages && pages->pageCount()) {
+            const auto volume = pages->stats();
+            overview << L"\r\nVoxel volume " << pages->pageCount() << L" pages, " << volume.residentBytes / 1024
+                     << L" KiB live, " << pages->step() << L" m corners, band " << pages->band() << L" m";
+            if (!opts_.volume.empty()) overview << L" -> " << opts_.volume.c_str();
+        }
         if (!editHint_.empty()) overview << L"\r\n" << editHint_;
         footerPages_[FooterOverview] = overview.str();
+
+        // The title bar is on screen whichever footer tab is selected, so the
+        // page table state belongs there too.
+        std::wostringstream title;
+        title << L"VoxelWorld  |  Planet collision viewer";
+        if (const VoxelVolume* pages = planet_.volume())
+            title << L"  |  Volume " << pages->pageCount() << L" pages (" << pages->step() << L" m)";
+        else title << L"  |  Volume off (--volume PATH)";
+        if (title.str() != title_) {
+            title_ = title.str();
+            SetWindowTextW(window_, title_.c_str());
+        }
 
         std::wostringstream lodInfo;
         lodInfo << L"LOD blocks 0 / 1 / 2 / 3 / 4+: " << counts[0] << L" / " << counts[1] << L" / "
@@ -3613,6 +3693,7 @@ private:
 
     Options opts_;
     std::array<std::vector<SurfaceMaterialEdit>,3> materialPaint_;
+    std::shared_ptr<VoxelVolume> volume_;
     // Brush boxes of the applied edits, mirrored so undo/redo know what to rebuild.
     std::vector<Box> editBounds_, redoBounds_;
     std::wstring editHint_;
@@ -3653,7 +3734,7 @@ private:
     std::size_t nextTerrainUpload_{};
     bool fullTerrainBuild_{};
     std::size_t selected_{}, triangles_{};
-    std::wstring status_, processMemory_, terrainMemory_, lodLegend_;
+    std::wstring status_, processMemory_, terrainMemory_, lodLegend_, title_;
     std::wstring cameraTitle_;
     std::array<std::wstring, 5> cameraValues_;
     std::optional<SweepComparison> sweepComparison_;

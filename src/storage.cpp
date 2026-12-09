@@ -144,8 +144,9 @@ public:
             return result;
         }
         // One tag read plus one contiguous plane pair per z slice; the extra
-        // corner belongs to the next brick when any index hits 7.
-        if (((p.x | p.y | p.z) & (side - 1)) != side - 1) {
+        // corner belongs to the next brick whenever any index sits on 7, so the
+        // fast path is only valid when all three are strictly inside.
+        if ((p.x & (side - 1)) != side - 1 && (p.y & (side - 1)) != side - 1 && (p.z & (side - 1)) != side - 1) {
             const std::size_t base = std::size_t(tag - tagData) * volume + local(p.x, p.y, p.z);
             return {data_[base], data_[base + 1], data_[base + side], data_[base + side + 1],
                     data_[base + side * side], data_[base + side * side + 1],

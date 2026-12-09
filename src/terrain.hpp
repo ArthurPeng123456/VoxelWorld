@@ -179,9 +179,14 @@ private:
     Box bounds_{};
 };
 
+class VoxelVolume;
+
 class Planet {
 public:
     explicit Planet(std::uint64_t seed, TerrainPreset preset = TerrainPreset::Classic);
+    // Defaulted inline so no out-of-line symbol exists for the many test
+    // executables; shared_ptr does not need VoxelVolume to be complete here.
+    ~Planet() = default;
     // Moves the procedural field and starts with an empty brush history; see the
     // definition for why the implicit assignment is unavailable.
     Planet& operator=(Planet&& other) noexcept;
@@ -214,6 +219,12 @@ public:
     // Increments whenever the published brush list changes; caches keyed by it
     // must not be reused across an edit.
     std::uint64_t editGeneration() const { return editGeneration_.load(std::memory_order_acquire); }
+    // ---- Stage 3: the page file is the authority for edited regions ----
+    void attachVolume(std::shared_ptr<VoxelVolume> volume) { volume_ = std::move(volume); }
+    VoxelVolume* volume() const { return volume_.get(); }
+    // Chunk builds sample this, not sdf(): the voxel lattice wins wherever a
+    // page covers the point, and the analytic field answers everywhere else.
+    float field(Vec p) const;
 private:
     void publishEditStack();
     void commitEdit(std::vector<EditBrush> brushes);
@@ -239,6 +250,80 @@ private:
     mutable std::vector<std::shared_ptr<const EditField>> editRetired_;
     mutable std::size_t editCursor_{1};
     mutable std::atomic<std::uint64_t> editGeneration_{0};
+    std::shared_ptr<VoxelVolume> volume_;
+};
+
+// A sparse page file of quantised voxel corners: the authority for edited
+// regions (Stage 3). A page is 32^3 cells with 33^3 duplicated-border corners,
+// so an LOD0 chunk (32 m at a 1 m step) is exactly one page. Each brush pushes a
+// snapshot of the page table; snapshots share page storage, so undo/redo moves
+// pointers and a write into a shared page clones it first (copy-on-write).
+class VoxelVolume {
+public:
+    static constexpr int cells = 32;
+    static constexpr int corners = cells + 1;
+    static constexpr std::size_t cornerCount = std::size_t(corners) * corners * corners;
+    using PageValues = std::array<std::int16_t, cornerCount>;
+
+    struct Key {
+        int x{}, y{}, z{};
+        bool operator==(const Key& other) const { return x == other.x && y == other.y && z == other.z; }
+        bool operator<(const Key& other) const { return std::tie(x, y, z) < std::tie(other.x, other.y, other.z); }
+    };
+
+    struct Stats {
+        std::size_t pages{}, snapshots{}, residentBytes{}, fileBytes{};
+        std::size_t coWrites{}, slotWrites{}, samples{};
+    };
+
+    VoxelVolume(double step, std::string path);
+    ~VoxelVolume();
+    VoxelVolume(const VoxelVolume&) = delete;
+    VoxelVolume& operator=(const VoxelVolume&) = delete;
+
+    double step() const { return step_; }
+    double band() const { return band_; }
+    const std::string& path() const { return path_; }
+    std::size_t pageCount() const { return pages_.size(); }
+    std::size_t snapshotCount() const { return history_.size(); }
+    std::size_t cursor() const { return cursor_; }
+    bool covers(Vec p) const { return pages_.count(pageOf(p)) != 0; }
+    bool touches(const Box& box) const;
+    // Trilinear value from the stored lattice. False when any of the eight
+    // corners lacks a page, which keeps the caller on the analytic field there.
+    bool sample(Vec p, float& value) const;
+    // Rasterises the analytic field into every page the box overlaps and pushes
+    // a copy-on-write snapshot so undo/redo can restore the table.
+    void beginEdit(const Box& box, const Planet& planet);
+    bool undo();
+    bool redo();
+    void clearHistory();
+    // Rewrites the file with only the pages the table still references and
+    // reassigns their slots; returns how many slots were reclaimed.
+    std::size_t collect();
+    void flush();
+    void load();
+    Stats stats() const;
+private:
+    struct Page {
+        std::shared_ptr<const PageValues> values;
+        std::int32_t slot{-1};
+        bool dirty{};
+    };
+    using PageMap = std::map<Key, Page>;
+    static Key pageOfVoxel(int x, int y, int z);
+    Key pageOf(Vec p) const;
+    std::int16_t quantize(double value) const;
+    float dequantize(std::int16_t value) const;
+    void rasterize(const Box& box, const Planet& planet);
+
+    double step_, band_;
+    std::string path_;
+    PageMap pages_;
+    std::vector<PageMap> history_;
+    std::size_t cursor_{1};
+    std::size_t slotCapacity_{0};
+    std::size_t coWrites_{0}, slotWrites_{0}, samples_{0};
 };
 
 

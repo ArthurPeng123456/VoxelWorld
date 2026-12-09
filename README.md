@@ -691,8 +691,84 @@ planet.undoEdit(); planet.redoEdit(); planet.clearEdits();
 
 编辑请求在 `World` 空闲时才提交（`updatePending()` 为真则忽略），避免一次构建读到两代快照。
 
+## 落盘与真体素权威（Stage 3）
+
+Stage 1 的笔刷是解析式 CSG：它只保证"当前进程算得出来坑"，进程一退坑就没了。Stage 3 在 `Planet` 底下加一层稀疏体素页（`src/volume.cpp`），让编辑结果成为可落盘、可重载的权威数据，同时**不改 `buildChunk` 的签名**——六个后端仍然共用同一条采样路径。
+
+### 近场体素 + 远场解析
+
+`Planet::field(Vec)`（`src/volume.cpp:284`）是新的采样入口：八个体素角都被页覆盖时返回三线性插值，否则回退 `sdf(p)`：
+
+```cpp
+float Planet::field(Vec p) const {
+    if (volume_) { float value = 0; if (volume_->sample(p, value)) return value; }
+    return sdf(p);
+}
+```
+
+`terrain.cpp` 只有四处采样点换成了 `field`：边界插值快路径、`certifyUniform` 的 `sign * field(center)`（`terrain.cpp:443`）、`buildChunk` 的 chunk 中心符号（`terrain.cpp:757`）、主采样（`terrain.cpp:796`）；另外 `mayContainSurface` 补了一句 `if (volume_ && volume_->touches(box)) return true;`（`terrain.cpp:231`）。所以 `grid / dag / vdb / brick / quant` 全部"从体素构建"，mesh 也读同一来源，后端间仍然可比。
+
+不把整个星球体素化是刻意的：R = 6371 km、1 m 体素是 5.1×10¹⁴ 个格子。卷只是一层**稀疏权威覆盖**，覆盖范围等于"被笔刷扫过的页"，正好和 clipmap 的近场一致；没被覆盖的地方继续走解析场，两者在页边界上由三线性插值自然衔接。
+
+### 页与量化
+
+- 页 = 32³ cells、33³ 角点（重复边界），int16 角点 71,874 B/页；`cells=32, corners=33, cornerCount=35937`
+- 带宽 `band = max(2·step, √3·step + 0.04)`（沿用 `Quant` 的公式），值线性映射到 ±32767；超带宽的值饱和到 ±band，四舍五入落 0 而原值非 0 时强制 ±1 保符号
+- 因此卷里存的是"带宽内的距离"：符号与零集正确，绝对值在带宽外不可信——和 `Brick`/`Quant` 的窄带语义完全一致，这也是 `field()` 能被所有后端共用的前提
+
+### COW 快照与撤销
+
+页表是 `std::map<Key, Page>`，每页的角点数据挂在 `std::shared_ptr<const PageValues>` 上。一次笔刷 `beginEdit()` 做两件事：先把解析场 rasterize 进受影响的页（已存在的页只重写 `box.expanded(1.5·step)` 内的角点），再把**整张页表**按指针 push 进 `history_`。撤销/重做只是 `pages_ = history_[k]`，与 `EditField` 的 `editStack_/editCursor_` 严格对齐；真正要写一张还被快照共享的页时才克隆一次（计入 `coWrites`）。
+
+撤销历史的语义和 Stage 1 一致：`undo` 回到笔刷前的页表，若那次笔刷是第一个，页表回到空——于是那个点重新"不被覆盖"，后续构建自动回退解析场。
+
+### 页文件
+
+```
+header 64 B : magic "VXVL0001" | double step | int32[4] {cells, corners, slotCapacity, pageCount}
+slot       : 16 B {kx, ky, kz, flags} | 71,874 B int16 corners
+```
+
+- `flush()`：复用撤销留下的孤儿 slot，只写 dirty 页，最后重写 header
+- `load()`：扫 slot 重建页表，`history_` 重置成"base = 当前页表"（所以重载后 `editCount() == 0`，但几何还在）
+- `collect()`：压紧成 `PATH.compact` 后 rename 替换，是真正的 GC；无路径时只重编号 slot 并返回 0
+
+### 用法
+
+```powershell
+# 在第一个 invoker 的地面挖一个半径 24 m 的球并落盘；第二次跑同一命令不再重写文件
+.\voxel_world.exe --scheme grid --frames 1 --invokers 1 --queries 1 --bodies 0 `
+  --volume vol-test.vxvl --volume-step 1 --carve 24
+
+# 压紧页文件
+.\voxel_world.exe ... --volume vol-test.vxvl --volume-gc
+
+# 查看器用同一个页文件启动，Overview 页多一行卷状态
+VoxelWorldViewer.exe --volume vol-test.vxvl --volume-step 1
+```
+
+实测（Release，`--volume-step 1`、`--carve 24`）：
+
+```
+volume flush: 12 slot writes, 862744 B file, 12 pages, 0 copy-on-write clones
+```
+
+862,744 B = 64 + 12 × 71,890，之后不带 `--carve` 再跑一次是 `0 slot writes` 且文件逐字节不变（说明 load 之后没有被无谓重写、slot 被复用）；`--volume-gc` 在无孤儿时为 `0 slots reclaimed`。
+
+查看器里能不能看出这层东西，取决于三个位置：
+
+- **标题栏**：带 `--volume` 时是 `VoxelWorld | Planet collision viewer | Volume N pages (1 m)`，不带时是 `| Volume off (--volume PATH)`——不受底部页签影响，任何页都在。
+- **工具栏末尾**：`Save [Ctrl+S]`（紧跟 `Redo [Ctrl+Y]`），主动落盘并给出反馈 `Voxel volume saved: N pages, X KiB -> PATH`；没挂卷时提示 `No voxel volume attached - restart with --volume PATH to persist edits`。`Ctrl+S` 的判断排在自由视角 WASD 之前，边飞边按也不会被吞。
+- **Overview 页**：`Voxel volume N pages, X KiB live, step m corners, band m -> PATH`，另加 `Terrain edits N`；Overview 是底部第一个页签，默认就停在 `Memory` 时看不到。
+
+退出时 `App` 析构会 `flush()`（异常被吞掉，避免关窗口时抛）。切换 `Terrain` 预设时卷会被先落盘再解绑，并提示 `Terrain preset changed: voxel volume saved, edits detached`——旧页是按旧预设的解析场 rasterize 的，跟着新行星走只会得到错位的洞。
+
+### 自检
+
+`--self-test` 里的 `verifyVoxelVolume()`（`verifyQuantStorage` 之后、`verifyEditLayer` 之前）覆盖：笔刷产生页、rasterize 填角点、`covers`/`touches` 命中、中心采到空气且饱和到 band、undo 把页表清空、redo 复原、`flush` 落盘、用**从未编辑过的** `Planet` 重载页文件后 `field()` 仍读到坑而 `sdf()` 仍是实心、3.2 km 高处回退解析场、`collect` 把文件压到 `64 + pages × 71,890`。
+
 ## 原型边界
 
-此项目输出渲染网格文件，并通过独立 CLI 测量地形碰撞。混合 LOD 使用边界 SDF 插值，并把细网格边界折线贴到无歧义的粗网格轮廓上。交错符号的鞍形面仍可能有缝隙。碰撞覆盖以当前驻留的块为准，超出加载范围的查询结果只能解释为当前数据的结果。ShapeCast 固定朝向，时间和空间细分有预算，返回 `Unresolved` 时应把该次计为未判定。刚体使用离散接触，速度过高或特征小于采样间距时可能穿透。CCD 和原生 UE 集成超出本次基准范围。地表编辑目前是解析式 CSG + 增量重建（Stage 1）：笔刷本身仍是解析场，体素表还不是权威数据，因此编辑结果不落盘、也不能脱离 `Planet` 单独重放；真体素权威与全局页池（Stage 3）、GPU 侧编辑（Stage 4）尚未实现。
+此项目输出渲染网格文件，并通过独立 CLI 测量地形碰撞。混合 LOD 使用边界 SDF 插值，并把细网格边界折线贴到无歧义的粗网格轮廓上。交错符号的鞍形面仍可能有缝隙。碰撞覆盖以当前驻留的块为准，超出加载范围的查询结果只能解释为当前数据的结果。ShapeCast 固定朝向，时间和空间细分有预算，返回 `Unresolved` 时应把该次计为未判定。刚体使用离散接触，速度过高或特征小于采样间距时可能穿透。CCD 和原生 UE 集成超出本次基准范围。地表编辑现在是"解析式 CSG（Stage 1）+ 稀疏体素页（Stage 3）"：编辑可落盘、可跨进程重载，但页只覆盖笔刷扫过的区域，带宽外的距离饱和，卷内也没有多级 LOD 与内容去重；全局页池的哈希去重和 GPU 侧编辑（Stage 4）尚未实现。
 
 Marching Cubes 查表数据来自 VTK 9.3.1，许可见 [VTK-Copyright.txt](third_party/VTK-Copyright.txt)。
