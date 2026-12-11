@@ -284,19 +284,17 @@ private:
 // far field, so it stays out of the bit-exact self-test loop that covers Dag.
 class Quant final : public Storage {
 public:
-    static constexpr int side = 8;
-    static constexpr std::size_t volume = std::size_t(side) * side * side;
+    static constexpr int side = QuantPool::side;
+    static constexpr std::size_t volume = QuantPool::volume;
 
-    Quant(int count, const std::vector<float>& values, double spacing)
+    Quant(int count, const std::vector<float>& values, double spacing,
+          const std::shared_ptr<QuantPool>& pool)
         : count_(count), blocks_((count + side - 1) / side),
           band_(std::max(2.0 * spacing, std::sqrt(3.0) * spacing + 0.04)),
-          scale_(float(band_ / 32767.0)) {
+          scale_(float(band_ / 32767.0)),
+          pool_(pool ? pool : std::make_shared<QuantPool>()) {
         const std::size_t blockSlots = std::size_t(blocks_) * blocks_ * blocks_;
         tags_.assign(blockSlots, tagOutside);
-        // Pre-reserve the worst-case payload (every block pending) so the
-        // insert path never reallocates or copies the int16 pool.
-        data_.reserve(blockSlots * volume);
-        interned_.reserve(blockSlots);
         // First mark every block that owns a sample inside the band.
         for (int z = 0; z < count_; ++z) for (int y = 0; y < count_; ++y) {
             for (int x = 0; x < count_; ++x) {
@@ -330,14 +328,11 @@ public:
             }
         }
         tags_.shrink_to_fit();
-        // Reserve above was a worst-case ceiling to avoid mid-build reallocations;
-        // shrink back to the actual payload so bytes() reports real resident size.
-        data_.shrink_to_fit();
     }
     float get(int x, int y, int z) const override {
         const std::uint32_t tag = tags_[block(x, y, z)];
         if (tag < tagData) return (tag == tagOutside ? 1.0f : -1.0f) * float(band_);
-        return decode(data_[std::size_t(tag - tagData) * volume + local(x, y, z)]);
+        return decode(pool_->at(std::size_t(tag - tagData) * volume + local(x, y, z)));
     }
     std::array<float, 8> corners(Key p) const override {
         const std::uint32_t tag = tags_[block(p.x, p.y, p.z)];
@@ -351,38 +346,31 @@ public:
         if (((p.x | p.y | p.z) & (side - 1)) == side - 1) return Storage::corners(p);
         // Morton payload: resolve each corner by its interleaved offset.
         const std::size_t base = std::size_t(tag - tagData) * volume;
+        std::array<std::size_t, 8> indices;
         for (int i = 0; i < 8; ++i) {
             const int cx = p.x + (i & 1);
             const int cy = p.y + ((i >> 1) & 1);
             const int cz = p.z + (i >> 2);
-            result[i] = decode(data_[base + local(cx, cy, cz)]);
+            indices[i] = base + local(cx, cy, cz);
         }
+        const auto values = pool_->read(indices);
+        for (int i = 0; i < 8; ++i) result[i] = decode(values[i]);
         return result;
     }
     std::size_t bytes() const override {
-        return sizeof(*this) + tags_.capacity() * sizeof(std::uint32_t) + data_.capacity() * sizeof(std::int16_t);
+        // Payload storage belongs to the shared QuantPool and is accounted once
+        // by World. Tags contain the pool indices, so there is no second block
+        // reference table to charge here. A private pool is charged to its sole
+        // Quant owner so standalone Storage::bytes() remains representative.
+        const std::size_t local = sizeof(*this) + tags_.capacity() * sizeof(std::uint32_t);
+        return local + (pool_.use_count() == 1 ? pool_->bytes() : 0);
     }
     double band() const { return band_; }
 private:
     static constexpr std::uint32_t tagOutside = 0, tagInside = 1, tagData = 2, pending = ~std::uint32_t(0);
 
     std::uint32_t intern(const std::array<std::int16_t, volume>& payload) {
-        const std::uint64_t hash = hash_block(payload.data());
-        auto& bucket = interned_[hash];
-        for (std::uint32_t candidate : bucket) {
-            if (std::memcmp(&data_[std::size_t(candidate) * volume], payload.data(), volume * sizeof(std::int16_t)) == 0)
-                return candidate;
-        }
-        const auto index = std::uint32_t(data_.size() / volume);
-        data_.insert(data_.end(), payload.begin(), payload.end());
-        bucket.push_back(index);
-        return index;
-    }
-    std::uint64_t hash_block(const std::int16_t* values) const {
-        const auto* bytes = reinterpret_cast<const unsigned char*>(values);
-        std::uint64_t hash = 0xcbf29ce484222325ULL;
-        for (std::size_t i = 0; i < volume * sizeof(std::int16_t); ++i) hash = (hash ^ bytes[i]) * 0x100000001b3ULL;
-        return hash;
+        return pool_->intern(payload);
     }
     std::int16_t quantize(float value) const {
         if (value == 0) return 0;
@@ -411,8 +399,7 @@ private:
     double band_;
     float scale_;
     std::vector<std::uint32_t> tags_;
-    std::vector<std::int16_t> data_;
-    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> interned_;
+    std::shared_ptr<QuantPool> pool_;
 };
 
 using ChunkGrid = openvdb::Grid<openvdb::tree::Tree4<float, 3, 2, 2>::Type>;
@@ -463,7 +450,8 @@ private:
 }  // namespace
 
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
-                                     bool morton, double spacing, Vec origin) {
+                                     bool morton, double spacing, Vec origin,
+                                     const std::shared_ptr<QuantPool>& pool) {
     if (!values.empty() && std::all_of(values.begin(), values.end(), [&](float v) { return v == values.front(); }))
         return std::make_unique<Constant>(values.front());
     switch (method) {
@@ -475,7 +463,7 @@ std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector
         // Tiny chunks (cells <= 8) keep the dense layout: one 512-voxel payload
         // block is larger than the whole field they hold.
         case Method::Quant: {
-            if (count > 9) return std::make_unique<Quant>(count, values, spacing);
+            if (count > 9) return std::make_unique<Quant>(count, values, spacing, pool);
             return std::make_unique<Dense>(count, values, false);
         }
         case Method::Vdb: {

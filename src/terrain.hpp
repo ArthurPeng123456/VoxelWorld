@@ -9,12 +9,16 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace voxel {
@@ -332,6 +336,66 @@ private:
 enum class Method { Mesh, Grid, Dag, Vdb, Brick, Quant };
 const char* name(Method method);
 
+// Shared int16 payload pool for Quant backends: identical 8^3 blocks built in
+// different chunks intern to one copy. The pool outlives any single chunk; it
+// is held by the World. A null pool makes the backend allocate a private pool.
+class QuantPool {
+public:
+    static constexpr int side = 8;
+    static constexpr std::size_t volume = std::size_t(side) * side * side;
+
+    std::uint32_t intern(const std::array<std::int16_t, volume>& payload) {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        const std::uint64_t hash = hashBlock(payload.data());
+        auto& bucket = interned_[hash];
+        for (std::uint32_t candidate : bucket) {
+            if (std::memcmp(&data_[std::size_t(candidate) * volume], payload.data(),
+                            volume * sizeof(std::int16_t)) == 0)
+                return candidate;
+        }
+        const auto index = std::uint32_t(data_.size() / volume);
+        data_.insert(data_.end(), payload.begin(), payload.end());
+        bucket.push_back(index);
+        return index;
+    }
+    std::int16_t at(std::size_t index) const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        return data_.at(index);
+    }
+    std::array<std::int16_t, 8> read(const std::array<std::size_t, 8>& indices) const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        std::array<std::int16_t, 8> result;
+        for (std::size_t i = 0; i < result.size(); ++i) result[i] = data_.at(indices[i]);
+        return result;
+    }
+    std::size_t bytes() const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        // Container capacities are exact; unordered-map node linkage is an
+        // implementation-dependent estimate.
+        std::size_t result = sizeof(*this) + data_.capacity() * sizeof(data_[0])
+                           + interned_.bucket_count() * sizeof(void*);
+        for (const auto& entry : interned_)
+            result += sizeof(entry) + sizeof(void*) + entry.second.capacity() * sizeof(std::uint32_t);
+        return result;
+    }
+    std::size_t blockCount() const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        return data_.size() / volume;
+    }
+
+private:
+    static std::uint64_t hashBlock(const std::int16_t* values) {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(values);
+        std::uint64_t hash = 0xcbf29ce484222325ULL;
+        for (std::size_t i = 0; i < volume * sizeof(std::int16_t); ++i)
+            hash = (hash ^ bytes[i]) * 0x100000001b3ULL;
+        return hash;
+    }
+    std::vector<std::int16_t> data_;
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> interned_;
+    mutable std::shared_mutex mutex_;
+};
+
 class Storage {
 public:
     virtual ~Storage() = default;
@@ -339,8 +403,12 @@ public:
     virtual std::array<float, 8> corners(Key index) const;
     virtual std::size_t bytes() const = 0;
 };
+// Shared int16 payload pool for Quant backends: identical 8^3 blocks built in
+// different chunks intern to one copy. A null pool makes the backend allocate
+// its own private pool (standalone builds and tests).
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
-                                     bool morton, double spacing, Vec origin);
+                                     bool morton, double spacing, Vec origin,
+                                     const std::shared_ptr<QuantPool>& pool = {});
 
 struct Cell {
     Vec origin;
@@ -434,7 +502,7 @@ std::uint64_t newTerrainSamplingEpoch();
 // and density. Zero gives an isolated cache generation for standalone builds.
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
                                   Method method, bool morton, BuildStats& stats, const Chunk* previous = nullptr,
-                                  std::uint64_t samplingEpoch = 0);
+                                  std::uint64_t samplingEpoch = 0, const std::shared_ptr<QuantPool>& pool = {});
 void meshChunk(Chunk& chunk, bool indexField = true, const Chunk* previous = nullptr);
 
 }  // namespace voxel

@@ -1038,6 +1038,16 @@ void verifyQuantStorage() {
     const auto dag = makeStorage(Method::Quant, side, values, false, 1.0, {});
     std::cout << "quant storage " << dag->bytes() << " bytes vs dense " << dense->bytes() << " bytes\n";
     check(dag->bytes() < dense->bytes(), "quant storage is smaller than the dense grid");
+    auto sharedPool = std::make_shared<QuantPool>();
+    auto sharedFirst = makeStorage(Method::Quant, side, values, false, 1.0, {}, sharedPool);
+    const auto poolBytesAfterFirst = sharedPool->bytes();
+    const auto blockCountAfterFirst = sharedPool->blockCount();
+    auto sharedSecond = makeStorage(Method::Quant, side, values, false, 1.0, {}, sharedPool);
+    check(sharedFirst && sharedSecond, "shared Quant chunks are constructed");
+    check(sharedPool->blockCount() == blockCountAfterFirst && blockCountAfterFirst != 0,
+          "identical Quant chunks add no duplicate pool blocks");
+    check(sharedPool->bytes() == poolBytesAfterFirst,
+          "identical Quant chunks reuse shared brick payloads");
     // Unit spacing puts the band at 2 m, so one int16 step is 2 / 32767.
     constexpr double step = 2.0 / 32767.0;
     std::size_t signMismatches = 0, pointMismatches = 0, surfaceMismatches = 0, crossingCells = 0;

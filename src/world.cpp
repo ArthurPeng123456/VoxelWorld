@@ -333,6 +333,7 @@ std::size_t Clipmap::bytes() const {
 
 World::World(const Planet& planet, Method method, bool morton, double density, TerrainPreparation prepareTerrain)
     : physics(method, chunks), planet_(planet), method_(method), morton_(morton),
+      quantPool_(std::make_shared<QuantPool>()),
       densityShift_(voxelDensityShift(density)), publishedDensityShift_(densityShift_),
       clipmap_(densityShift_, planet.elevationRange(), &planet), prepareTerrain_(std::move(prepareTerrain)) {
     publishedClipmapBytes_ = clipmap_.bytes();
@@ -493,12 +494,17 @@ void World::build(Batch& batch, const Layout& layout) {
                 // of the geometry it is about to replace.
                 const bool forced = batch.forced.count(key) != 0;
                 built[i].chunk = buildChunk(planet_, layout, key, method_, morton_, built[i].stats,
-                                            forced || previous == chunks.end() ? nullptr : previous->second.get(), samplingEpoch);
-                built[i].chunk->indexMesh();
-                built[i].collider = Physics::prepareTerrain(*built[i].chunk, method_);
+                                            forced || previous == chunks.end() ? nullptr : previous->second.get(),
+                                            samplingEpoch, quantPool_);
             }
         });
     });
+    // Quant chunks share a pool. Finish all pool inserts before preparing
+    // colliders, whose reads must not race a vector reallocation in the pool.
+    for (auto& item : built) {
+        item.chunk->indexMesh();
+        item.collider = Physics::prepareTerrain(*item.chunk, method_);
+    }
     for (auto& item : built) {
         auto& chunk = item.chunk;
         batch.stats.build.sampleMs += item.stats.sampleMs;
@@ -609,7 +615,8 @@ std::array<int, lodCount> World::lodCounts() const {
 }
 
 TerrainMemory World::terrainMemory() const {
-    return {fieldBytes_, physics.terrainBytes(), meshBytes_, publishedClipmapBytes_ + chunks.size() * chunkMetadata +
+    const std::size_t sharedQuantBytes = method_ == Method::Quant ? quantPool_->bytes() : 0;
+    return {fieldBytes_ + sharedQuantBytes, physics.terrainBytes(), meshBytes_, publishedClipmapBytes_ + chunks.size() * chunkMetadata +
             publishedWindows_.capacity() * sizeof(ClipmapWindow)};
 }
 

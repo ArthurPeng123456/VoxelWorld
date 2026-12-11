@@ -1,6 +1,7 @@
 #pragma once
 
 #include "collision.hpp"
+#include "terrain.hpp"
 
 #include <functional>
 #include <future>
@@ -125,6 +126,7 @@ private:
     const Planet& planet_;
     Method method_;
     bool morton_;
+    std::shared_ptr<QuantPool> quantPool_;
     int densityShift_{};
     std::uint32_t lod0Cells_{defaultLod0Cells};
     int publishedDensityShift_{};
