@@ -272,10 +272,10 @@ private:
 //     than the band from the surface keeps only its sign and answers +/-band,
 //     which is all meshing, ray stepping and contact tests read; and every cell
 //     that carries a zero crossing keeps all eight corners inside the band;
-//   * content addressing, as HashDAG does it: payload blocks are interned by
-//     their content, so equal blocks share one copy. Inside one chunk the
-//     saving is modest; it becomes the dominant saving once Stage 3 shares one
-//     pool across every resident chunk.
+//   * palette slots instead of a content hash: payloads live in the append-only
+//     QuantPalette arena and a brick stores only its slot number. Identity is
+//     resolved once, at build time, so neither the chunk nor the query path
+//     carries a hash table; reads go straight through the palette View.
 //
 // Magnitudes are int16 over the band (worst-case error band / 32767, about
 // 6e-5 m at the one-metre step) and the sign is forced to survive quantization,
@@ -284,15 +284,15 @@ private:
 // far field, so it stays out of the bit-exact self-test loop that covers Dag.
 class Quant final : public Storage {
 public:
-    static constexpr int side = QuantPool::side;
-    static constexpr std::size_t volume = QuantPool::volume;
+    static constexpr int side = QuantPalette::side;
+    static constexpr std::size_t volume = QuantPalette::volume;
 
     Quant(int count, const std::vector<float>& values, double spacing,
-          const std::shared_ptr<QuantPool>& pool)
+          const std::shared_ptr<QuantPalette>& palette)
         : count_(count), blocks_((count + side - 1) / side),
           band_(std::max(2.0 * spacing, std::sqrt(3.0) * spacing + 0.04)),
           scale_(float(band_ / 32767.0)),
-          pool_(pool ? pool : std::make_shared<QuantPool>()) {
+          palette_(palette ? palette : std::make_shared<QuantPalette>()) {
         const std::size_t blockSlots = std::size_t(blocks_) * blocks_ * blocks_;
         tags_.assign(blockSlots, tagOutside);
         // First mark every block that owns a sample inside the band.
@@ -301,7 +301,7 @@ public:
                 if (std::abs(values[linear(count_, x, y, z)]) <= float(band_)) tags_[block(x, y, z)] = pending;
             }
         }
-        std::array<std::int16_t, volume> payload{};
+        QuantPalette::Payload payload{};
         for (int bz = 0; bz < blocks_; ++bz) for (int by = 0; by < blocks_; ++by) {
             for (int bx = 0; bx < blocks_; ++bx) {
                 const std::size_t index = block(bx * side, by * side, bz * side);
@@ -328,11 +328,15 @@ public:
             }
         }
         tags_.shrink_to_fit();
+        // Capture the palette table once every slot this chunk owns has been
+        // interned. The table is append-only, so it keeps resolving exactly
+        // these slots even if later chunks widen it.
+        view_ = palette_->view();
     }
     float get(int x, int y, int z) const override {
         const std::uint32_t tag = tags_[block(x, y, z)];
         if (tag < tagData) return (tag == tagOutside ? 1.0f : -1.0f) * float(band_);
-        return decode(pool_->at(std::size_t(tag - tagData) * volume + local(x, y, z)));
+        return decode(view_.at(tag - tagData, local(x, y, z)));
     }
     std::array<float, 8> corners(Key p) const override {
         const std::uint32_t tag = tags_[block(p.x, p.y, p.z)];
@@ -344,33 +348,33 @@ public:
         // A corner on the block boundary belongs to the next block; fall back
         // to the generic per-corner get() in that case.
         if (((p.x | p.y | p.z) & (side - 1)) == side - 1) return Storage::corners(p);
-        // Morton payload: resolve each corner by its interleaved offset.
-        const std::size_t base = std::size_t(tag - tagData) * volume;
-        std::array<std::size_t, 8> indices;
+        // Morton payload: resolve each corner by its interleaved offset. One
+        // palette slot load serves all eight reads, so a fieldRay or fieldSweep
+        // cell costs the same as it did before the payload left the chunk.
+        std::array<std::uint32_t, 8> offsets;
         for (int i = 0; i < 8; ++i) {
-            const int cx = p.x + (i & 1);
-            const int cy = p.y + ((i >> 1) & 1);
-            const int cz = p.z + (i >> 2);
-            indices[i] = base + local(cx, cy, cz);
+            offsets[i] = std::uint32_t(local(p.x + (i & 1), p.y + ((i >> 1) & 1), p.z + (i >> 2)));
         }
-        const auto values = pool_->read(indices);
+        std::array<std::int16_t, 8> values;
+        view_.gather(tag - tagData, offsets, values);
         for (int i = 0; i < 8; ++i) result[i] = decode(values[i]);
         return result;
     }
     std::size_t bytes() const override {
-        // Payload storage belongs to the shared QuantPool and is accounted once
-        // by World. Tags contain the pool indices, so there is no second block
-        // reference table to charge here. A private pool is charged to its sole
-        // Quant owner so standalone Storage::bytes() remains representative.
+        // Payload storage belongs to the shared QuantPalette and is accounted
+        // once by World. Tags contain the palette slots, so there is no second
+        // block reference table to charge here. A private palette is charged to
+        // its sole Quant owner so standalone Storage::bytes() stays
+        // representative.
         const std::size_t local = sizeof(*this) + tags_.capacity() * sizeof(std::uint32_t);
-        return local + (pool_.use_count() == 1 ? pool_->bytes() : 0);
+        return local + (palette_.use_count() == 1 ? palette_->bytes() : 0);
     }
     double band() const { return band_; }
 private:
     static constexpr std::uint32_t tagOutside = 0, tagInside = 1, tagData = 2, pending = ~std::uint32_t(0);
 
-    std::uint32_t intern(const std::array<std::int16_t, volume>& payload) {
-        return pool_->intern(payload);
+    std::uint32_t intern(const QuantPalette::Payload& payload) {
+        return palette_->intern(payload);
     }
     std::int16_t quantize(float value) const {
         if (value == 0) return 0;
@@ -399,7 +403,8 @@ private:
     double band_;
     float scale_;
     std::vector<std::uint32_t> tags_;
-    std::shared_ptr<QuantPool> pool_;
+    std::shared_ptr<QuantPalette> palette_;
+    QuantPalette::View view_;
 };
 
 using ChunkGrid = openvdb::Grid<openvdb::tree::Tree4<float, 3, 2, 2>::Type>;
@@ -451,7 +456,7 @@ private:
 
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
                                      bool morton, double spacing, Vec origin,
-                                     const std::shared_ptr<QuantPool>& pool) {
+                                     const std::shared_ptr<QuantPalette>& palette) {
     if (!values.empty() && std::all_of(values.begin(), values.end(), [&](float v) { return v == values.front(); }))
         return std::make_unique<Constant>(values.front());
     switch (method) {
@@ -463,7 +468,7 @@ std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector
         // Tiny chunks (cells <= 8) keep the dense layout: one 512-voxel payload
         // block is larger than the whole field they hold.
         case Method::Quant: {
-            if (count > 9) return std::make_unique<Quant>(count, values, spacing, pool);
+            if (count > 9) return std::make_unique<Quant>(count, values, spacing, palette);
             return std::make_unique<Dense>(count, values, false);
         }
         case Method::Vdb: {

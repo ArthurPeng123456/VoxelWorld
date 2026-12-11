@@ -113,6 +113,9 @@ struct SweepProfile {
     double buildPrepareMs{};  // accumulated streaming build and prepare time
     std::size_t lod0Built{};  // accumulated newly built LOD0 chunks
     std::size_t voxelStorageBytes{};
+    // Quant only: unique palette bricks vs. build-time references, and what the
+    // same chunks would cost as plain int16 samples without band storage.
+    std::size_t quantBricks{}, quantReferences{}, denseInt16Bytes{};
     std::size_t triangleBytes{};  // mesh backend: triangle soup + BVH; 0 for field backends
     double buildMs{};
     double microseconds{};  // total time of the measured sweeps

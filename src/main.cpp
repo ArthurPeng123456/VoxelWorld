@@ -1038,16 +1038,61 @@ void verifyQuantStorage() {
     const auto dag = makeStorage(Method::Quant, side, values, false, 1.0, {});
     std::cout << "quant storage " << dag->bytes() << " bytes vs dense " << dense->bytes() << " bytes\n";
     check(dag->bytes() < dense->bytes(), "quant storage is smaller than the dense grid");
-    auto sharedPool = std::make_shared<QuantPool>();
-    auto sharedFirst = makeStorage(Method::Quant, side, values, false, 1.0, {}, sharedPool);
-    const auto poolBytesAfterFirst = sharedPool->bytes();
-    const auto blockCountAfterFirst = sharedPool->blockCount();
-    auto sharedSecond = makeStorage(Method::Quant, side, values, false, 1.0, {}, sharedPool);
+    // One palette serves every chunk. Two identical chunks must land on the
+    // same slots, and a chunk built earlier must keep answering through its own
+    // captured palette View while the palette grows underneath it: that is the
+    // contract fieldRay/fieldSweep and the raycast path rely on, because they
+    // read the payload of an already-published chunk while background builds
+    // keep appending bricks.
+    auto palette = std::make_shared<QuantPalette>();
+    auto sharedFirst = makeStorage(Method::Quant, side, values, false, 1.0, {}, palette);
+    const auto paletteBytesAfterFirst = palette->bytes();
+    const auto slotCountAfterFirst = palette->blockCount();
+    const auto viewBeforeGrowth = palette->view();
+    const auto indexOf = [side](int x, int y, int z) {
+        return std::size_t((std::size_t(z) * side + y) * side + x);
+    };
+    std::vector<float> snapshot(values.size(), 0.0f);
+    for (int z = 0; z < side; ++z) for (int y = 0; y < side; ++y) for (int x = 0; x < side; ++x) {
+        snapshot[indexOf(x, y, z)] = sharedFirst->get(x, y, z);
+    }
+    auto sharedSecond = makeStorage(Method::Quant, side, values, false, 1.0, {}, palette);
     check(sharedFirst && sharedSecond, "shared Quant chunks are constructed");
-    check(sharedPool->blockCount() == blockCountAfterFirst && blockCountAfterFirst != 0,
-          "identical Quant chunks add no duplicate pool blocks");
-    check(sharedPool->bytes() == poolBytesAfterFirst,
-          "identical Quant chunks reuse shared brick payloads");
+    check(palette->blockCount() == slotCountAfterFirst && slotCountAfterFirst != 0,
+          "identical Quant chunks add no duplicate palette slots");
+    check(palette->bytes() == paletteBytesAfterFirst,
+          "identical Quant chunks reuse shared palette payloads");
+    check(palette->dedupHits() >= slotCountAfterFirst,
+          "the palette resolves repeated bricks to existing slots");
+    check(slotCountAfterFirst != 0 && viewBeforeGrowth.block(0) == palette->view().block(0),
+          "palette slots keep their address while the palette grows");
+    {
+        // Push the palette past its first slab with unrelated content; the
+        // resident chunk must not drift.
+        std::vector<float> other(values.size());
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            other[i] = values[i] * 0.37f + 0.11f * float(i % 13) - 0.9f;
+        }
+        for (int i = 0; i < 48; ++i) {
+            for (std::size_t j = 0; j < other.size(); ++j) other[j] += 1e-3f;
+            makeStorage(Method::Quant, side, other, false, 1.0, {}, palette);
+        }
+    }
+    check(palette->blockCount() > slotCountAfterFirst, "the palette accepts unrelated bricks");
+    {
+        std::size_t drift = 0, cornerDrift = 0;
+        for (int z = 0; z < side; ++z) for (int y = 0; y < side; ++y) for (int x = 0; x < side; ++x) {
+            if (sharedFirst->get(x, y, z) != snapshot[indexOf(x, y, z)]) ++drift;
+        }
+        for (int z = 0; z + 1 < side; ++z) for (int y = 0; y + 1 < side; ++y) for (int x = 0; x + 1 < side; ++x) {
+            const auto corners = sharedFirst->corners({x, y, z});
+            for (int i = 0; i < 8; ++i) {
+                if (corners[i] != snapshot[indexOf(x + (i & 1), y + ((i >> 1) & 1), z + (i >> 2))]) ++cornerDrift;
+            }
+        }
+        check(drift == 0, "resident Quant samples survive palette growth");
+        check(cornerDrift == 0, "resident Quant corner reads survive palette growth");
+    }
     // Unit spacing puts the band at 2 m, so one int16 step is 2 / 32767.
     constexpr double step = 2.0 / 32767.0;
     std::size_t signMismatches = 0, pointMismatches = 0, surfaceMismatches = 0, crossingCells = 0;

@@ -16,6 +16,7 @@
 #include <optional>
 #include <set>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -336,64 +337,186 @@ private:
 enum class Method { Mesh, Grid, Dag, Vdb, Brick, Quant };
 const char* name(Method method);
 
-// Shared int16 payload pool for Quant backends: identical 8^3 blocks built in
-// different chunks intern to one copy. The pool outlives any single chunk; it
-// is held by the World. A null pool makes the backend allocate a private pool.
-class QuantPool {
+// Shared int16 payload palette for Quant backends.
+//
+// A brick that carries the narrow band is quantised to 8^3 int16 and resolved
+// to a palette slot; the chunk keeps only that slot number per brick, so blocks
+// that are byte-identical but built in different chunks share one payload. The
+// palette is also the read interface: View is a pointer snapshot into an
+// append-only slab arena, so sampling, fieldSweep and raycast resolve a slot
+// with two loads, and never take a lock, probe a table or hash a payload while
+// querying. Equality is decided once, at build time, by a 128-word signature
+// plus a memcmp on signature match; no content hash survives into the query
+// path or into the chunk itself.
+//
+// Granularity: 32 bricks (32 KiB) per slab, and slabs are addressed by an
+// immutable pointer array that doubles when it fills. Both are append-only, so
+// a slot id keeps its address for the palette's whole life even while other
+// chunks append payloads. That is what lets resident chunks keep answering
+// fieldRay/fieldSweep while a background build is interning new bricks.
+class QuantPalette {
 public:
+    using Slot = std::uint32_t;
     static constexpr int side = 8;
     static constexpr std::size_t volume = std::size_t(side) * side * side;
+    static constexpr std::size_t brickBytes = volume * sizeof(std::int16_t);
+    using Payload = std::array<std::int16_t, volume>;
 
-    std::uint32_t intern(const std::array<std::int16_t, volume>& payload) {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        const std::uint64_t hash = hashBlock(payload.data());
-        auto& bucket = interned_[hash];
-        for (std::uint32_t candidate : bucket) {
-            if (std::memcmp(&data_[std::size_t(candidate) * volume], payload.data(),
-                            volume * sizeof(std::int16_t)) == 0)
-                return candidate;
+private:
+    static constexpr std::size_t slabBricks = 32;
+    static constexpr int slabShift = 5;
+    static_assert((std::size_t(1) << slabShift) == slabBricks);
+    struct Slab { std::array<std::int16_t, slabBricks * volume> values; };
+
+public:
+    // Lock-free read handle: one array load plus the brick offset. Trivially
+    // copyable, and every slot it can name stays valid across palette growth.
+    class View {
+    public:
+        View() = default;
+        const std::int16_t* block(Slot slot) const {
+            return slabs_[std::size_t(slot) >> slabShift]->values.data()
+                 + std::size_t(slot & (slabBricks - 1)) * volume;
         }
-        const auto index = std::uint32_t(data_.size() / volume);
-        data_.insert(data_.end(), payload.begin(), payload.end());
-        bucket.push_back(index);
-        return index;
+        std::int16_t at(Slot slot, std::size_t offset) const { return block(slot)[offset]; }
+        void gather(Slot slot, const std::array<std::uint32_t, 8>& offsets,
+                    std::array<std::int16_t, 8>& out) const {
+            const std::int16_t* base = block(slot);
+            for (std::size_t i = 0; i < out.size(); ++i) out[i] = base[offsets[i]];
+        }
+    private:
+        friend class QuantPalette;
+        explicit View(const Slab* const* slabs) : slabs_(slabs) {}
+        const Slab* const* slabs_{};
+    };
+
+    // The first slot table exists from construction, so a chunk can capture its
+    // View before any brick has been interned.
+    QuantPalette() { grow(); }
+
+    // Build-time entry point: returns the slot that already holds this payload,
+    // or appends it and returns the new slot.
+    Slot intern(const Payload& payload) {
+        const std::uint64_t signature = digest(payload);
+        std::lock_guard<std::mutex> lock(build_);
+        if (index_.empty()) index_.assign(minTable, Entry{});
+        const std::size_t mask = index_.size() - 1;
+        for (std::size_t i = std::size_t(signature >> 32) & mask;; i = (i + 1) & mask) {
+            const Entry& entry = index_[i];
+            if (!entry.slotPlusOne) break;
+            if (entry.signature == signature && equal(entry.slotPlusOne - 1, payload)) {
+                ++hits_;
+                return entry.slotPlusOne - 1;
+            }
+        }
+        if ((std::size_t(blocks_) + 1) * 2 > index_.size()) rehash(index_.size() * 2);
+        const Slot slot = Slot(blocks_);
+        append(payload);
+        ++blocks_;
+        insert(signature, slot);
+        return slot;
     }
-    std::int16_t at(std::size_t index) const {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        return data_.at(index);
+    View view() const { return View(table_.load(std::memory_order_acquire)); }
+    // Unique payloads; identical bricks never occupy two slots.
+    std::size_t blockCount() const {
+        std::lock_guard<std::mutex> lock(build_);
+        return std::size_t(blocks_);
     }
-    std::array<std::int16_t, 8> read(const std::array<std::size_t, 8>& indices) const {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        std::array<std::int16_t, 8> result;
-        for (std::size_t i = 0; i < result.size(); ++i) result[i] = data_.at(indices[i]);
-        return result;
+    std::size_t dedupHits() const {
+        std::lock_guard<std::mutex> lock(build_);
+        return hits_;
     }
     std::size_t bytes() const {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        // Container capacities are exact; unordered-map node linkage is an
-        // implementation-dependent estimate.
-        std::size_t result = sizeof(*this) + data_.capacity() * sizeof(data_[0])
-                           + interned_.bucket_count() * sizeof(void*);
-        for (const auto& entry : interned_)
-            result += sizeof(entry) + sizeof(void*) + entry.second.capacity() * sizeof(std::uint32_t);
-        return result;
-    }
-    std::size_t blockCount() const {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
-        return data_.size() / volume;
+        std::lock_guard<std::mutex> lock(build_);
+        const std::size_t slabs = (std::size_t(blocks_) + slabBricks - 1) / slabBricks;
+        std::size_t tableBytes = 0;
+        for (std::size_t i = 0, capacity = firstCapacity; i < tables_.size(); ++i, capacity *= 2) {
+            tableBytes += capacity * sizeof(Slab*);
+        }
+        return sizeof(*this) + slabs * sizeof(Slab) + tableBytes
+             + index_.capacity() * sizeof(Entry);
     }
 
 private:
-    static std::uint64_t hashBlock(const std::int16_t* values) {
-        const auto* bytes = reinterpret_cast<const unsigned char*>(values);
-        std::uint64_t hash = 0xcbf29ce484222325ULL;
-        for (std::size_t i = 0; i < volume * sizeof(std::int16_t); ++i)
-            hash = (hash ^ bytes[i]) * 0x100000001b3ULL;
-        return hash;
+    struct Entry { std::uint64_t signature{}; Slot slotPlusOne{}; };
+    static constexpr std::size_t minTable = 256;
+    static constexpr std::size_t firstCapacity = 64;
+
+    static std::uint64_t digest(const Payload& payload) {
+        constexpr std::size_t words = brickBytes / sizeof(std::uint64_t);
+        static_assert(brickBytes % sizeof(std::uint64_t) == 0);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(payload.data());
+        std::uint64_t hash = 0x9e3779b97f4a7c15ULL;
+        for (std::size_t i = 0; i < words; ++i) {
+            std::uint64_t word;
+            std::memcpy(&word, bytes + i * sizeof(word), sizeof(word));
+            hash = (hash ^ word) * 0xff51afd7ed558ccdULL;
+        }
+        return hash ^ (hash >> 29);
     }
-    std::vector<std::int16_t> data_;
-    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> interned_;
-    mutable std::shared_mutex mutex_;
+    const std::int16_t* slotData(Slot slot) const {
+        const Slab* const* table = table_.load(std::memory_order_relaxed);
+        return table[std::size_t(slot) >> slabShift]->values.data()
+             + std::size_t(slot & (slabBricks - 1)) * volume;
+    }
+    bool equal(Slot slot, const Payload& payload) const {
+        return std::memcmp(slotData(slot), payload.data(), brickBytes) == 0;
+    }
+    void append(const Payload& payload) {
+        const std::size_t index = std::size_t(blocks_) >> slabShift;
+        if (index >= capacity_) grow();
+        Slab*& slab = writable_[index];
+        if (!slab) {
+            arena_.push_back(std::make_unique<Slab>());
+            slab = arena_.back().get();
+        }
+        std::memcpy(slab->values.data() + std::size_t(blocks_ & (slabBricks - 1)) * volume,
+                    payload.data(), brickBytes);
+    }
+    // A full pointer array is replaced by a wider copy; the old array is kept
+    // because live Views may still point into it, and it is never written again.
+    void grow() {
+        const std::size_t capacity = capacity_ ? capacity_ * 2 : firstCapacity;
+        std::unique_ptr<const Slab*[]> next(new const Slab*[capacity]());
+        const Slab* const* previous = table_.load(std::memory_order_relaxed);
+        for (std::size_t i = 0; i < capacity_; ++i) next[i] = previous[i];
+        writable_ = const_cast<Slab**>(next.get());
+        table_.store(next.get(), std::memory_order_release);
+        tables_.push_back(std::move(next));
+        capacity_ = capacity;
+    }
+    void insert(std::uint64_t signature, Slot slot) {
+        const std::size_t mask = index_.size() - 1;
+        for (std::size_t i = std::size_t(signature >> 32) & mask;; i = (i + 1) & mask) {
+            if (!index_[i].slotPlusOne) {
+                index_[i] = Entry{signature, slot + 1};
+                return;
+            }
+        }
+    }
+    void rehash(std::size_t capacity) {
+        std::vector<Entry> next(capacity, Entry{});
+        const std::size_t mask = capacity - 1;
+        for (const Entry& entry : index_) {
+            if (!entry.slotPlusOne) continue;
+            std::size_t i = std::size_t(entry.signature >> 32) & mask;
+            while (next[i].slotPlusOne) i = (i + 1) & mask;
+            next[i] = entry;
+        }
+        index_.swap(next);
+        index_.shrink_to_fit();
+    }
+
+    // Immutable-once-superseded slot tables; the last one is active.
+    std::vector<std::unique_ptr<Slab>> arena_;
+    std::vector<std::unique_ptr<const Slab*[]>> tables_;
+    std::atomic<const Slab* const*> table_{nullptr};
+    Slab** writable_{};
+    std::size_t capacity_{};
+    std::vector<Entry> index_;
+    std::uint32_t blocks_{};
+    std::size_t hits_{};
+    mutable std::mutex build_;
 };
 
 class Storage {
@@ -403,12 +526,11 @@ public:
     virtual std::array<float, 8> corners(Key index) const;
     virtual std::size_t bytes() const = 0;
 };
-// Shared int16 payload pool for Quant backends: identical 8^3 blocks built in
-// different chunks intern to one copy. A null pool makes the backend allocate
-// its own private pool (standalone builds and tests).
+// Quant backends resolve their band bricks through this palette. A null palette
+// makes the backend allocate a private one (standalone builds and tests).
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
                                      bool morton, double spacing, Vec origin,
-                                     const std::shared_ptr<QuantPool>& pool = {});
+                                     const std::shared_ptr<QuantPalette>& palette = {});
 
 struct Cell {
     Vec origin;
@@ -502,7 +624,8 @@ std::uint64_t newTerrainSamplingEpoch();
 // and density. Zero gives an isolated cache generation for standalone builds.
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
                                   Method method, bool morton, BuildStats& stats, const Chunk* previous = nullptr,
-                                  std::uint64_t samplingEpoch = 0, const std::shared_ptr<QuantPool>& pool = {});
+                                  std::uint64_t samplingEpoch = 0,
+                                  const std::shared_ptr<QuantPalette>& palette = {});
 void meshChunk(Chunk& chunk, bool indexField = true, const Chunk* previous = nullptr);
 
 }  // namespace voxel

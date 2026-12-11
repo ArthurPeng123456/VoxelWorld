@@ -333,7 +333,7 @@ std::size_t Clipmap::bytes() const {
 
 World::World(const Planet& planet, Method method, bool morton, double density, TerrainPreparation prepareTerrain)
     : physics(method, chunks), planet_(planet), method_(method), morton_(morton),
-      quantPool_(std::make_shared<QuantPool>()),
+      quantPalette_(std::make_shared<QuantPalette>()),
       densityShift_(voxelDensityShift(density)), publishedDensityShift_(densityShift_),
       clipmap_(densityShift_, planet.elevationRange(), &planet), prepareTerrain_(std::move(prepareTerrain)) {
     publishedClipmapBytes_ = clipmap_.bytes();
@@ -495,12 +495,14 @@ void World::build(Batch& batch, const Layout& layout) {
                 const bool forced = batch.forced.count(key) != 0;
                 built[i].chunk = buildChunk(planet_, layout, key, method_, morton_, built[i].stats,
                                             forced || previous == chunks.end() ? nullptr : previous->second.get(),
-                                            samplingEpoch, quantPool_);
+                                            samplingEpoch, quantPalette_);
             }
         });
     });
-    // Quant chunks share a pool. Finish all pool inserts before preparing
-    // colliders, whose reads must not race a vector reallocation in the pool.
+    // Quant chunks resolve their bricks through the world palette. Slots never move
+    // and the slot table is append-only, so a chunk's captured View stays valid;
+    // inserts are finished first anyway because colliders are prepared from the
+    // chunk's own tags and should observe the same bricks the query path will.
     for (auto& item : built) {
         item.chunk->indexMesh();
         item.collider = Physics::prepareTerrain(*item.chunk, method_);
@@ -615,9 +617,23 @@ std::array<int, lodCount> World::lodCounts() const {
 }
 
 TerrainMemory World::terrainMemory() const {
-    const std::size_t sharedQuantBytes = method_ == Method::Quant ? quantPool_->bytes() : 0;
+    // Quant payloads live in one palette for the whole world; charging them once
+    // here keeps every chunk's own bytes() free of double counting.
+    const std::size_t sharedQuantBytes = sharedFieldBytes();
     return {fieldBytes_ + sharedQuantBytes, physics.terrainBytes(), meshBytes_, publishedClipmapBytes_ + chunks.size() * chunkMetadata +
             publishedWindows_.capacity() * sizeof(ClipmapWindow)};
+}
+
+std::size_t World::sharedFieldBytes() const {
+    return method_ == Method::Quant ? quantPalette_->bytes() : 0;
+}
+
+std::size_t World::sharedFieldBricks() const {
+    return method_ == Method::Quant ? quantPalette_->blockCount() : 0;
+}
+
+std::size_t World::sharedFieldReferences() const {
+    return method_ == Method::Quant ? quantPalette_->blockCount() + quantPalette_->dedupHits() : 0;
 }
 
 std::size_t World::meshBytes() const {

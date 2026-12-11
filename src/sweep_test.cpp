@@ -201,7 +201,11 @@ std::size_t voxelStorageBytes(const World& world) {
     std::size_t bytes = 0;
     for (const auto& entry : world.chunks)
         if (entry.second->field) bytes += entry.second->field->bytes();
-    return bytes;
+    // Quant keeps its brick payload in one world-wide palette, and a chunk's
+    // bytes() only charges that palette when it is the sole owner. Add the
+    // shared part once so quant is measured against the same footprint rule as
+    // brick/vdb, which keep their payload inside the chunk.
+    return bytes + world.sharedFieldBytes();
 }
 
 // Per-cast metadata kept when the caller does not want the full samples: only the
@@ -310,6 +314,18 @@ SweepProfile measureSweep(const SweepRunSettings& settings, Method backend, bool
     }
     profile.voxelStorageBytes = voxelStorageBytes(world);
     profile.triangleBytes = world.physics.meshTriangleBytes();
+    if (backend == Method::Quant) {
+        profile.quantBricks = world.sharedFieldBricks();
+        profile.quantReferences = world.sharedFieldReferences();
+        // Baseline for "just store int16": every sample of every chunk, no band
+        // compression and no sharing. Constant chunks are included, because a
+        // dense int16 backend would have to store them in full too.
+        for (const auto& entry : world.chunks) {
+            if (!entry.second->field) continue;
+            const std::size_t edge = std::size_t(entry.second->cells) + 1;
+            profile.denseInt16Bytes += edge * edge * edge * sizeof(std::int16_t);
+        }
+    }
     return profile;
 }
 
@@ -477,8 +493,15 @@ void printSweepProfile(const SweepProfile& profile, std::ostream& out) {
          << (profile.buildPrepareCalls > 0 ? double(profile.lod0Built) / profile.buildPrepareCalls : 0.0)
          << " per call\n"
         << "    voxel-value storage " << double(profile.voxelStorageBytes) / 1048576.0 << " MiB, mesh triangles "
-        << double(profile.triangleBytes) / 1048576.0 << " MiB (" << profile.triangleBytes << " bytes)\n"
-        << "    total " << profile.microseconds / 1000 << " ms, mean "
+        << double(profile.triangleBytes) / 1048576.0 << " MiB (" << profile.triangleBytes << " bytes)\n";
+    if (profile.quantBricks) {
+        const double merged = profile.quantReferences
+            ? 100.0 * double(profile.quantReferences - profile.quantBricks) / double(profile.quantReferences) : 0.0;
+        out << "    palette " << profile.quantBricks << " unique bricks for " << profile.quantReferences
+            << " references (" << std::fixed << std::setprecision(2) << merged << "% merged), dense int16 would be "
+            << std::setprecision(3) << double(profile.denseInt16Bytes) / 1048576.0 << " MiB\n";
+    }
+    out << "    total " << profile.microseconds / 1000 << " ms, mean "
         << (sweeps > 0 ? profile.microseconds / sweeps : 0.0) << " us per sweep\n"
         << "    states " << profile.contact << '/' << profile.miss << '/' << profile.unresolved
         << " (contact/miss/unresolved)\n";

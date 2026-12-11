@@ -717,7 +717,7 @@ void meshChunk(Chunk& chunk, bool indexField, const Chunk* previous) {
 
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
                                   Method method, bool morton, BuildStats& stats, const Chunk* previous,
-                                  std::uint64_t samplingEpoch, const std::shared_ptr<QuantPool>& pool) {
+                                  std::uint64_t samplingEpoch, const std::shared_ptr<QuantPalette>& palette) {
     const int lod = layout.at(key);
     const int cells = chunkCells(key, lod);
     const int count = cells + 1;
@@ -731,7 +731,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     auto start = Clock::now();
     const auto storeUniform = [&](float value) {
         if (method != Method::Mesh) {
-            chunk->field = makeStorage(method, count, {value}, morton, chunk->spacing, box.lo, pool);
+            chunk->field = makeStorage(method, count, {value}, morton, chunk->spacing, box.lo, palette);
             const auto solidMask = value < 0 ? std::uint32_t((std::uint64_t(1) << cells) - 1) : 0;
             chunk->rows.assign(1, CellRow{0, solidMask});
         }
@@ -809,7 +809,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
             return chunk;
         }
     }
-    chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, pool);
+    chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, palette);
     stats.storageMs += milliseconds(start);
     start = Clock::now();
     const bool reuseInterior = priorStride == stride && previous->cells == cells && previous->rows.size() > 1 && previous->interiorMeshValid;
