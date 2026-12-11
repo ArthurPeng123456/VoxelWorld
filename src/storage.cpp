@@ -289,8 +289,14 @@ public:
 
     Quant(int count, const std::vector<float>& values, double spacing)
         : count_(count), blocks_((count + side - 1) / side),
-          band_(std::max(2.0 * spacing, std::sqrt(3.0) * spacing + 0.04)) {
-        tags_.assign(std::size_t(blocks_) * blocks_ * blocks_, tagOutside);
+          band_(std::max(2.0 * spacing, std::sqrt(3.0) * spacing + 0.04)),
+          scale_(float(band_ / 32767.0)) {
+        const std::size_t blockSlots = std::size_t(blocks_) * blocks_ * blocks_;
+        tags_.assign(blockSlots, tagOutside);
+        // Pre-reserve the worst-case payload (every block pending) so the
+        // insert path never reallocates or copies the int16 pool.
+        data_.reserve(blockSlots * volume);
+        interned_.reserve(blockSlots);
         // First mark every block that owns a sample inside the band.
         for (int z = 0; z < count_; ++z) for (int y = 0; y < count_; ++y) {
             for (int x = 0; x < count_; ++x) {
@@ -324,6 +330,8 @@ public:
             }
         }
         tags_.shrink_to_fit();
+        // Reserve above was a worst-case ceiling to avoid mid-build reallocations;
+        // shrink back to the actual payload so bytes() reports real resident size.
         data_.shrink_to_fit();
     }
     float get(int x, int y, int z) const override {
@@ -338,17 +346,18 @@ public:
             result.fill((tag == tagOutside ? 1.0f : -1.0f) * float(band_));
             return result;
         }
-        // One tag read plus one contiguous plane pair per z slice when all eight
-        // corners stay inside this block; the corner at index 7 belongs to the
-        // next block, so that case falls back to the generic path.
-        if (((p.x | p.y | p.z) & (side - 1)) != side - 1) {
-            const std::int16_t* start = &data_[std::size_t(tag - tagData) * volume + local(p.x, p.y, p.z)];
-            constexpr int row = side, plane = side * side;
-            return {decode(start[0]), decode(start[1]), decode(start[row]), decode(start[row + 1]),
-                    decode(start[plane]), decode(start[plane + 1]), decode(start[plane + row]),
-                    decode(start[plane + row + 1])};
+        // A corner on the block boundary belongs to the next block; fall back
+        // to the generic per-corner get() in that case.
+        if (((p.x | p.y | p.z) & (side - 1)) == side - 1) return Storage::corners(p);
+        // Morton payload: resolve each corner by its interleaved offset.
+        const std::size_t base = std::size_t(tag - tagData) * volume;
+        for (int i = 0; i < 8; ++i) {
+            const int cx = p.x + (i & 1);
+            const int cy = p.y + ((i >> 1) & 1);
+            const int cz = p.z + (i >> 2);
+            result[i] = decode(data_[base + local(cx, cy, cz)]);
         }
-        return Storage::corners(p);
+        return result;
     }
     std::size_t bytes() const override {
         return sizeof(*this) + tags_.capacity() * sizeof(std::uint32_t) + data_.capacity() * sizeof(std::int16_t);
@@ -385,15 +394,22 @@ private:
         if (scaled == 0) return value > 0 ? 1 : -1;
         return std::int16_t(scaled);
     }
-    float decode(std::int16_t value) const { return float(value) * float(band_ / 32767.0); }
+    float decode(std::int16_t value) const { return float(value) * scale_; }
     std::size_t block(int x, int y, int z) const {
         return (std::size_t(z) / side * blocks_ + std::size_t(y) / side) * blocks_ + std::size_t(x) / side;
     }
+    // Morton (Z-order) offset inside an 8^3 block: bits interleave as
+    // x0 y0 z0 x1 y1 z1 x2 y2 z2. Neighbouring voxels stay close in the
+    // payload, which reduces cache misses on sweep and corner queries.
     static std::size_t local(int x, int y, int z) {
-        return (std::size_t(z % side) * side + y % side) * side + x % side;
+        const int lx = x % side, ly = y % side, lz = z % side;
+        return std::size_t((lx & 1) | ((ly & 1) << 1) | ((lz & 1) << 2)
+                         | ((lx & 2) << 2) | ((ly & 2) << 3) | ((lz & 2) << 4)
+                         | ((lx & 4) << 4) | ((ly & 4) << 5) | ((lz & 4) << 6));
     }
     int count_, blocks_;
     double band_;
+    float scale_;
     std::vector<std::uint32_t> tags_;
     std::vector<std::int16_t> data_;
     std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> interned_;
