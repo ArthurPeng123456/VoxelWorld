@@ -91,11 +91,14 @@ int main() {
             const Vec wall=region.direction(center+(dot(summit,region.across)>0?1010:-1010),y);
             const auto face=planet.sampleSurface(wall);
             const Vec tangent=unit(region.across-wall*dot(region.across,wall));
-            const double step=.35/planetRadius;
-            const double derivative=(planet.elevation(unit(wall+tangent*step))-planet.elevation(unit(wall-tangent*step)))/.70;
+            const double step=.06/planetRadius;
+            const double derivative=(planet.elevation(unit(wall+tangent*step))-planet.elevation(unit(wall-tangent*step)))/.12;
             const auto fromNormal=-dot(face.normal,tangent)/dot(face.normal,wall)*(planetRadius+face.elevation)/planetRadius;
             check(std::abs(derivative-fromNormal)<.055 && std::abs(derivative)>.65,
                   "gorge normals match a steep, differentiable height field");
+            const auto simplified=planet.sampleSurface(wall,64);
+            check(simplified.elevation==face.elevation && length(simplified.normal-face.normal)>.003,
+                  "coarse LOD filters rock micro-normals while keeping the same SDF surface");
             const auto alpine=vegetationElevationBands(planet.climate(summit,height),height);
             check(alpine.tree==0 && alpine.shrub==0 && alpine.grass==0 && alpine.stone==0,
                   "persistent summit snow excludes soil plants and loose scree instances");

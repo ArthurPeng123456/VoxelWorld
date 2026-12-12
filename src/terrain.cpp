@@ -301,7 +301,7 @@ double Planet::sdfVariation(Vec center,double radius) const {
     const double angularReach=radius*planetRadius/minimumRadius;
     const bool alpine=preset_==TerrainPreset::Ecology &&
         (angularReach>62000 || alpineRegionNear(center/centerRadius,48900+angularReach));
-    return radius*(1+(alpine?28:12)*planetRadius/minimumRadius)+.01;
+    return radius*(1+(alpine?33:12)*planetRadius/minimumRadius)+.01;
 }
 
 Vec Planet::invokerDirection(int index, double frame) const {

@@ -1399,6 +1399,38 @@ private:
         return highest;
     }
 
+    std::pair<Camera,Vec> alpineRockView() const {
+        const auto& r=planet_.alpineRegion();
+        const auto summit=alpineSummit(r);
+        Vec ground,up,normal;
+        double best=-1e9;
+        for (int y=-2400;y<=2400;y+=200) for (int x=900;x<=3600;x+=95) {
+            const double along=summit.y+y;
+            const Vec d=r.direction(r.canyonCenter(along)+std::copysign(double(x),summit.x),along);
+            const auto surface=planet_.sampleSurface(d);
+            const auto weather=planet_.climate(d,surface.elevation);
+            const double grade=1-dot(d,surface.normal);
+            const double score=-std::abs(surface.elevation-(weather.snowline-30))/920-
+                               2.1*std::abs(grade-.36)+.27*dot(sunlightAt(d),surface.normal);
+            if (score>best) {
+                best=score;
+                up=d;
+                ground=d*(planetRadius+surface.elevation);
+                normal=surface.normal;
+            }
+        }
+        auto view=camera();
+        const Vec along=unit(r.along-normal*dot(r.along,normal));
+        view.eye=ground+normal*11+up*8-along*19;
+        view.eye=view.eye+up*std::max(0.0,5.0-double(planet_.sdf(view.eye)));
+        view.forward=unit(ground+along*77+up*6+normal*8-view.eye);
+        view.right=unit(cross(view.forward,up));
+        view.up=cross(view.right,view.forward);
+        view.nearPlane=.20;
+        view.sunDirection=sunlightAt(view.eye);
+        return {view,ground};
+    }
+
     void moveEcologyView(const Camera& view,Vec ground) {
         detachInvoker();
         invokers_[selected_]=invokerLodSources_[selected_]=ground;
@@ -1461,11 +1493,17 @@ private:
         for (int x=-10500;x<=10500;x+=420) sampleCover(x,summit.y);
         sampleCover(r.canyonCenter(-7900),-7900);
         sampleCover(summit.x,summit.y);
-        constexpr std::array names{"gorge", "overlook", "summits"};
+        constexpr std::array names{"gorge", "overlook", "summits", "rock-detail"};
+        std::ofstream mesh(opts_.captures/"alpine-mesh.csv");
+        mesh << "view,anchor_elevation_m,anchor_distance_m,anchor_spacing_m,summit_distance_m,summit_spacing_m\n";
+        const Vec summitPosition=planet_.surface(r.direction(summit.x,summit.y));
         for (int i=0;i<int(names.size());++i) {
-            auto [view,ground]=alpineView(i);
+            auto [view,ground]=i==3?alpineRockView():alpineView(i);
             moveEcologyView(view,ground);
             updateTerrain(false);
+            mesh << names[i] << ',' << length(ground)-planetRadius << ',' << length(view.eye-ground) << ','
+                 << world_->terrainSpacingAt(ground).value_or(-1) << ',' << length(view.eye-summitPosition) << ','
+                 << world_->terrainSpacingAt(summitPosition).value_or(-1) << '\n';
             const auto start=Clock::now();
             do { drawTerrain(view,{}); } while (milliseconds(start)<2550);
             drawTerrain(view,{},opts_.captures/(std::string(names[i])+".bmp"),true);
@@ -1504,7 +1542,7 @@ private:
         const auto warm=Clock::now();
         do { drawTerrain(path(0),{}); } while (milliseconds(warm)<2500);
         std::ofstream frames(opts_.captures/"alpine-flight.csv");
-        frames << "t,frame_ms,gpu_ms,overlap_pages,terrain_revision,pending,capture\n";
+        frames << "t,frame_ms,gpu_ms,overlap_pages,terrain_revision,pending,capture,published_chunks,update_ms,selection_ms,sampling_ms\n";
         renderer_->setFramePipelining(true);
         const auto start=Clock::now();
         double lastRequest=-500;
@@ -1515,7 +1553,8 @@ private:
             const double elapsed=milliseconds(start), t=std::clamp(elapsed/14500,0.0,1.0);
             const auto view=path(t);
             flight_.reset(view.eye,view.forward,unit(view.eye));
-            if (auto ready=world_->pollUpdate([&] { return stagePreparedTerrain(false); })) applyTerrain(*ready,false);
+            const auto ready=world_->pollUpdate([&] { return stagePreparedTerrain(false); });
+            if (ready) applyTerrain(*ready,false);
             if (!world_->updatePending() && !sentFinal && elapsed-lastRequest>=340 && requestTerrainUpdate(view.eye)) {
                 lastRequest=elapsed;
                 sentFinal=t>=1;
@@ -1527,7 +1566,9 @@ private:
             else if (overlap && overlapCaptures<3) image=opts_.captures/("blend-"+std::to_string(overlapCaptures++)+".bmp");
             drawTerrain(view,{},image);
             frames << t << ',' << milliseconds(begins) << ',' << renderer_->materialGpuTiming().totalMs << ',' << overlap
-                   << ',' << world_->terrainRevision() << ',' << world_->updatePending() << ',' << !image.empty() << '\n';
+                   << ',' << world_->terrainRevision() << ',' << world_->updatePending() << ',' << !image.empty() << ','
+                   << (ready?ready->build.built:0) << ',' << (ready?ready->updateMs:0) << ','
+                   << (ready?ready->selectMs:0) << ',' << (ready?ready->build.sampleMs:0) << '\n';
             if (sentFinal && !world_->updatePending() && !renderer_->terrainTransitionActive()) break;
             if (elapsed>90000) throw std::runtime_error("Alpine flight terrain streaming timed out");
         }
@@ -1586,6 +1627,23 @@ private:
         renderer_->resetTemporalHistory();
         for (int frame=0;frame<24;++frame) drawTerrain(shadowView, {});
         drawTerrain(shadowView, {}, opts_.captures / "meadow-aa-enabled.bmp");
+
+        auto shadowRange=shadowView;
+        const Vec shadowUp=unit(shadowRange.eye);
+        shadowRange.eye=shadowRange.eye+shadowUp*5;
+        shadowRange.forward=unit(shadowRange.forward-shadowUp*.20);
+        shadowRange.up=cross(shadowRange.right,shadowRange.forward);
+        shadowRange.settings.ecologyContactShadows=opts_.render.ecologyContactShadows;
+        const auto takeShadowRange=[&](const char* label) {
+            renderer_->resetTemporalHistory();
+            for (int frame=0;frame<18;++frame) drawTerrain(shadowRange,{});
+            drawTerrain(shadowRange,{},opts_.captures/label,true);
+        };
+        takeShadowRange("shadow-handoff.bmp");
+        shadowRange.settings.ecologyContactShadows=false;
+        takeShadowRange("shadow-canopy-only.bmp");
+        shadowRange.settings.shadowsEnabled=false;
+        takeShadowRange("shadow-handoff-off.bmp");
 
         const Vec radial = unit(view.eye);
         view.eye = view.eye + radial*3.2;

@@ -3,15 +3,6 @@
 static const float3 meadowPrimary = float3(.1482,.0437,.1064);
 static const float3 meadowCross = float3(-.04002,.0552,.0138);
 
-float3 alpineRock(float3 relative,float altitude,float macro,float footprint) {
-    const float fracture=surfaceNoise3(relative,3);
-    const float stratification=.5+.5*sin(altitude*.041 + 5.1*macro + 1.7*fracture);
-    const float bedding=lerp(.47,stratification,1-smoothstep(5,34,footprint));
-    const float grit=lerp(.5,fracture,1-smoothstep(.95,14,footprint));
-    const float3 slate=lerp(float3(.143,.153,.165),float3(.327,.296,.269),.24+.56*macro);
-    return slate*(.77+.34*bedding+.28*grit);
-}
-
 float meadowPlantDrift(float3 relative, float3 radial) {
     // Placement projects onto the reference sphere. Remove local elevation
     // here so flowers and the terrain feature occupy the same world patch.

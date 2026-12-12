@@ -46,46 +46,13 @@ MaterialTargets evaluateSurfaceGrad(float3 relative,float3 derivativeX,float3 de
     float roughness=normalData.w,footprint=metersPerPixel/max(0.24,dot(normal,-normalize(relative)));
     float3 albedo;
     if(terrainParams.x>2.5 && sunlight.w<0.5) {
-        const float warm = source.r * 55 - 25;
-        const float wet = source.g, rocky = source.b;
-        const float plants = smoothstep(.25,.38,wet) * smoothstep(-4,6,warm);
-        const float trees = smoothstep(.50,.70,wet) * smoothstep(0,12,warm);
-        const float altitude=length(planetEyeHi.xyz+(planetEyeLo.xyz+relative))-atmosphere.x;
-        const float latitude=asin(saturate(abs(radial.z)))*.636619772;
-        const float snowline=max(1180,5050-4780*pow(latitude,1.22)-300*(wet-.5));
-        const float snow=smoothstep(snowline-180,snowline+380,altitude);
-        const float macro = lerp(.5, surfaceNoise3(relative,1), 1-smoothstep(12,68,footprint));
-        const float chip = smoothstep(.31,.72,rocky + (macro-.5)*.24);
-        const float3 sand = lerp(float3(.47,.30,.129), float3(.58,.398,.198), macro);
-        const float3 gravel = lerp(float3(.285,.244,.183), float3(.39,.328,.241), macro);
-        const float slope = 1-saturate(dot(normal,radial));
-        const float turf = plants*(1-smoothstep(.18,.44,slope));
-        const float tussocks = surfaceNoise3(relative,4);
-        const float pattern = lerp(.5,tussocks,1-smoothstep(1.8,9,footprint));
-        const float wave = .5 + (meadowGust(relative,ecologyWind.x)-.5) * ecologyWind.z *
-                           (1-smoothstep(3.5,13,footprint));
-        const float3 meadow = lerp(float3(.151,.252,.058),float3(.258,.366,.094),
-                                    saturate(.15+.28*macro+.22*pattern+.44*wave));
-        const float drift = meadowPlantDrift(relative,radial);
-        const float silver=smoothstep(.15,.56,drift)*smoothstep(.32,.40,wet)*(1-smoothstep(.57,.67,wet));
-        const float flowers=smoothstep(.12,.49,-drift)*smoothstep(.36,.43,wet);
-        const float3 canopy=lerp(meadow,float3(.34,.305,.168),.26*silver)+flowers*float3(.017,-.024,.033);
-        const float3 growth = lerp(canopy,float3(.111,.227,.071)*lerp(.83,1.11,macro),trees);
-        const float rockFace=smoothstep(.10,.40,slope+.16*(macro-.5));
-        const float cover=snow*(1-rockFace*(.85+.13*chip));
-        const float cliff=smoothstep(.13,.52,slope)*(.58+.42*smoothstep(730,2150,altitude));
-        const float3 slate=alpineRock(relative,altitude,macro,footprint);
-        albedo = lerp(lerp(lerp(sand,gravel,chip),growth,turf),slate,cliff);
-        albedo = lerp(albedo, lerp(float3(.61,.72,.82),float3(.83,.89,.92),macro),cover);
-        roughness = lerp(.91,.82,cover);
-        // Reuse material gradients and grain while retaining the biome palette.
-        if(materialMode.x>=0.5 && detail>0.01) {
-            const MaterialDetail grain = readMaterialDetail(relative,normal,derivativeX,derivativeY,screenPixel);
-            const float tone = dot(grain.color.rgb,float3(.299,.587,.114))-.5;
-            albedo *= 1 + tone * lerp(.62,.22,cover) * detail;
-            const float3 gradient = grain.gradient * materialDetail.y * lerp(.32,.13,cover) * detail;
-            normal = normalize(normal - (gradient-normal*dot(normal,gradient)));
-        }
+        const float lengths=max(length(derivativeX),length(derivativeY));
+        footprint=max(footprint,min(lengths,footprint*3));
+        const float gradientLimit=min(1,footprint*1.8/max(lengths,1e-6));
+        float meadow;
+        albedo=ecologyTerrainMaterial(relative,radial,derivativeX*gradientLimit,derivativeY*gradientLimit,
+                                     screenPixel,source.rgb,footprint,normal,roughness,meadow);
+        source.a=meadow;
     } else if(terrainParams.x>0.5 && sunlight.w<0.5)
         albedo=geologyMaterial(radial,relative,source.rgb,footprint,detail,normal,roughness);
     else albedo=terrainAlbedo(code,source.rg,detail);
@@ -220,12 +187,16 @@ float4 deferredPS(Sky input) : SV_Target {
     }
     float4 shadedNormal=resolvedMaterialNormal.Load(int3(pixel,0));
     normal=normalize(shadedNormal.xyz);roughness=shadedNormal.w;
-    albedo=resolvedMaterialColor.Load(int3(pixel,0)).rgb;
+    const float4 resolved=resolvedMaterialColor.Load(int3(pixel,0));
+    albedo=resolved.rgb;
     float diffuse = max(0, dot(normal, sunlight.xyz));
     float shadow = visibility(relative, shadowNormal, viewDepth);
     if (terrainParams.x > 2.5) {
         shadow=min(shadow,ecologyDistanceVisibility(relative,distance));
-        shadow=min(shadow,ecologyContactVisibility(relative,viewDepth,distance));
+        float canopy=0;
+        if (code<252 && sunlight.w<.5) canopy=resolved.a;
+        else if (code==252 && gMotion.Load(int3(pixel,0)).w>256.5) canopy=1;
+        shadow=min(shadow,ecologyGroundVisibility(relative,viewDepth,distance,canopy));
     }
     if (code < 252) shadow *= cloudGroundShadow(planetEyeHi.xyz + (planetEyeLo.xyz + relative));
     if (code == 252) diffuse += .23 * max(0, -dot(normal,sunlight.xyz));

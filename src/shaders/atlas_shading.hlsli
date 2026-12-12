@@ -67,5 +67,9 @@ MaterialTargets atlasResolvePS(Sky input) {
     if(color.a<0.999)return evaluateSurfaceGrad(relative,derivativeX,derivativeY,normalData,source,input.clip.xy);
     MaterialTargets result;result.color=color;
     result.normal=atlasNormal.SampleLevel(historySampler,uv,0);
+    if (terrainParams.x>2.5 && sunlight.w<.5 && source.a*255<251.5) {
+        const float3 radial=normalize(planetEyeHi.xyz+(planetEyeLo.xyz+relative));
+        result.color.a=ecologyCanopy(source.rgb,1-saturate(dot(normalData.xyz,radial)));
+    }
     result.normal.xyz=normalize(result.normal.xyz);return result;
 }

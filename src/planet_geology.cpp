@@ -48,13 +48,17 @@ AlpineSample alpineProfile(const AlpineRegion& region, double x, double y, doubl
     for (unsigned i=0;i<region.summitCount;++i) {
         const auto& s=region.summits[i];
         const double dy=(y-s.y)/s.along, dx=(x-s.x)/s.across+s.shear*dy;
-        if (std::abs(dx)>1.18 || std::abs(dy)>1.18) continue;
+        if (std::abs(dx)>1.01 || std::abs(dy)>1.01) continue;
         // Oblique ribs taper into a rounded few-meter summit, with steep faces on either side.
-        const double distance=std::sqrt(dx*dx+dy*dy+.018*dx*dy+0.000006) +
-                              .14*std::abs(dx+.51*dy);
-        const double t=std::max(0.0,1-distance);
-        const double peak=s.relief*t*(.29+.71*t);
-        if (peak>0 && peaks>0) {
+        const double shoulder=dx+(s.shear+.44)*dy;
+        const double distance=std::sqrt(dx*dx+dy*dy+.018*dx*dy+0.000006)+
+                              .12*std::abs(shoulder)+.077*std::abs(dy-.64*dx);
+        if (distance>=1) continue;
+        const double t=1-distance;
+        const double buttress=smooth(.14,.33,t)*(1-smooth(.54,.84,t))*
+                               (1-smooth(.07,.39,std::abs(shoulder)));
+        const double peak=s.relief*(t*(.29+.71*t)+.063*buttress);
+        if (peaks>0) {
             const double saddle=std::max(0.0,118-std::abs(peaks-peak))/118;
             peaks=std::max(peaks,peak)+saddle*saddle*29.5;
         } else peaks=std::max(peaks,peak);
@@ -67,10 +71,11 @@ AlpineSample alpineProfile(const AlpineRegion& region, double x, double y, doubl
     const double width=270+105*(.5+.5*std::cos(y/1700-region.phase));
     const double talus=smooth(width*.76,width+620,std::abs(side))*(1-smooth(width+1450,width+3200,std::abs(side)));
     const double erosion=std::max(.20+.80*smooth(400,4150,peaks+walls*.36),.85*talus);
-    const double upland=region.canyonFloor(y)+290+walls+peaks+rib*shoulders+detail*erosion;
+    const double floor=region.canyonFloor(y);
+    const double upland=floor+290+walls+peaks+rib*shoulders+detail*erosion;
     const double wall= smooth(width,width+1450,std::abs(side));
     const double incision=1-(1-wall)*(1-smooth(15400,21200,std::abs(y)));
-    const double bed=region.canyonFloor(y)+detail*.095+33*smooth(70,width,std::abs(side));
+    const double bed=floor+detail*.095+33*smooth(70,width,std::abs(side));
     return {mixHeight(bed,upland,incision),blend,mixHeight(.095,erosion,incision)};
 }
 
@@ -393,7 +398,7 @@ double Planet::geologyNoise(Vec p, Vec& gradient, unsigned layer) const {
                                        (int(origin.z) + dz) & (cells - 1))]);
     };
     struct Lattice { std::uint64_t generation{}; Vec origin; std::array<double, 8> values; };
-    static thread_local std::array<Lattice, 9> lattices{};
+    static thread_local std::array<Lattice, 15> lattices{};
     auto& lattice = lattices[layer];
     if (lattice.generation != geologyGeneration_ || lattice.origin.x != origin.x ||
         lattice.origin.y != origin.y || lattice.origin.z != origin.z) {
@@ -444,28 +449,49 @@ double Planet::sampleGeology(Vec d, Vec& gradient, double* craterMaterial, doubl
         if (!region) return base;
         const double inverseSpan=planetRadius/region->span;
         const double x=dot(d,region->across)*inverseSpan, y=dot(d,region->along)*inverseSpan;
-        Vec gullyGradient, ridgeGradient, fineGradient, fractureGradient, screeGradient;
-        const double gully=geologyNoise<withGradient>(d*(planetRadius/1680)+Vec{23,91,61},gullyGradient,6);
-        const double spurs=geologyNoise<withGradient>(d*(planetRadius/632)+Vec{72,31,94},ridgeGradient,7);
-        const double grit=geologyNoise<withGradient>(d*(planetRadius/191)+Vec{96,54,28},fineGradient,8);
-        const double fractures=geologyNoise<withGradient>(d*(planetRadius/71)+Vec{56,13,82},fractureGradient,4);
-        const double scree=geologyNoise<withGradient>(d*(planetRadius/21)+Vec{15,68,47},screeGradient,5);
-        const double detail=406*(std::abs(gully)-.39)+213*(std::abs(spurs)-.40)+73*grit+
-                            20*(std::abs(fractures)-.42)+5.1*scree;
+        if (x*x+y*y>=alpineRadius*alpineRadius) return base;
+        struct ErosionBand { double period, relief, cut, width; Vec offset; };
+        constexpr ErosionBand bands[]{
+            {1680,342,112,.33,{23,91,61}}, {632,166,37,.29,{72,31,94}},
+            {191,71,0,1,{96,54,28}}, {54,16,6.4,.26,{56,13,82}},
+            {13.5,3.8,1.72,.30,{15,68,47}}, {2.65,.64,0,1,{36,21,87}}
+        };
+        double detail=0;
+        Vec erosionGradient;
+        for (unsigned i=0;i<std::size(bands);++i) {
+            const auto& b=bands[i];
+            const double frequency=planetRadius/b.period;
+            const double resolved=withGradient?1-smooth(.125*b.period,.48*b.period,spacing):0;
+            Vec slope;
+            const Vec point=d*frequency+b.offset;
+            const double noise=resolved>0?geologyNoise<true>(point,slope,9+i):geologyNoise<false>(point,slope,9+i);
+            const double positive=std::abs(noise);
+            double channelSlope=0;
+            const double channel=ramp<withGradient>(.022,b.width,positive,channelSlope);
+            double bandHeight=noise, shapeSlope=1;
+            if (b.period<3) {
+                double bevelSlope;
+                const double ledge=ramp<withGradient>(.24,.72,.5+.5*noise,bevelSlope);
+                bandHeight=.53*noise+.91*(ledge-.5);
+                if constexpr (withGradient) shapeSlope=.53+.455*bevelSlope;
+            }
+            if (b.cut>0) bandHeight=positive-.37;
+            detail+=b.relief*bandHeight-b.cut*(1-channel);
+            if constexpr (withGradient) {
+                if (resolved>0) {
+                    const double sign=noise<0?-1:noise>0?1:0;
+                    const double response=b.cut>0?sign*(b.relief+b.cut*channelSlope):b.relief*shapeSlope;
+                    erosionGradient=erosionGradient+slope*(response*frequency*resolved);
+                }
+            }
+        }
         const auto m=alpineProfile(*region,x,y,detail);
         if constexpr (withGradient) {
             constexpr double delta=.25;
             const auto raised=[&](const AlpineSample& sample) { return mixHeight(base,sample.height,sample.blend); };
             const double dx=(raised(alpineProfile(*region,x+delta,y,detail))-raised(alpineProfile(*region,x-delta,y,detail)))/(2*delta);
             const double dy=(raised(alpineProfile(*region,x,y+delta,detail))-raised(alpineProfile(*region,x,y-delta,detail)))/(2*delta);
-            const auto sign=[](double v) { return v>0?1:v<0?-1:0; };
-            const auto resolved=[&](double period) { return 1-smooth(.125*period,.48*period,spacing); };
-            const Vec erosion=gullyGradient*(sign(gully)*406*planetRadius/1680*resolved(1680))+
-                              ridgeGradient*(sign(spurs)*213*planetRadius/632*resolved(632))+
-                              fineGradient*(73*planetRadius/191*resolved(191))+
-                              fractureGradient*(sign(fractures)*20*planetRadius/71*resolved(71))+
-                              screeGradient*(5.1*planetRadius/21*resolved(21));
-            gradient=gradient*(1-m.blend)+(region->across*dx+region->along*dy)*inverseSpan+erosion*(m.blend*m.detailWeight);
+            gradient=gradient*(1-m.blend)+(region->across*dx+region->along*dy)*inverseSpan+erosionGradient*(m.blend*m.detailWeight);
         }
         const double height=mixHeight(base,m.height,m.blend);
         // High ridges approach an Earth-sized summit altitude gradually.

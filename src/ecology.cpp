@@ -220,14 +220,15 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
                     size = .65+.54*r;
                 }
             }
-            const double sink = family == 0 ? 0.36 : family == 3 ? 0.07 : 0.085;
+            const double sink = family == 0 ? 0.36 : family == 3 ? .028+.092*size : .085;
             const auto normal = carpet ? surface.normal : planet.sampleSurface(dir).normal;
             const double slope = dot(normal,dir);
             const double support = family == 0 ? smooth(.69,.89,slope) : family == 3 ? smooth(.45,.67,slope) :
                                    family == 1 ? smooth(.56,.76,slope) : smooth(.67,.86,slope);
             if (rand01(hash ^ 17829)>support) continue;
-            const Vec up = family == 0 ? dir : unit(dir * 0.54 + normal * 0.46, dir);
-            result.push_back(pack(dir * (planetRadius + surface.elevation - sink), up, kind, size,
+            const Vec up = family == 0 ? dir : family == 3 ? normal : unit(dir * 0.54 + normal * 0.46, dir);
+            const Vec anchor=dir*(planetRadius+surface.elevation)-(family==3?normal:dir)*sink;
+            result.push_back(pack(anchor, up, kind, size,
                                   tau * rand01(hash ^ 7719), 0.78 + 0.38 * rand01(hash ^ 195)));
         }
     }

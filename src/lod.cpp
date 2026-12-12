@@ -374,11 +374,19 @@ AdaptiveLayout::AdaptiveLayout(const Planet& planet, const std::vector<LodSource
                 const int target = source.centerOnly && finer < levels - 1 ? 0 : finer;
                 if (target < source.minimumLod) continue;
                 bool requested=overlaps(target == 0 ? centerBox : fineBox, footprints[i][target]);
-                if (!requested && source.lookDetail && !source.centerOnly && spacing>=4 && spacing<=512 &&
-                    overlaps(box.expanded(splat(std::min(36000.0,spacing*236))),footprints[i][target])) {
-                    const double relief=planet.alpineDetail(box.center(),length(box.hi-box.lo)*.5);
-                    const double reach=std::min(36000.0,spacing*(152+84*relief));
-                    requested=relief>0 && overlaps(box.expanded(splat(reach)),footprints[i][target]);
+                if (!requested && source.lookDetail && !source.centerOnly && spacing>=1 && spacing<=512) {
+                    const bool closeDetail=spacing<4;
+                    const double distantBonus=spacing>=16?12:0;
+                    const double maxReach=std::min(36000.0,spacing*(closeDetail?114:236+distantBonus));
+                    const auto& focus=footprints[i][target];
+                    if (overlaps(box.expanded(splat(maxReach)),focus)) {
+                        const double relief=planet.alpineDetail(box.center(),length(box.hi-box.lo)*.5);
+                        const double ridge=std::clamp((relief-.72)/.28,0.0,1.0);
+                        const double reach=std::min(maxReach,spacing*(closeDetail?86+28*relief:
+                            152+84*relief+distantBonus*ridge));
+                        const double minimumRelief=closeDetail?.60:spacing<16?.45:0;
+                        requested=relief>minimumRelief && overlaps(box.expanded(splat(reach)),focus);
+                    }
                 }
                 if (requested)
                     nearer.push_back(i);

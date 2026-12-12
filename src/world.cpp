@@ -152,9 +152,9 @@ std::set<Key> Clipmap::update(const std::vector<Vec>& invokers, bool global, std
             const double spacing=std::ldexp(gridSpacing(densityShift_),lod);
             const Vec position = invokers[i];
             const bool detail=planet_ && planet_->preset()==TerrainPreset::Ecology && forecast.detailCamera==i &&
-                spacing>=4 && spacing<=512 && planet_->alpineRegionNear(unit(position),72000);
+                spacing>=1 && spacing<=512 && planet_->alpineRegionNear(unit(position),72000);
             const double nominal=lodSideLength(lod0Cells, densityShift_, lod) / 2;
-            const double radius=detail?std::max(nominal,std::min(36000.0,spacing*176)):nominal;
+            const double radius=detail?std::max(nominal,std::min(36000.0,spacing*(spacing<4?104:176))):nominal;
             const double step = lodAnchorStep(radius, lod, densityShift_);
             const bool windowPhased = phased && globalWindows_[index].enabled && enabled;
             const double margin = step / 8;
