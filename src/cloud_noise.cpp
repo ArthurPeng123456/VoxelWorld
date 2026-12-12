@@ -74,4 +74,23 @@ std::vector<CloudNoiseMip> makeCloudNoise() {
     return result;
 }
 
+std::vector<CloudStormSite> makeCloudStormSites(std::uint32_t seed) {
+    constexpr int candidates=28672;
+    constexpr double goldenAngle=2.399963229728653;
+    std::vector<CloudStormSite> sites;
+    const double rotation=random(hash(1,0,0,257,seed))*6.283185307179586;
+    for (int i=0;i<candidates;++i) {
+        const double z=1-2*(i+.5)/candidates;
+        const double radius=std::sqrt(1-z*z);
+        const double phi=rotation+i*goldenAngle;
+        const auto draw=[&](std::uint32_t salt) { return random(hash(i,i/257,i/66049,257,seed^salt)); };
+        const double latitude=std::abs(z);
+        const double convection=.12+.24*(1-latitude*latitude)-.15*std::exp(-std::pow((latitude-.49)/.13,2));
+        if (draw(4283)>convection) continue;
+        sites.push_back({{radius*std::cos(phi),radius*std::sin(phi),z},3800+2700*draw(719),
+                         6900+4200*draw(197),draw(793),.66+.34*draw(1277)});
+    }
+    return sites;
+}
+
 } // namespace voxel

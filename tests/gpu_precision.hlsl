@@ -39,8 +39,11 @@ void precisionCS(uint id : SV_DispatchThreadID) {
         DF3 observerB = df3Add(p, df3(float3(-4600, 350000, -8500), 0));
         DF3 sampleA = df3Add(observerA, df3(float3(-72000, 420, -10000), 0));
         DF3 sampleB = df3Add(observerB, df3(float3(4600, -350000, 8500), 0));
-        result.density.x = cloudSample(sampleA.hi + sampleA.lo, result.geometry.x, 80, 80);
-        result.density.y = cloudSample(sampleB.hi + sampleB.lo, result.geometry.x, 80, 80);
+        const float3 pointA=sampleA.hi+sampleA.lo, pointB=sampleB.hi+sampleB.lo;
+        result.density.x=cloudSample(pointA,result.geometry.x,80,80,0);
+        result.density.y=cloudSample(pointB,result.geometry.x,80,80,0);
+        result.density.z=cloudSample(pointA,result.geometry.x,80,80,1);
+        result.density.w=cloudSample(pointB,result.geometry.x,80,80,1);
     }
     results[id] = result;
 }

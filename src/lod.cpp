@@ -356,6 +356,7 @@ AdaptiveLayout::AdaptiveLayout(const Planet& planet, const std::vector<LodSource
         if (sources[i].minimumLod < levels) candidates[top].push_back(i);
     const int fallback = candidates[top].empty() ? top : levels;
     const auto elevation = planet.elevationRange();
+    const bool terrainError=planet.preset()==TerrainPreset::Ecology;
     std::array<std::vector<Leaf>, lodCount> levelsToBalance;
     visits = 0;
     const auto select = [&](const auto& self, Key key, std::size_t index) -> void {
@@ -368,23 +369,27 @@ AdaptiveLayout::AdaptiveLayout(const Planet& planet, const std::vector<LodSource
             const auto fineBox = box.expanded(splat(reaches[finer]));
             const auto centerBox = box.expanded(splat(reaches[0]));
             const double spacing=std::ldexp(gridSpacing(densityShift),finer);
+            double terrainRelief=-1;
             for (std::size_t i : candidates[key.level]) {
                 const auto& source = sources[i];
                 if (source.minimumLod > finer) continue;
                 const int target = source.centerOnly && finer < levels - 1 ? 0 : finer;
                 if (target < source.minimumLod) continue;
                 bool requested=overlaps(target == 0 ? centerBox : fineBox, footprints[i][target]);
-                if (!requested && source.lookDetail && !source.centerOnly && spacing>=1 && spacing<=512) {
+                if (!requested && terrainError && !source.centerOnly && spacing>=1 && spacing<=512 &&
+                    (source.lookDetail || spacing>=16)) {
                     const bool closeDetail=spacing<4;
-                    const double distantBonus=spacing>=16?12:0;
-                    const double maxReach=std::min(36000.0,spacing*(closeDetail?114:236+distantBonus));
+                    const double distantBonus=spacing>=16?20:0;
+                    const double viewReach=closeDetail?114:236+distantBonus;
+                    const double maxReach=source.lookDetail?std::min(36000.0,spacing*viewReach):std::min(16000.0,spacing*154);
                     const auto& focus=footprints[i][target];
                     if (overlaps(box.expanded(splat(maxReach)),focus)) {
-                        const double relief=planet.alpineDetail(box.center(),length(box.hi-box.lo)*.5);
+                        if (terrainRelief<0) terrainRelief=planet.alpineDetail(box.center(),length(box.hi-box.lo)*.5);
+                        const double relief=terrainRelief;
                         const double ridge=std::clamp((relief-.72)/.28,0.0,1.0);
-                        const double reach=std::min(maxReach,spacing*(closeDetail?86+28*relief:
-                            152+84*relief+distantBonus*ridge));
-                        const double minimumRelief=closeDetail?.60:spacing<16?.45:0;
+                        const double viewScale=closeDetail?86+28*relief:152+84*relief+distantBonus*ridge;
+                        const double reach=std::min(maxReach,spacing*(source.lookDetail?viewScale:104+50*relief));
+                        const double minimumRelief=source.lookDetail?(spacing<16?.48:.13):.72;
                         requested=relief>minimumRelief && overlaps(box.expanded(splat(reach)),focus);
                     }
                 }

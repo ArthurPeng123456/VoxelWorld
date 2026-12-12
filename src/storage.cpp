@@ -357,7 +357,7 @@ private:
     }
 
     float exactSample(float value, Key p) const {
-        return deferred_ && std::isinf(value) ? deferred_->sdf(origin_ + asVec(p) * spacing_) : value;
+        return deferred_ && std::isinf(value)?deferred_->sdf(origin_+asVec(p)*spacing_,spacing_):value;
     }
 
     static bool identical(const Children& words) {

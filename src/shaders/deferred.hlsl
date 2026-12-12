@@ -50,8 +50,9 @@ MaterialTargets evaluateSurfaceGrad(float3 relative,float3 derivativeX,float3 de
         footprint=max(footprint,min(lengths,footprint*3));
         const float gradientLimit=min(1,footprint*1.8/max(lengths,1e-6));
         float meadow;
+        const float stoneExposure=code==251?saturate(normalData.w-1):0;
         albedo=ecologyTerrainMaterial(relative,radial,derivativeX*gradientLimit,derivativeY*gradientLimit,
-                                     screenPixel,source.rgb,footprint,normal,roughness,meadow);
+                                     screenPixel,source.rgb,footprint,stoneExposure,normal,roughness,meadow);
         source.a=meadow;
     } else if(terrainParams.x>0.5 && sunlight.w<0.5)
         albedo=geologyMaterial(radial,relative,source.rgb,footprint,detail,normal,roughness);

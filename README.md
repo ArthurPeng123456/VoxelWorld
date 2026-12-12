@@ -78,6 +78,10 @@ python scripts/validate-shadow-captures.py results-shadow-human
 
 GPU 使用 df64 求视线球壳区间及积分锚点，保留空心云层的两个交段。太阳光也按壳内有效区间累积消光，逐点查询天气和云密度。每个连续路径在着色点附近密集采样，随后沿阳光方向扩大步长和过滤足迹，并在光学深度足够大时提前结束。云先以半分辨率计算 Beer–Lambert 消光、前后向散射和经验多次散射补光，再经独立时域重建和深度感知上采样合成到线性 HDR。地形接收低频天气阴影，前景不透明物体遮挡云。64³ RGBA 噪声含完整 mip，约 1.14 MiB。
 
+每个云采样点到相机的距离决定局部云体权重，45 km 以内使用完整细节，45–145 km 逐步交接到轨道用天气场。中近景的云核、云顶高度和边缘卷曲来自不同尺度的风动三维密度场。穿云时，视线短距离内处于云缘的积分区间细分为两次密度采样，太阳光仍按同一密度场计算消光。默认的二相采样在近处逐步补齐射线格，快速移动时降低射线抖动和过时历史的权重。近距离时域重投影缩小深度容差，半分辨率上采样也加强前景遮挡约束。`--capture-clouds` 增加中距离和贴着云缘运动的连帧对照。[Nubis Evolved](https://advances.realtimerendering.com/s2022/)
+
+Ecology 默认生成稀疏的积雨云单元，位置随种子与纬度变化，并随球面风平移。局部云体有向上的云塔、沿风向铺开的砧状云顶和较暗的云底。单元在约 126–171 km 的观察距离内淡出，轨道视图继续使用全局天气场。`--cloud-storm-strength` 或 Clouds 页的 `Cumulonimbus strength` 调整强度。`--capture-cloud-storm` 输出云塔、砧顶、入云和轨道上的同镜头开关对照。[NOAA 积雨云构造](https://www.nssl.noaa.gov/education/svrwx101/thunderstorms/)
+
 低分辨率深度过滤和有限步数在复杂遮挡与掠射角仍有误差。多次散射、地面云影和大气耦合采用实时近似。[CIG 的轨道云报告](https://robertsspaceindustries.com/en/comm-link/transmission/18251-Star-Citizen-Monthly-Report-July-2021) · [Guerrilla 的天气与噪声建模](https://www.guerrilla-games.com/read/nubis-authoring-real-time-volumetric-cloudscapes-with-the-decima-engine)
 
 命令行支持 `--clouds` / `--no-clouds`、`--cloud-base-km`、`--cloud-thickness-km`、`--cloud-coverage`、`--cloud-density`、`--cloud-weather-km`、`--cloud-formation-km`、`--cloud-wind-speed`、`--cloud-steps 32|64|96`。例如：
@@ -88,7 +92,7 @@ GPU 使用 df64 求视线球壳区间及积分锚点，保留空心云层的两�
 python scripts/validate-cloud-captures.py results-clouds
 ```
 
-`--capture-clouds` 生成轨道开关、零覆盖、零消光、两档采样质量、云下、地平线、云内、风、10¹² 米公共平移和前景遮挡共 14 个视图，以及云的不透明度图和 GPU 缓冲检查报告。`--capture-dir` 与 `--capture-clouds` 均关闭 TAA。
+`--capture-clouds` 生成共 18 个视图，包含轨道开关、零覆盖、零消光、两档采样质量、云下、地平线、云内、风、10¹² 米公共平移、前景遮挡、22 km 中距离与近距离穿云对照。截图附带云不透明度与 GPU 缓冲检查报告。穿云连帧开启 TAA，固定镜头和穿云参考帧关闭 TAA。
 
 `Render settings... → Clouds` 中的 `Fine detail strength` 和 `Self-shadow strength` 默认均为 1，可设为 0 做对照。命令行分别是 `--cloud-detail` 和 `--cloud-self-shadow`。以下命令播放约 16 秒轨道往返航线，或者冻结风和曝光生成逐帧对照及 D3D12 GPU 时间戳。验证脚本依赖 NumPy。
 
@@ -394,7 +398,11 @@ Ecology 的 CSM 默认为每级 4096 × 4096。草地近处用沿阳光方向的
 
 植物和积雪材质共用随纬度、湿度变化的多年雪线。当前预设的雪线下限为 1,180 m，赤道附近约 5,000 m。温带案例在约 700 m 的谷地保留青绿地表，山上依次出现树林薄化、灌木与高山草、碎石坡和高处积雪。坡度与裸岩纹理调节各带边界。[地球雪线的纬度规律](https://pubs.usgs.gov/gip/70043848/lesson-4.pdf#page=3) · [树线与海拔带](https://data.usgs.gov/usnvc-explorer/unitDetails/1298955)
 
-山体通过支脊、岩壁凸肩和六档侵蚀形态形成真实网格起伏，尺度从约 1.68 km 延伸到 2.65 m。自适应 HashDAG 根据峡谷侧壁和高山脊线的位置，为 1–512 m 间隔的网格增加视距覆盖。Clipmap 启用时，山区镜头的中距离窗口有限展宽。两种模式的 Invoker 近场都由用户的体素精度与 LOD0 范围决定。发布山区替换网格时，GPU 在约 0.42 秒内用互补覆盖率切换新旧地形，主视图和 CSM 共用同一进度。重叠保留一代旧页，额外 GPU 顶点缓冲预算为 160 MiB。大批次超出预算时，整批网格直接发布。
+每片生成山地先采样抬升场并建立下坡排水图。水流沿坡降累积汇水面积，支沟沿同一图汇入主沟，沟槽的深度和宽度随汇水面积及坡度变化。截面烘焙到山体坐标系的压缩深度场，连续插值后直接写入 SDF。支脊、岩壁凸肩和较小的岩面起伏同样保留。[基于水文的地形生成](https://perso.liris.cnrs.fr/eric.galin/Articles/2013-river-networks.pdf) · [抬升与河流侵蚀](https://doi.org/10.1111/cgf.12820)
+
+细沟沿下坡方向分段改变宽度、深度、间距和弯曲程度。粗体素会过滤低于该档采样能力的沟槽高程，体素块边界取相邻较粗档的采样。岩层色带和法线使用随高度变化的不规则地质分层，并按像素足迹过滤。岩块生成时检查足迹四周的坡面，按局部起伏埋入岩壁或碎石层。石块的根部混合坡面的土、碎石和积雪，较高处用同一地质材质的裸岩色。
+
+生成时另存几何重建误差的最大值金字塔。自适应 HashDAG 使用块的覆盖范围查误差，自动给沟壑和陡坡增加必要的 1–512 m 档覆盖。以 Invoker 为数据源的选层也能读取同一误差，摄像机可按更远的视距取用该数据。Clipmap 查同一误差并按档调整山区视点窗口。Invoker 近场精度及 LOD0 范围继续取用户设置。发布山区替换网格时，GPU 在约 0.42 秒内用互补覆盖率切换新旧地形，主视图和 CSM 共用同一进度。重叠保留一代旧页，额外 GPU 顶点缓冲预算为 160 MiB。大批次超出预算时，整批网格直接发布。
 
 地表按草甸、碎石、裸岩和雪冰四层着色。纬度和湿度给出雪线，坡度、坡向和多尺度地表斑块决定雪、岩和植被在局部的分布。近处用材质高度微调交界、叠加碎石及岩层法线，远处按像素足迹滤掉变得过细的纹理，同时保留山体的岩层与裸岩色块。
 

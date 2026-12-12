@@ -27,6 +27,12 @@ R"voxelshader(
 @VOXEL_SURFACE_LAYERS_SHADER@
 )voxelshader"
 R"voxelshader(
+@VOXEL_CLOUD_DENSITY_SHADER@
+)voxelshader"
+R"voxelshader(
+@VOXEL_CLOUD_STORM_SHADER@
+)voxelshader"
+R"voxelshader(
 @VOXEL_CLOUD_SHADER@
 )voxelshader"
 R"voxelshader(

@@ -65,6 +65,26 @@ EcologyGpuInstance pack(Vec position, Vec up, PlantKind kind, double size, doubl
     return instance;
 }
 
+double rockClimate(EcologyClimate climate) {
+    const auto byte=[](double value) { return unsigned(std::lround(255*std::clamp(value,0.0,1.0))); };
+    return byte((climate.temperature+25)/55) | (byte(climate.moisture)<<8) | (byte(climate.rock)<<16);
+}
+
+double rockBurial(const Planet& planet, Vec ground, Vec normal, PlantKind kind, double scale, double angle) {
+    const Vec tangent=unit(cross(std::abs(normal.z)<.9?Vec{0,0,1}:Vec{0,1,0},normal));
+    const Vec across=cross(normal,tangent);
+    const Vec right=tangent*std::cos(angle)+across*std::sin(angle);
+    const Vec forward=cross(normal,right);
+    const double radius=scale*(kind==PlantKind::Boulder?1.10:kind==PlantKind::Shale?.50:.60);
+    double low=0;
+    for (const Vec offset : {right*radius,right*(-radius),forward*(radius*.71),forward*(-radius*.71)}) {
+        const Vec probe=ground+offset;
+        low=std::min(low,dot(planet.surface(unit(probe))-probe,normal));
+    }
+    const double buried=scale*(kind==PlantKind::Boulder?.27:kind==PlantKind::Shale?.16:.09);
+    return std::min(.42,.028+buried-low*.68);
+}
+
 struct NearbyTile { EcologyTileKey key; double distance; };
 std::vector<NearbyTile> desiredTiles(const std::vector<Vec>& directions, double radius,
                                      std::size_t limit = maxResidentTiles, double width = tileSize) {
@@ -220,16 +240,18 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
                     size = .65+.54*r;
                 }
             }
-            const double sink = family == 0 ? 0.36 : family == 3 ? .028+.092*size : .085;
-            const auto normal = carpet ? surface.normal : planet.sampleSurface(dir).normal;
+            const bool rock=family==3;
+            const auto normal = carpet ? surface.normal : planet.sampleSurface(dir,rock?.65:0).normal;
             const double slope = dot(normal,dir);
             const double support = family == 0 ? smooth(.69,.89,slope) : family == 3 ? smooth(.45,.67,slope) :
                                    family == 1 ? smooth(.56,.76,slope) : smooth(.67,.86,slope);
             if (rand01(hash ^ 17829)>support) continue;
-            const Vec up = family == 0 ? dir : family == 3 ? normal : unit(dir * 0.54 + normal * 0.46, dir);
-            const Vec anchor=dir*(planetRadius+surface.elevation)-(family==3?normal:dir)*sink;
-            result.push_back(pack(anchor, up, kind, size,
-                                  tau * rand01(hash ^ 7719), 0.78 + 0.38 * rand01(hash ^ 195)));
+            const Vec up=family==0?dir:rock?normal:unit(dir*.54+normal*.46,dir);
+            const Vec ground=dir*(planetRadius+surface.elevation);
+            const double angle=tau*rand01(hash^7719);
+            const double sink=rock?rockBurial(planet,ground,normal,kind,size,angle):family==0?.36:.085;
+            const Vec anchor=ground-(rock?normal:dir)*sink;
+            result.push_back(pack(anchor,up,kind,size,angle,rock?rockClimate(climate):.78+.38*rand01(hash^195)));
         }
     }
     return result;

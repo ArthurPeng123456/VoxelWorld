@@ -41,11 +41,16 @@ CloudResolvedOutput cloudResolvePS(Sky input) {
             float error = abs(length(oldPosition) - oldData.x) / max(1, oldData.x);
             float footprintRatio = (max(1, distance) * previousUp.w) / (max(1, oldData.x) * projection.y);
             footprintChange = abs(log2(max(0.01, footprintRatio)));
-            accepted = error <= cloudTemporalFilter.x && distance < data.y + max(50, data.y * 0.01);
+            const float local=localCloudWeight(distance)*(1-smoothstep(1500,22500,distance));
+            const float depthTolerance=cloudTemporalFilter.x*lerp(1,.39,local);
+            const float foregroundTolerance=lerp(max(50,data.y*.01),max(2,data.y*.004),local);
+            accepted=error<=depthTolerance && distance<data.y+foregroundTolerance;
             accepted = accepted && (!missing || footprintChange < 0.32);
             // A history sample hidden behind the old foreground must not leak
             // into newly visible pixels. Such pixels are raymarched below.
             accepted = accepted && oldData.x <= oldData.y + max(50, oldData.y * 0.01);
+            const float travel=length(eyeDeltaHi.xyz+eyeDeltaLo.xyz);
+            accepted=accepted && (!missing || cloudFastMotion(distance,travel)<.95);
         }
         if (accepted) {
             oldColor = cloudHistory.SampleLevel(historySampler, oldUv, 0);
@@ -92,6 +97,10 @@ CloudResolvedOutput cloudResolvePS(Sky input) {
             float motion = length((oldUv - uv) * cloudRender.zw);
             feedback = min(cloudTemporal.z, oldData.z / (oldData.z + 1)) /
                        (1 + motion * 0.015 + footprintChange * 3);
+            if (!missing) {
+                const float travel=length(eyeDeltaHi.xyz+eyeDeltaLo.xyz);
+                feedback*=1-cloudFastMotion(distance,travel);
+            }
             age = min(64, oldData.z + (missing ? 0 : 1));
         }
     }
@@ -168,6 +177,12 @@ TemporalOutput temporalPS(Sky input) {
     if (cloudRender.x > 0.5) {
         float opacity = 1 - cloudLighting.SampleLevel(historySampler, sourceUv, 0).a;
         feedback *= 1 - 0.9 * saturate(opacity * 2);
+        if (opacity>.001) {
+            const float travel=length(eyeDeltaHi.xyz+eyeDeltaLo.xyz);
+            const int2 cloudPixel=clamp(int2(sourceUv*cloudRender.zw),int2(0,0),int2(cloudRender.zw)-1);
+            const float distance=cloudDistances.Load(int3(cloudPixel,0)).x;
+            if (distance>0) feedback*=1-cloudFastMotion(distance,travel)*smoothstep(.006,.065,opacity);
+        }
     }
     feedback *= saturate(current.a);
     result.color = float4(blendHdr(current.rgb, clipped, feedback), feedback > 0.001 ? min(64, old.a + 1) : 1);

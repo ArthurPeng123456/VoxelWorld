@@ -12,10 +12,15 @@ constexpr int impactCells = 128;
 constexpr int impactCellCount = impactCells * impactCells * impactCells;
 constexpr double ejectaReach = 1.55;
 constexpr double shieldReach = 3.25;
-constexpr double alpineRadius = 29400;
+constexpr double alpineRadius = AlpineRegion::reach;
 constexpr int alpineBins = 48;
 constexpr unsigned alpineBinCount = alpineBins*alpineBins*alpineBins;
 constexpr double alpineSearchReach = 128000;
+struct RockBand { double period, relief; Vec offset; };
+constexpr RockBand alpineRockBands[]{
+    {1680,106,{23,91,61}}, {632,36,{72,31,94}}, {191,18,{96,54,28}},
+    {54,6.2,{56,13,82}}, {13.5,2.1,{15,68,47}}, {2.65,.42,{36,21,87}}
+};
 
 int alpineBinCoordinate(double value) { return std::clamp(int((value+1)*alpineBins*.5),0,alpineBins-1); }
 unsigned alpineBin(int x,int y,int z) { return unsigned((z*alpineBins+y)*alpineBins+x); }
@@ -226,7 +231,9 @@ void Planet::buildGeology(std::uint64_t seed) {
             const Vec across=unit(normal+tangent*((random()-.5)*.82));
             const double phase=random()*6.283185307179586;
             const double uplift=.25+.44*compression*(.56+.44*fault)+.49*std::pow(random(),1.52);
-            AlpineRegion region{anchor,across,cross(anchor,across),phase,span,430+645*random(),1030+580*random()};
+            AlpineRegion region;
+            region.up=anchor; region.across=across; region.along=cross(anchor,across);
+            region.phase=phase; region.span=span; region.floor=430+645*random(); region.bend=1030+580*random();
             if (std::any_of(alpineRegions_.begin(),alpineRegions_.end(),[&](const auto& other) {
                 const double gap=(span+other.span)*alpineRadius+1800;
                 return dot(anchor,other.up)>1-.5*(gap/planetRadius)*(gap/planetRadius);
@@ -244,7 +251,22 @@ void Planet::buildGeology(std::uint64_t seed) {
                         5800+5350*random(),std::min(6890.0,(4860+2110*random())*strength*uplift),(random()-.5)*.94};
                 }
             }
-            alpineRegions_.push_back(region);
+            constexpr int row=AlpineRegion::drainageCells+1;
+            std::array<double,row*row> elevations{};
+            for (int y=0;y<row;++y) for (int x=0;x<row;++x) {
+                const auto point=region.drainagePoint(x,y);
+                const auto d=region.direction(point.x,point.y);
+                double relief=0;
+                for (unsigned band=0;band<2;++band) {
+                    const auto& rock=alpineRockBands[band];
+                    Vec unused;
+                    relief+=rock.relief*geologyNoise<false>(d*(planetRadius/rock.period)+rock.offset,unused,9+band);
+                }
+                const auto profile=alpineProfile(region,point.x,point.y,relief);
+                elevations[y*row+x]=mixHeight(region.floor,profile.height,profile.blend);
+            }
+            region.routeDrainage(elevations);
+            alpineRegions_.push_back(std::move(region));
         }
         std::vector<std::pair<unsigned,unsigned>> bins;
         const double range=alpineSearchReach/planetRadius;
@@ -422,7 +444,7 @@ double Planet::geologyNoise(Vec p, Vec& gradient, unsigned layer) const {
 }
 
 template<bool withGradient>
-double Planet::sampleGeology(Vec d, Vec& gradient, double* craterMaterial, double spacing) const {
+double Planet::sampleGeology(Vec d,Vec& gradient,double* craterMaterial,double spacing,double fieldSpacing) const {
     const auto layer = [&](unsigned index, double frequency, Vec offset, double amplitude) {
         Vec slope;
         const double value = geologyNoise<withGradient>(d * frequency + offset, slope, index);
@@ -450,24 +472,15 @@ double Planet::sampleGeology(Vec d, Vec& gradient, double* craterMaterial, doubl
         const double inverseSpan=planetRadius/region->span;
         const double x=dot(d,region->across)*inverseSpan, y=dot(d,region->along)*inverseSpan;
         if (x*x+y*y>=alpineRadius*alpineRadius) return base;
-        struct ErosionBand { double period, relief, cut, width; Vec offset; };
-        constexpr ErosionBand bands[]{
-            {1680,342,112,.33,{23,91,61}}, {632,166,37,.29,{72,31,94}},
-            {191,71,0,1,{96,54,28}}, {54,16,6.4,.26,{56,13,82}},
-            {13.5,3.8,1.72,.30,{15,68,47}}, {2.65,.64,0,1,{36,21,87}}
-        };
         double detail=0;
-        Vec erosionGradient;
-        for (unsigned i=0;i<std::size(bands);++i) {
-            const auto& b=bands[i];
+        Vec rockGradient;
+        for (unsigned i=0;i<std::size(alpineRockBands);++i) {
+            const auto& b=alpineRockBands[i];
             const double frequency=planetRadius/b.period;
             const double resolved=withGradient?1-smooth(.125*b.period,.48*b.period,spacing):0;
             Vec slope;
             const Vec point=d*frequency+b.offset;
             const double noise=resolved>0?geologyNoise<true>(point,slope,9+i):geologyNoise<false>(point,slope,9+i);
-            const double positive=std::abs(noise);
-            double channelSlope=0;
-            const double channel=ramp<withGradient>(.022,b.width,positive,channelSlope);
             double bandHeight=noise, shapeSlope=1;
             if (b.period<3) {
                 double bevelSlope;
@@ -475,25 +488,22 @@ double Planet::sampleGeology(Vec d, Vec& gradient, double* craterMaterial, doubl
                 bandHeight=.53*noise+.91*(ledge-.5);
                 if constexpr (withGradient) shapeSlope=.53+.455*bevelSlope;
             }
-            if (b.cut>0) bandHeight=positive-.37;
-            detail+=b.relief*bandHeight-b.cut*(1-channel);
-            if constexpr (withGradient) {
-                if (resolved>0) {
-                    const double sign=noise<0?-1:noise>0?1:0;
-                    const double response=b.cut>0?sign*(b.relief+b.cut*channelSlope):b.relief*shapeSlope;
-                    erosionGradient=erosionGradient+slope*(response*frequency*resolved);
-                }
-            }
+            detail+=b.relief*bandHeight;
+            if constexpr (withGradient) rockGradient=rockGradient+slope*(b.relief*shapeSlope*frequency*resolved);
         }
         const auto m=alpineProfile(*region,x,y,detail);
+        auto cut=region->sampleIncision(x,y,spacing,withGradient);
+        const auto rills=region->sampleRills(x,y,spacing,withGradient,fieldSpacing);
+        cut.depth+=rills.depth; cut.dx+=rills.dx; cut.dy+=rills.dy;
         if constexpr (withGradient) {
             constexpr double delta=.25;
-            const auto raised=[&](const AlpineSample& sample) { return mixHeight(base,sample.height,sample.blend); };
+            const auto raised=[&](const AlpineSample& sample) { return mixHeight(base,sample.height-cut.depth,sample.blend); };
             const double dx=(raised(alpineProfile(*region,x+delta,y,detail))-raised(alpineProfile(*region,x-delta,y,detail)))/(2*delta);
             const double dy=(raised(alpineProfile(*region,x,y+delta,detail))-raised(alpineProfile(*region,x,y-delta,detail)))/(2*delta);
-            gradient=gradient*(1-m.blend)+(region->across*dx+region->along*dy)*inverseSpan+erosionGradient*(m.blend*m.detailWeight);
+            gradient=gradient*(1-m.blend)+(region->across*(dx-cut.dx*m.blend)+region->along*(dy-cut.dy*m.blend))*inverseSpan+
+                     rockGradient*(m.blend*m.detailWeight);
         }
-        const double height=mixHeight(base,m.height,m.blend);
+        const double height=mixHeight(base,m.height-cut.depth,m.blend);
         // High ridges approach an Earth-sized summit altitude gradually.
         // The derivative is continuous at the start of the compression.
         if (height>8250) {
@@ -574,8 +584,8 @@ double Planet::sampleGeology(Vec d, Vec& gradient, double* craterMaterial, doubl
     return relief + highest - deepest;
 }
 
-template double Planet::sampleGeology<false>(Vec, Vec&, double*, double) const;
-template double Planet::sampleGeology<true>(Vec, Vec&, double*, double) const;
+template double Planet::sampleGeology<false>(Vec, Vec&, double*, double,double) const;
+template double Planet::sampleGeology<true>(Vec, Vec&, double*, double,double) const;
 
 const char* name(Biome biome) {
     switch (biome) {
@@ -623,11 +633,8 @@ double Planet::alpineDetail(Vec center,double radius) const {
     if (!r) return 0;
     const double x=dot(center,r->across)/r->span,y=dot(center,r->along)/r->span;
     const double extent=radius/r->span;
-    const double envelope=1-smooth(16900,alpineRadius,std::max(0.0,std::hypot(x,y)-extent));
-    const double side=std::abs(x-r->canyonCenter(y));
-    const double wall=smooth(170,800,side+extent)*(1-smooth(1770,3450,side-extent));
-    const double crest=smooth(1300,3800,radial-planetRadius+radius);
-    return envelope*std::max(wall,crest);
+    const double envelope=1-smooth(21900,alpineRadius,std::max(0.0,std::hypot(x,y)-extent));
+    return envelope*smooth(57,235,r->reliefError(x,y,extent));
 }
 
 VegetationElevationBands vegetationElevationBands(EcologyClimate climate,double height) {

@@ -26,10 +26,19 @@ float rockFaultNoise(float3 relative,float scale) {
     return result;
 }
 
+float2 rockBedding(float phase,int salt) {
+    const int layer=(int)floor(phase);
+    const float t=frac(phase);
+    const float a=surfaceRandom(int3(layer,salt,(int)terrainParams.y));
+    const float b=surfaceRandom(int3(layer+1,salt,(int)terrainParams.y));
+    const float slope=b-a;
+    return float2(a+slope*t*t*(3-2*t),slope*6*t*(1-t));
+}
+
 // Four exposed surfaces share continuous climate and topographic weights.
 // Small texture heights perturb those weights without creating a hard contour.
 float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,float2 pixel,
-                              float3 climate,float footprint,inout float3 normal,inout float roughness,out float canopy) {
+                              float3 climate,float footprint,float stoneExposure,inout float3 normal,inout float roughness,out float canopy) {
     const float3 position=planetEyeHi.xyz+(planetEyeLo.xyz+relative);
     const float altitude=length(position)-atmosphere.x;
     const float slope=1-saturate(dot(normal,radial));
@@ -37,8 +46,11 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     const float province=ecologyCoverageNoise(relative,9,footprint);
     const float bench=ecologyCoverageNoise(relative,3,footprint);
     const float patch=ecologyCoverageNoise(relative,1,footprint);
-    const float strata=altitude*(.047+.009*(province-.5))+9.4*(bench-.5)+3.8*(patch-.5);
-    const float bedding=lerp(.52,smoothstep(-.43,.65,sin(strata)),1-smoothstep(5,37,footprint));
+    const float depth=altitude+184*(province-.5)+64*(bench-.5)+32*(patch-.5);
+    const float2 strata=rockBedding(depth*.009,113);
+    const float2 laminations=rockBedding(depth*.031,187);
+    const float beddingDetail=1-smoothstep(3,37,footprint);
+    const float bedding=lerp(.52,.20+.53*strata.x+.19*laminations.x,beddingDetail);
     const float escarpment=smoothstep(.115,.48,slope+(bench-.5)*.12+(patch-.5)*.071);
     const float mountain=smoothstep(325,2600,altitude);
     const float latitude=asin(saturate(abs(radial.z)))*.636619772;
@@ -55,7 +67,10 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
                           (1-turf)*(.21+.77*exposed),snow*(.7+.3*shadedFace));
     weights.xyz*=1-snow;
     weights/=max(dot(weights,1),1e-6);
-    canopy=turf;
+    const float stoneBlend=stoneExposure*.91;
+    const float stoneSnow=snow*.80;
+    weights=lerp(weights,float4(0,.23*(1-stoneSnow),.77*(1-stoneSnow),stoneSnow),stoneBlend);
+    canopy=turf*(1-stoneBlend);
 
     const float wind=.5+(meadowGust(relative,ecologyWind.x)-.5)*ecologyWind.z*(1-smoothstep(3.5,13,footprint));
     const float drift=meadowPlantDrift(relative,radial);
@@ -120,7 +135,7 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     }
     float3 color=0;
     [unroll] for(uint layer=0;layer<4;++layer) color+=palette[layer]*refinedWeights[layer]*modulation[layer];
-    gradient+=radial*(cos(strata)*weights.z*.26*(1-smoothstep(3,23,footprint)));
+    gradient+=radial*((.063*strata.y+.035*laminations.y)*weights.z*beddingDetail);
     normal=normalize(normal-(gradient-normal*dot(gradient,normal)));
     roughness=saturate(roughness+.37*variance*materialMode.z);
     return color/max(dot(refinedWeights,1),1e-6);

@@ -252,6 +252,7 @@ int main(int argc, char** argv) {
                 for (int c = 0; c < 3; ++c) close(out.wind[c], wind[c], 0.2, label + " spherical wind offset");
                 close(out.wind[3], 0, 0.12, label + " spherical wind round trip");
                 close(out.density[0], out.density[1], 1e-5, label + " same cloud seen from two cameras");
+                close(out.density[2], out.density[3], 1e-5, label + " same near cloud seen from two cameras");
                 nonemptyCloudSamples += out.density[0] > 0.001f;
             }
             const auto pair = [](const float* v) { return double(v[0]) + v[1]; };

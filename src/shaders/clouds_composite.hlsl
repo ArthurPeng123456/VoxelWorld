@@ -8,13 +8,16 @@ float3 compositeClouds(float3 background, float2 uv, float opaqueDistance) {
     float2 fraction = frac(p);
     float4 total = 0;
     float totalWeight = 0;
+    const float local=localCloudWeight(opaqueDistance)*(1-smoothstep(1000,27000,opaqueDistance));
+    const float depthSigma=lerp(max(100,opaqueDistance*.015),max(2,opaqueDistance*.008),local);
+    const float occlusionSlack=lerp(max(100,opaqueDistance*.01),max(2,opaqueDistance*.004),local);
     [unroll] for (int y = 0; y < 2; ++y) [unroll] for (int x = 0; x < 2; ++x) {
         int2 pixel = clamp(first + int2(x, y), int2(0, 0), int2(cloudRender.zw) - 1);
         float2 distances = cloudDistances.Load(int3(pixel, 0)).xy;
         float w = (x ? fraction.x : 1 - fraction.x) * (y ? fraction.y : 1 - fraction.y);
         // Reject low-resolution samples across foreground/sky discontinuities.
-        w *= exp(-abs(distances.y - opaqueDistance) / max(100, opaqueDistance * 0.015));
-        if (distances.x > opaqueDistance + max(100, opaqueDistance * 0.01)) w = 0;
+        w *= exp(-abs(distances.y-opaqueDistance)/depthSigma);
+        if (distances.x>opaqueDistance+occlusionSlack) w=0;
         total += cloudLighting.Load(int3(pixel, 0)) * w;
         totalWeight += w;
     }
@@ -35,5 +38,6 @@ float cloudGroundShadow(float3 position) {
     float3 p = position + sunlight.xyz * t;
     float cover = max(orographicCloud(p),cloudWeather(p + cloudRotationOffset(p, cloudWind.xy), 5000).x);
     float optical = cover * (cloudLayer.y - cloudLayer.x) * cloudLayer.w * 0.45;
-    return 0.25 + 0.75 * exp(-optical);
+    const float3 relative=(position-planetEyeHi.xyz)-planetEyeLo.xyz;
+    return (.25+.75*exp(-optical))*stormGroundShadow(relative);
 }

@@ -10,6 +10,11 @@
 
 namespace voxel {
 
+struct AlpineAtmosphereRegion {
+    Vec up, across, along;
+    double phase, span, floor, bend;
+};
+
 struct Camera {
     Vec eye, right, up, forward;
     double nearPlane, farPlane;
@@ -21,7 +26,7 @@ struct Camera {
     double timeSeconds{};
     Vec sunDirection{0.45, 0.25, 0.86};
     std::optional<float> foliageTime;
-    std::optional<AlpineRegion> alpineRegion;
+    std::optional<AlpineAtmosphereRegion> alpineRegion;
 };
 
 struct EcologyDrawStats {
@@ -45,6 +50,8 @@ struct RenderDiagnostics {
 
 struct CloudGpuTiming {
     double integrationMs{}, reconstructionMs{};
+    double stormCacheMs{};
+    unsigned stormCacheUpdates{};
 };
 struct MaterialGpuTiming {
     // Historical comparison scope: GBuffer through tone mapping/readback.

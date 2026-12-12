@@ -275,11 +275,20 @@ PlanetSurfaceSample Planet::sampleSurface(Vec direction, double spacing, bool sa
     return {height, unit(direction - tangent / (planetRadius + height), direction), craterMaterial};
 }
 
-float Planet::sdf(Vec p) const {
+static double rillSampleScale(double spacing) {
+    // At those extremes every rill either survives completely or drops out.
+    return spacing<=2?0:std::min(256.0,spacing);
+}
+
+float Planet::sdf(Vec p,double fieldSpacing) const {
     const double r = length(p);
     // Coarse planetary cells need actual radial distances: clamping them to a
     // 2400m band would move roots toward cell midpoints hundreds of km away.
-    return float(r - planetRadius - elevation(unit(p)));
+    const Vec direction=unit(p);
+    Vec unused;
+    const double scale=preset_==TerrainPreset::Ecology?rillSampleScale(fieldSpacing):0;
+    const double height=scale>0?sampleGeology<false>(direction,unused,nullptr,0,scale):elevation(direction);
+    return float(r-planetRadius-height);
 }
 
 bool Planet::mayContainSurface(Box box) const {
@@ -289,7 +298,7 @@ bool Planet::mayContainSurface(Box box) const {
     // Conservative interval from the same analytical gradient bound used by
     // certifyUniform. No corner-only test: small craters must not disappear.
     const double variation = sdfVariation(center,radius);
-    const double margin = std::max(16.0, 2 * (box.hi.x - box.lo.x) / fineCells);
+    const double margin=std::max(preset_==TerrainPreset::Ecology?24.0:16.0,2*(box.hi.x-box.lo.x)/fineCells);
     return std::abs(sdf(center)) <= variation + margin;
 }
 
@@ -301,7 +310,7 @@ double Planet::sdfVariation(Vec center,double radius) const {
     const double angularReach=radius*planetRadius/minimumRadius;
     const bool alpine=preset_==TerrainPreset::Ecology &&
         (angularReach>62000 || alpineRegionNear(center/centerRadius,48900+angularReach));
-    return radius*(1+(alpine?33:12)*planetRadius/minimumRadius)+.01;
+    return radius*(1+(alpine?31:12)*planetRadius/minimumRadius)+.01;
 }
 
 Vec Planet::invokerDirection(int index, double frame) const {
@@ -467,7 +476,7 @@ public:
         const Key base{floorTo(grid.x, stride), floorTo(grid.y, stride), floorTo(grid.z, stride)};
         const Vec fraction = (asVec(grid) - asVec(base)) / stride;
         if (fraction.x == 0 && fraction.y == 0 && fraction.z == 0)
-            return adaptive_ ? raw(grid) : planet_.sdf(asVec(grid) * finestSpacing_);
+            return adaptive_ ? raw(grid,coarsest) : planet_.sdf(asVec(grid)*finestSpacing_,std::ldexp(finestSpacing_,coarsest));
         double interpolated = 0;
         for (int i = 0; i < 8; ++i) {
             const double weight = ((i & 1) ? fraction.x : 1 - fraction.x)
@@ -480,21 +489,23 @@ public:
         }
         return float(interpolated);
     }
-    float raw(Key grid) {
+    float raw(Key grid,int level) {
         // Raw procedural samples are distinct from the interpolated seam
-        // cache. Adjacent bricks and different LODs share the same lattice.
+        // cache. Only scale-independent fields can share raw samples across LODs.
+        const double spacing=planet_.preset()==TerrainPreset::Ecology?rillSampleScale(std::ldexp(finestSpacing_,level)):0;
+        const int cacheLevel=spacing==0?0:spacing==256?-1:level+1;
         const auto hash = std::uint32_t(grid.x) * 0x9e3779b9U ^ std::uint32_t(grid.y) * 0x85ebca77U ^
-                          std::uint32_t(grid.z) * 0xc2b2ae3dU;
+                          std::uint32_t(grid.z) * 0xc2b2ae3dU ^ std::uint32_t(cacheLevel)*0x27d4eb2dU;
         auto& entry = cache_.rawEntries[(hash ^ (hash >> 16)) & (cache_.rawEntries.size() - 1)];
-        if (entry.generation == generation_ && entry.x == grid.x && entry.y == grid.y && entry.z == grid.z)
+        if (entry.generation == generation_ && entry.x == grid.x && entry.y == grid.y && entry.z == grid.z && entry.level==cacheLevel)
             return entry.value;
-        const auto sample = planet_.sdf(asVec(grid) * finestSpacing_);
-        entry = {generation_, grid.x, grid.y, grid.z, sample};
+        const auto sample=planet_.sdf(asVec(grid)*finestSpacing_,spacing);
+        entry={generation_,grid.x,grid.y,grid.z,cacheLevel,sample};
         return sample;
     }
 private:
     struct Entry { Key grid; int level{}; float value{}; std::uint64_t generation{}; };
-    struct RawEntry { std::uint64_t generation{}; int x{}, y{}, z{}; float value{}; };
+    struct RawEntry { std::uint64_t generation{}; int x{}, y{}, z{},level{}; float value{}; };
     struct Cache {
         std::array<Entry, 8192> entries{};
         std::array<RawEntry, 16384> rawEntries{};
@@ -524,9 +535,9 @@ int boundaryLod(const Chunk& chunk, int x, int y, int z) {
     return lod;
 }
 
-bool certifyUniform(const Planet& planet, Vec center, double radius, double sign, double margin,
+bool certifyUniform(const Planet& planet, Vec center, double radius, double sign, double margin,double spacing,
                     int subdivisions, double& closest) {
-    const double distance = sign * planet.sdf(center);
+    const double distance=sign*planet.sdf(center,spacing);
     if (distance <= margin) return false;
     const double variation = planet.sdfVariation(center, radius);
     if (distance - variation > margin) {
@@ -538,7 +549,7 @@ bool certifyUniform(const Planet& planet, Vec center, double radius, double sign
     const double offset = radius * (0.5 * inverseSqrt3);
     for (int child = 0; child < 8; ++child) {
         const Vec direction{child & 1 ? 1.0 : -1.0, child & 2 ? 1.0 : -1.0, child & 4 ? 1.0 : -1.0};
-        if (!certifyUniform(planet, center + direction * offset, radius * 0.5, sign, margin, subdivisions - 1, closest))
+        if (!certifyUniform(planet, center + direction * offset, radius * 0.5, sign, margin, spacing, subdivisions - 1, closest))
             return false;
     }
     return true;
@@ -816,7 +827,7 @@ std::size_t deferInactiveSamples(const Planet& planet, const Chunk& chunk, std::
         const Vec center = chunk.box.lo + Vec{x + half, y + half, z + half} * chunk.spacing;
         const int middle = span / 2;
         auto& centerSample = samples[sampleIndex(count, x + middle, y + middle, z + middle)];
-        const float value = std::isfinite(centerSample) ? centerSample : planet.sdf(center);
+        const float value=std::isfinite(centerSample)?centerSample:planet.sdf(center,chunk.spacing);
         const double radius = std::sqrt(3.0) * half * chunk.spacing;
         if (std::abs(value) > planet.sdfVariation(center, radius) + sampleError) {
             const auto sign = std::copysign(std::numeric_limits<float>::infinity(), value);
@@ -866,7 +877,7 @@ std::size_t deferNonSurfaceDistances(const Chunk& chunk, std::vector<float>& sam
 }
 
 std::size_t reuseInteriorDagSamples(const TerrainDag& dag, const Chunk& chunk, std::vector<float>& samples,
-                                   std::size_t& deferred, bool deferInactive) {
+                                   std::size_t& deferred, bool deferInactive,bool filterRills) {
     const int count = chunk.cells + 1;
     const int stride = 1 << chunk.lod;
     const Vec center = chunk.box.center();
@@ -876,6 +887,8 @@ std::size_t reuseInteriorDagSamples(const TerrainDag& dag, const Chunk& chunk, s
         // Uniform leaves may contain a conservative distance. Only use exact
         // samples, and stay inside both bricks to exclude interpolated seams.
         if (!isSampledDagField(field)) return;
+        if (filterRills && rillSampleScale(std::ldexp(gridSpacing(prior.densityShift),prior.level))!=rillSampleScale(chunk.spacing))
+            return;
         const Key priorOrigin{prior.x * fineCells, prior.y * fineCells, prior.z * fineCells};
         const int priorStride = 1 << prior.level;
         const int step = std::max(stride, priorStride);
@@ -915,6 +928,8 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     const auto box = bounds(key);
     const bool shell = intersectsPlanetShell(key, planet.elevationRange());
     auto chunk = std::make_unique<Chunk>(Chunk{key, lod, cells, box, (box.hi.x - box.lo.x) / cells, {}, {}, {}, {}, {}});
+    const bool filterRills=planet.preset()==TerrainPreset::Ecology;
+    const bool sameFieldScale=!filterRills || (previous && rillSampleScale(previous->spacing)==rillSampleScale(chunk->spacing));
     auto start = Clock::now();
     const auto storeUniform = [&](float value, const Planet* deferred = nullptr) {
         if (method != Method::Mesh) {
@@ -942,11 +957,11 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     {
         const auto center = box.center();
         const double prior = previous && previous->key == key ? previous->certifiedDistance : 0;
-        const bool reuseProof = std::abs(prior) > margin;
-        const double sign = (reuseProof ? prior : planet.sdf(center)) < 0 ? -1.0 : 1.0;
+        const bool reuseProof=std::abs(prior)>margin && sameFieldScale;
+        const double sign=(reuseProof?prior:planet.sdf(center,chunk->spacing))<0?-1.0:1.0;
         double closest = reuseProof ? std::abs(prior) : std::numeric_limits<double>::infinity();
         const int depth = cells >= 16 ? 3 : cells >= 8 ? 2 : 1;
-        bool uniform = reuseProof || certifyUniform(planet, center, length(box.hi - center), sign, margin, depth, closest);
+        bool uniform=reuseProof || certifyUniform(planet,center,length(box.hi-center),sign,margin,chunk->spacing,depth,closest);
         if (uniform) chunk->certifiedDistance = sign * closest;
         if (uniform && hasCoarserEdge) {
             // A coarse seam overrides analytical boundary samples. Check that
@@ -975,15 +990,15 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     const bool scom = method == Method::Dag && encoding == DagEncoding::Scomdag;
     const bool hasPriorField = previous && previous->key == key && previous->field &&
         (previous->surfaceBounds || (narrowBand && isSampledDagField(*previous->field)));
-    const int priorStride = hasPriorField && method != Method::Vdb ? 1 << previous->lod : 0;
+    const int priorStride=hasPriorField && method!=Method::Vdb && sameFieldScale?1<<previous->lod:0;
     const auto sampleCount = std::size_t(count) * count * count;
-    const bool tryLodReuse = previousDag && !previous;
+    const bool tryLodReuse=previousDag && !previous;
     // Worker-local scratch is consumed before the chunk is returned. Reuse
     // its allocation across the thousands of bricks in a movement batch.
     static thread_local std::vector<float> samples;
     samples.assign(sampleCount, tryLodReuse || narrowBand ? std::numeric_limits<float>::quiet_NaN() : 0);
     std::size_t deferred = 0;
-    const auto reusedLodSamples = tryLodReuse ? reuseInteriorDagSamples(*previousDag, *chunk, samples, deferred, narrowBand) : 0;
+    const auto reusedLodSamples=tryLodReuse?reuseInteriorDagSamples(*previousDag,*chunk,samples,deferred,narrowBand,filterRills):0;
     stats.reusedLodSamples += reusedLodSamples;
     const bool reuseCertifiedInterior = narrowBand && priorStride == stride;
     if (narrowBand && !reuseCertifiedInterior)
@@ -994,7 +1009,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
         return x > 0 && x < cells && y > 0 && y < cells && z > 0 && z < cells;
     };
     const auto exactSample = [&](int x, int y, int z) {
-        const float value = planet.sdf(box.lo + Vec{double(x), double(y), double(z)} * chunk->spacing);
+        const float value=planet.sdf(box.lo+Vec{double(x),double(y),double(z)}*chunk->spacing,chunk->spacing);
         return scom && interiorSample(x, y, z) ? scomDistance(value) : value;
     };
     auto destination = samples.begin();
@@ -1025,8 +1040,8 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
                 }
                 *destination = scom && !onBoundary ? scomDistance(cached) : cached;
             } else if (adaptive && onBoundary) {
-                *destination = boundary.raw({key.x * fineCells + x * stride, key.y * fineCells + y * stride,
-                                             key.z * fineCells + z * stride});
+                *destination=boundary.raw({key.x*fineCells+x*stride,key.y*fineCells+y*stride,
+                                           key.z*fineCells+z*stride},lod);
             } else *destination = exactSample(x, y, z);
         }
     }

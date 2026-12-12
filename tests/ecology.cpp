@@ -105,6 +105,39 @@ int main() {
         };
         verifyAlpine(first);
         check(length(first.alpineRegion().up-repeat.alpineRegion().up)<1e-12,"alpine province placement is seeded");
+        check(first.alpineRegion().incision==repeat.alpineRegion().incision &&
+              first.alpineRegion().drainageFlow==repeat.alpineRegion().drainageFlow &&
+              first.alpineRegion().reliefErrors==repeat.alpineRegion().reliefErrors,
+              "drainage depths and terrain error hierarchy repeat byte for byte");
+        {
+            AlpineRegion slope;
+            constexpr int row=AlpineRegion::drainageCells+1;
+            std::array<double,row*row> elevations{};
+            for (int y=0;y<row;++y) for (int x=0;x<row;++x) {
+                const auto p=slope.drainagePoint(x,y);
+                elevations[y*row+x]=5000-.18*p.y+.00004*p.x*p.x;
+            }
+            slope.routeDrainage(elevations);
+            const auto channel=slope.sampleIncision(0,10500,0,true);
+            const auto flank=slope.sampleIncision(870,10500,0,false);
+            const auto a=slope.sampleIncision(-1,10500,0,false);
+            const auto b=slope.sampleIncision(1,10500,0,false);
+            check(channel.depth>35 && channel.depth>flank.depth+10,
+                  "downhill flow in a sloped valley concentrates incision in its channel");
+            check(std::abs(channel.dx-(b.depth-a.depth)*.5)<.0001,
+                  "spline incision normals match the geometry derivative");
+            check(slope.reliefError(0,10500,2000)>slope.reliefError(0,10500,1)*.9 &&
+                  slope.reliefError(0,10500,2000)>60,"coarser footprints use the generated terrain error bound");
+            double deepest=0, position=0;
+            for (int x=-7000;x<=7000;x+=7) {
+                const double depth=slope.sampleRills(x,10500,0,false).depth;
+                if (depth>deepest) { deepest=depth; position=x; }
+            }
+            const auto filtered=slope.sampleRills(position,10500,0,true,256);
+            const auto fine=slope.sampleRills(position,10500,0,true,.5);
+            check(deepest>.01 && fine.depth==deepest && filtered.depth==0 && filtered.dx==0 && filtered.dy==0,
+                  "coarse geometry removes unresolved rills while preserving the near field");
+        }
         check(first.alpineRegions().size()>125,"mountain ranges populate the globe");
         std::array<unsigned,8> regionsPerOctant{};
         unsigned summitsAboveSnowline=0;

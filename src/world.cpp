@@ -151,10 +151,15 @@ std::set<Key> Clipmap::update(const std::vector<Vec>& invokers, bool global, std
             // bootstrap footprint lets moving actors outrun the published mesh.
             const double spacing=std::ldexp(gridSpacing(densityShift_),lod);
             const Vec position = invokers[i];
-            const bool detail=planet_ && planet_->preset()==TerrainPreset::Ecology && forecast.detailCamera==i &&
-                spacing>=1 && spacing<=512 && planet_->alpineRegionNear(unit(position),72000);
             const double nominal=lodSideLength(lod0Cells, densityShift_, lod) / 2;
-            const double radius=detail?std::max(nominal,std::min(36000.0,spacing*(spacing<4?104:176))):nominal;
+            const bool detail=planet_ && planet_->preset()==TerrainPreset::Ecology && forecast.detailCamera==i &&
+                spacing>=1 && spacing<=512;
+            const double probeStep=std::max(64.0,spacing*24);
+            Vec probe=position;
+            if (detail) for (int axis=0;axis<3;++axis) probe[axis]=(std::floor(position[axis]/probeStep)+.5)*probeStep;
+            const double relief=detail?std::round(4*planet_->alpineDetail(probe,std::min(26000.0,spacing*158)))*.25:0;
+            const double extra=std::min(36000.0,spacing*(spacing<4?104:176));
+            const double radius=nominal+(std::max(nominal,extra)-nominal)*relief;
             const double step = lodAnchorStep(radius, lod, densityShift_);
             const bool windowPhased = phased && globalWindows_[index].enabled && enabled;
             const double margin = step / 8;

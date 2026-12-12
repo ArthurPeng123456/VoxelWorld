@@ -43,6 +43,9 @@ cbuffer Camera : register(b0) {
     float4 alpineRows[3]; // canyon-local axes and camera origin on each axis
     float4 alpineFog; // fog density, canyon phase, time, orographic cloud strength
     float4 alpineProfile; // horizontal scale squared, valley datum, meander amplitude
+    float4 stormCenter[3]; // camera-relative tower base and core radius
+    float4 stormAxis[3]; // local up and tower rise
+    float4 stormState[3]; // visibility and shape phase
 };
 cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; uint terrainTransition; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);

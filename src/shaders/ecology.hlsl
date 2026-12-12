@@ -220,7 +220,11 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     const float filter=grass?smoothstep(.011,.076,pixelMeters)*.94:smoothstep(.011,.13,pixelMeters)*.35;
     const float sheen=grass ? .93+.13*saturate(length(record.wind.xy)) : 1;
     const bool solidLeaf=grass || ((item.kind==5 || item.kind==11) && input.keys>>16==0);
-    result.material=float4(input.color.rgb*(lerp(item.shade,.98,filter*.59)*sheen),solidLeaf ? 252.0/255 : input.color.a);
+    const bool rock=item.kind>=12 && item.kind<=14;
+    const uint climate=rock?uint(item.shade):0;
+    const float3 substrate=float3(climate&255u,(climate>>8)&255u,(climate>>16)&255u)/255;
+    result.material=rock?float4(substrate,251.0/255):
+        float4(input.color.rgb*(lerp(item.shade,.98,filter*.59)*sheen),solidLeaf ? 252.0/255 : input.color.a);
     const float3 oldRelative=(anchor+eyeDeltaLo.xyz)+eyeDeltaHi.xyz+ecologyTransform(old*item.scale,right,forward,item.up);
     result.previous=previousClip(oldRelative);
     const PlantRanges range=ecologyRanges(item.kind,item.shade);
@@ -230,7 +234,8 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     result.uv=input.uv;
     result.surface=input.keys>>16;
     result.tier=primitiveCount;
-    result.leafFilter=float4(item.up,grass?-1-filter:filter);
+    float rockHeight=item.kind==14?.95:item.kind==12?.29:.19;
+    result.leafFilter=float4(item.up,rock?rockHeight*item.scale:grass?-1-filter:filter);
     return result;
 }
 
@@ -251,13 +256,21 @@ GBuffer ecologyPS(EcoSurface input) {
         }
     }
     GBuffer result;
-    const bool foliage=input.material.a<253.0/255 || cutout;
+    const bool rock=input.surface==10;
+    const bool foliage=(!rock && input.material.a<253.0/255) || cutout;
     result.albedo=float4(input.material.rgb*tex.rgb, foliage?252.0/255:input.material.a);
     const float3 normal=normalize(input.normal);
     const bool grass=input.leafFilter.w<0;
     const float filter=foliage ? (grass?-input.leafFilter.w-1:input.leafFilter.w) : 0;
     result.normal=float4(normalize(lerp(normal,input.leafFilter.xyz,filter)),foliage?lerp(.80,1,filter):.73);
     result.motion=float4(clipUv(input.previous),input.previous.z>.5?input.previous.w:-1,foliage?(grass?257:256):254);
+    if (rock) {
+        const float height=input.local.z/max(.01,input.leafFilter.w);
+        const float exposed=smoothstep(.22,.74,height+(tex.r-.79)*.30);
+        result.albedo=input.material;
+        result.normal=float4(normalize(lerp(input.leafFilter.xyz,normal,.69+.31*exposed)),1+exposed);
+        result.motion.w=251;
+    }
     result.primitiveRecord=0;
     return result;
 }

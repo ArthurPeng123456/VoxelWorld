@@ -141,10 +141,22 @@ struct EcologyClimate {
 };
 struct AlpineRegion {
     struct Summit { double x,y,across,along,relief,shear; };
+    static constexpr double reach = 29400;
+    static constexpr int drainageCells = 64;
+    static constexpr int incisionCells = drainageCells * 3;
+    struct Incision { double depth{}, dx{}, dy{}; };
     Vec up, across, along;
     double phase{}, span{1}, floor{690}, bend{1350};
     std::array<Summit,14> summits{};
     unsigned summitCount{};
+    std::vector<std::uint8_t> incision;
+    std::vector<std::array<std::int8_t,3>> drainageFlow;
+    std::vector<std::uint8_t> reliefErrors;
+    Vec drainagePoint(int x, int y) const;
+    void routeDrainage(const std::array<double, (drainageCells + 1) * (drainageCells + 1)>& heights);
+    Incision sampleIncision(double x, double y, double spacing, bool gradient) const;
+    Incision sampleRills(double x, double y, double spacing, bool gradient, double fieldSpacing=0) const;
+    double reliefError(double x, double y, double radius) const;
     Vec direction(double x, double y) const;
     double canyonCenter(double y) const;
     double canyonFloor(double y) const;
@@ -169,7 +181,7 @@ public:
     const AlpineRegion* alpineRegionNear(Vec direction, double range, bool withinProvince = false) const;
     double alpineDetail(Vec center, double radius) const;
     double sdfVariation(Vec center, double radius) const;
-    float sdf(Vec p) const;
+    float sdf(Vec p,double fieldSpacing=0) const;
     bool mayContainSurface(Box box) const;
     Vec surface(Vec direction) const { return direction * (planetRadius + elevation(direction)); }
     Vec invokerDirection(int index, double frame) const;
@@ -177,7 +189,8 @@ private:
     struct Crater { Vec axis; double width, depth, rim; };
     struct Impact { Vec axis, along; double width, depth, rim, peak; };
     template<bool withGradient> double sampleElevation(Vec direction, Vec& gradient) const;
-    template<bool withGradient> double sampleGeology(Vec direction, Vec& gradient, double* craterMaterial, double spacing) const;
+    template<bool withGradient> double sampleGeology(Vec direction, Vec& gradient, double* craterMaterial, double spacing,
+                                                     double fieldSpacing=0) const;
     template<bool withGradient> double geologyNoise(Vec p, Vec& gradient, unsigned layer) const;
     void buildGeology(std::uint64_t seed);
     TerrainPreset preset_;

@@ -1,4 +1,5 @@
 #include "dx12_renderer.hpp"
+#include "cloud_noise.hpp"
 #include "terrain_material_data.hpp"
 #include "lod_range_dialog.hpp"
 #include "render_settings_dialog.hpp"
@@ -74,7 +75,7 @@ struct Options {
     std::uint64_t seed{42};
     InvokerSettings invoker;
     bool clipmap{true}, showRanges{};
-    bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
+    bool warp{}, morton{}, cloudCaptures{}, stormCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool invokerLod0Captures{};
     bool ecologyCaptures{}, meadowCaptures{}, alpineCaptures{}, alpineFlightCaptures{}, ecologyObjects{true};
@@ -94,7 +95,8 @@ struct Options {
 };
 
 constexpr std::array terrainRenderFields{&RenderSettings::atmosphereHeightKm,
-    &RenderSettings::cloudBaseKm, &RenderSettings::cloudThicknessKm, &RenderSettings::cloudCoverage};
+    &RenderSettings::cloudBaseKm, &RenderSettings::cloudThicknessKm, &RenderSettings::cloudCoverage,
+    &RenderSettings::cloudStormStrength};
 
 constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
     RenderSettings settings;
@@ -107,6 +109,7 @@ constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
         settings.cloudBaseKm = 3.7;
         settings.cloudThicknessKm = 2.9;
         settings.cloudCoverage = 0.44;
+        settings.cloudStormStrength = 1;
         settings.shadowResolution = 4096;
     }
     return settings;
@@ -213,6 +216,7 @@ Options readOptions() {
         } else if (option == L"--morton") result.morton = true;
         else if (option == L"--capture-dir") result.captures = next();
         else if (option == L"--capture-clouds") { result.captures = next(); result.cloudCaptures = true; }
+        else if (option == L"--capture-cloud-storm") { result.captures = next(); result.stormCaptures = true; }
         else if (option == L"--capture-cloud-grazing") {result.captures=next();result.cloudGrazingCaptures=true;}
         else if (option == L"--capture-temporal") { result.captures = next(); result.temporalCaptures = true; }
         else if (option == L"--capture-stability") { result.captures = next(); result.stabilityCaptures = true; }
@@ -554,6 +558,7 @@ public:
         if (opts_.stabilityCaptures) return captureStability();
         if (opts_.temporalCaptures) return captureTemporal();
         if (opts_.cloudCaptures) return captureClouds();
+        if (opts_.stormCaptures) return captureCloudStorm();
         if (!opts_.captures.empty()) return captureAll();
         renderer_->setFramePipelining(true);
         std::ofstream profile;
@@ -1027,7 +1032,9 @@ private:
         Camera scene=view;
         if (view.terrain==TerrainPreset::Ecology &&
             std::abs(length(view.eye)-planetRadius)<24000) {
-            if (const auto* region=planet_.alpineRegionNear(unit(view.eye),119000)) scene.alpineRegion=*region;
+            if (const auto* region=planet_.alpineRegionNear(unit(view.eye),119000))
+                scene.alpineRegion=AlpineAtmosphereRegion{region->up,region->across,region->along,region->phase,
+                                                         region->span,region->floor,region->bend};
         }
         if (ecology_) {
             std::optional<Vec> cameraSurface;
@@ -1771,17 +1778,18 @@ private:
             const auto viewAt = [&](double progress) {
                 Camera view = cloudFlightCamera(progress);
                 view.settings.shadowsEnabled = false;
+                view.settings.cloudStormStrength=0;
                 view.settings.taaCutDistanceKm = 2000; // The recorded orbit leg advances in large, continuous increments.
                 configure(view.settings);
                 return view;
             };
-            for (int i = 0; i < 24; ++i) drawTerrain(viewAt(0), {});
+            for (int i = 0; i < 24; ++i) renderer_->draw(viewAt(0), {});
             for (int i = 0; i < orbitFrames + flightFrames; ++i) {
                 const bool orbit = i < orbitFrames;
                 const double progress = orbit ? 0 : double(i - orbitFrames) / (flightFrames - 1);
                 const auto view = viewAt(progress);
                 const auto stem = std::string(mode) + "-" + std::to_string(i);
-                drawTerrain(view, {}, opts_.captures / (stem + ".bmp"));
+                renderer_->draw(view, {}, opts_.captures / (stem + ".bmp"));
                 const auto timing = renderer_->cloudGpuTiming();
                 const double distance = length(view.eye - cloudFlightTarget(view.settings));
                 measurements << mode << ',' << i << ',' << (orbit ? "orbit" : progress <= 0.5 ? "descent" : "ascent") << ','
@@ -1797,17 +1805,18 @@ private:
         route("shadow-off", [](RenderSettings& settings) { settings.cloudSelfShadowStrength = 0; });
         Camera view = cloudFlightCamera(0.5);
         view.settings.shadowsEnabled = false;
+        view.settings.cloudStormStrength=0;
         renderer_->resetTemporalHistory();
-        for (int i = 0; i < 24; ++i) drawTerrain(view, {});
+        for (int i = 0; i < 24; ++i) renderer_->draw(view, {});
         for (int i = 0; i < orbitFrames; ++i)
-            drawTerrain(view, {}, opts_.captures / ("inside-" + std::to_string(i) + ".bmp"));
+            renderer_->draw(view, {}, opts_.captures / ("inside-" + std::to_string(i) + ".bmp"));
         view.settings.taaEnabled = false;
         for (int i = 0; i < 2; ++i) {
             view.sunDirection = i == 0 ? Vec{0.45, 0.25, 0.86} : Vec{-0.70, 0.25, 0.68};
             const auto stem = "sun-" + std::to_string(i);
-            drawTerrain(view, {}, opts_.captures / (stem + "-on.bmp"), true);
+            renderer_->draw(view, {}, opts_.captures / (stem + "-on.bmp"), true);
             Camera clear = view; clear.settings.cloudSelfShadowStrength = 0;
-            drawTerrain(clear, {}, opts_.captures / (stem + "-off.bmp"), true);
+            renderer_->draw(clear, {}, opts_.captures / (stem + "-off.bmp"), true);
         }
         std::ofstream report(opts_.captures / "cloud-flight.txt");
         RECT viewport{};
@@ -2153,6 +2162,88 @@ private:
         return 0;
     }
 
+    int captureCloudStorm() {
+        std::filesystem::create_directories(opts_.captures);
+        const auto sites=makeCloudStormSites(std::uint32_t(opts_.seed));
+        const Vec focus=planet_.preset()==TerrainPreset::Ecology?planet_.alpineRegion().up:Vec{.45,.25,.86};
+        const auto score=[&](const CloudStormSite& s) {
+            return dot(focus,s.up)+.22*dot(sunlightAt(s.up),s.up)+s.rise*.000004;
+        };
+        const auto selected=std::max_element(sites.begin(),sites.end(),[&](const auto& a,const auto& b) { return score(a)<score(b); });
+        if (selected==sites.end()) throw std::runtime_error("No convective cloud sites in generated weather");
+        const auto& storm=*selected;
+        const Vec up=storm.up;
+        const Vec wind{.62,.31,.72};
+        const Vec east=unit(wind-up*dot(up,wind)+cross(up,{0,0,.08}));
+        const Vec tangent=unit(east*.25-cross(up,east));
+        const double base=opts_.render.cloudBaseKm*1000+390;
+        const Vec root=up*(planetRadius+base);
+        renderer_->clearTerrain();
+        renderer_->setClipmapLines({});
+        renderer_->enableCloudGpuTiming();
+        std::ofstream timings(opts_.captures/"storm-timing.csv");
+        timings.exceptions(std::ios::badbit|std::ios::failbit);
+        timings << "view,frame,integration_ms,reconstruction_ms,total_gpu_ms,storm_cache_ms,storm_cache_updates\n";
+        const auto record=[&](const std::string& name,int frame) {
+            const auto cloud=renderer_->cloudGpuTiming();
+            timings << name << ',' << frame << ',' << cloud.integrationMs << ',' << cloud.reconstructionMs << ','
+                    << renderer_->materialGpuTiming().totalMs << ',' << cloud.stormCacheMs << ',' << cloud.stormCacheUpdates << '\n';
+        };
+        Camera view=camera();
+        view.timeSeconds=0;
+        view.settings.shadowsEnabled=false;
+        view.settings.cloudsEnabled=true;
+        view.settings.cloudStormStrength=1;
+        view.settings.taaEnabled=false;
+        view.sunDirection=sunlightAt(up);
+        view.nearPlane=.5;
+        const auto look=[&](Vec eye,Vec target) {
+            view.eye=eye;
+            view.forward=unit(target-eye);
+            view.right=unit(cross(view.forward,up));
+            view.up=cross(view.right,view.forward);
+        };
+        const auto fixed=[&](const std::string& name,const Camera& shot,bool capture=true) {
+            renderer_->resetTemporalHistory();
+            for (int frame=0;frame<18;++frame) {
+                renderer_->draw(shot,{});
+                if (renderer_->cloudGpuTiming().stormCacheUpdates) record(name+"-cache-build",frame);
+            }
+            for (int frame=0;frame<80;++frame) {
+                renderer_->draw(shot,{});
+                record(name,frame);
+            }
+            if (capture) renderer_->draw(shot,{},opts_.captures/(name+".bmp"),true);
+        };
+        const auto paired=[&](const std::string& name) {
+            fixed(name,view);
+            Camera clear=view; clear.settings.cloudStormStrength=0;
+            fixed(name+"-off",clear);
+        };
+        look(root-up*950-tangent*23000,root+up*(storm.rise*.55));
+        paired("storm-tower");
+        auto unshadowed=view;
+        unshadowed.settings.cloudSelfShadowStrength=0;
+        fixed("storm-tower-unshadowed",unshadowed,false);
+        unshadowed.settings.cloudStormStrength=0;
+        fixed("storm-tower-off-unshadowed",unshadowed,false);
+        look(root+up*(storm.rise*.95)-tangent*21000,root+up*(storm.rise*.67));
+        paired("storm-anvil");
+        look(up*(planetRadius+700000)-tangent*183000,root+up*(storm.rise*.60));
+        paired("storm-orbit");
+        view.settings.taaEnabled=true;
+        renderer_->resetTemporalHistory();
+        for (int i=0;i<48;++i) {
+            look(root+up*(storm.rise*.53)-tangent*(9000-i*134),root+up*(storm.rise*.58));
+            renderer_->draw(view,{});
+            record("storm-crossing",i);
+        }
+        renderer_->draw(view,{},opts_.captures/"storm-crossing.bmp",true);
+        std::ofstream report(opts_.captures/"storm-site.txt");
+        report << "views=7\nbase_m=" << base << "\ntop_m=" << base+storm.rise << "\ncore_radius_m=" << storm.radius << '\n';
+        return 0;
+    }
+
     int captureClouds() {
         std::filesystem::create_directories(opts_.captures);
         const bool previousClouds = opts_.render.cloudsEnabled;
@@ -2163,6 +2254,7 @@ private:
         renderer_->setClipmapLines({});
         Camera orbit = camera();
         orbit.settings.taaEnabled = false;
+        orbit.settings.cloudStormStrength=0;
         orbit.eye = Vec{0, -0.3, 2.5} * planetRadius;
         orbit.forward = unit(orbit.eye * -1);
         orbit.right = unit(cross(orbit.forward, {0, 1, 0}));
@@ -2209,6 +2301,26 @@ private:
         local.eye = local.eye + translation; local.planetCenter = translation;
         capture("cloud-precision-translated", local);
         local.planetCenter = {};
+        Camera approach=cloudFlightCamera(.5);
+        approach.settings.taaEnabled=false;
+        approach.settings.shadowsEnabled=false;
+        approach.settings.cloudStormStrength=0;
+        const Vec target=cloudFlightTarget(approach.settings);
+        approach.eye=target-approach.forward*22000;
+        capture("cloud-midrange",approach);
+        approach.eye=target-approach.forward*900;
+        capture("cloud-crossing-unfiltered",approach);
+        approach.settings.taaEnabled=true;
+        renderer_->resetTemporalHistory();
+        const Vec landing=approach.eye;
+        for (int i=0;i<48;++i) {
+            approach.eye=landing-approach.forward*(47-i)*36;
+            drawTerrain(approach,{});
+        }
+        capture("cloud-crossing",approach);
+        approach.eye=approach.eye+approach.forward*36;
+        capture("cloud-crossing-next",approach);
+
         local.eye = {0, 0, planetRadius + 2000};
         local.forward = {0, 0, 1}; local.right = {1, 0, 0}; local.up = {0, 1, 0};
         Shape blocker = sampleShape(3, {0, 0, 1}); blocker.size = {20000, 20000, 5};
@@ -2221,7 +2333,7 @@ private:
         std::ofstream report(opts_.captures / "cloud-validation.txt");
         report << "renderer=" << (renderer_->isWarp() ? "WARP" : "hardware")
                << "\norbit_cloud_pixels=" << orbitClouds
-               << "\nprecision_translation=1000000000000\nscenarios=14\n";
+               << "\nprecision_translation=1000000000000\nscenarios=18\n";
         return 0;
     }
 

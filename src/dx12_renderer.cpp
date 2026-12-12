@@ -34,6 +34,9 @@ constexpr DXGI_FORMAT pixelFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr DXGI_FORMAT depthFormat = DXGI_FORMAT_D32_FLOAT;
 constexpr DXGI_FORMAT hdrFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr double terrainTransitionMs=420;
+// Match stormLightGrid and numthreads in cloud_storm.hlsli.
+constexpr UINT stormLightWidth=48, stormLightHeight=32, stormLightDepth=32, stormLightSlots=3;
+constexpr UINT stormOpticalSrv=33, stormOpticalUav=41;
 static_assert(unsigned(PlantKind::Broadleaf)==9 && unsigned(PlantKind::Silvergrass)==15 &&
               unsigned(PlantKind::Maple)==20 && plantKinds==22, "Plant groups match ecology.hlsl");
 struct FrameConstants {
@@ -54,8 +57,9 @@ struct FrameConstants {
     float meadowPhase[4]{};
     float alpineRows[3][4]{}, alpineFog[4]{};
     float alpineProfile[4]{};
+    float stormCenter[3][4]{}, stormAxis[3][4]{}, stormState[3][4]{};
 };
-static_assert(sizeof(FrameConstants) == 288 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 324 * sizeof(float));
 
 struct EcologyDrawCommand {
     UINT visibleBase, tier;
@@ -459,7 +463,8 @@ struct Dx12Renderer::Impl {
             to.pResource = cloudNoise.Get(); to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; to.SubresourceIndex = i;
             list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
         }
-        transition(*list.Get(), cloudNoise.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        transition(*list.Get(),cloudNoise.Get(),D3D12_RESOURCE_STATE_COPY_DEST,
+                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         require(list->Close(), "Close cloud upload commands");
         ID3D12CommandList* commands[]{list.Get()}; queue->ExecuteCommandLists(1, commands); submitted = true;
         wait();
@@ -468,6 +473,52 @@ struct Dx12Renderer::Impl {
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         view.Texture3D.MipLevels = UINT(mips.size());
         device->CreateShaderResourceView(cloudNoise.Get(), &view, shaderView(6));
+    }
+
+    void createStormOpticalCache() {
+        auto desc=buffer(stormLightWidth);
+        desc.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        desc.Height=stormLightHeight;
+        desc.DepthOrArraySize=stormLightDepth*stormLightSlots;
+        desc.MipLevels=1;
+        desc.Format=DXGI_FORMAT_R32_FLOAT;
+        desc.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        const auto properties=heap(D3D12_HEAP_TYPE_DEFAULT);
+        require(device->CreateCommittedResource(&properties,D3D12_HEAP_FLAG_NONE,&desc,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,nullptr,IID_PPV_ARGS(&stormOptical)),"Create storm optical cache");
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC read{};
+        read.Format=desc.Format;
+        read.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE3D;
+        read.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        read.Texture3D.MipLevels=1;
+        device->CreateShaderResourceView(stormOptical.Get(),&read,shaderView(stormOpticalSrv));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC write{};
+        write.Format=desc.Format;
+        write.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE3D;
+        write.Texture3D.WSize=desc.DepthOrArraySize;
+        device->CreateUnorderedAccessView(stormOptical.Get(),nullptr,&write,shaderView(stormOpticalUav));
+
+        const auto shader=compile("stormOpticalCS","cs_5_0");
+        D3D12_COMPUTE_PIPELINE_STATE_DESC compute{};
+        compute.pRootSignature=root.Get();
+        compute.CS={shader->GetBufferPointer(),shader->GetBufferSize()};
+        require(device->CreateComputePipelineState(&compute,IID_PPV_ARGS(&stormOpticalPipeline)),"Create storm optical pipeline");
+    }
+
+    void updateStormOpticalCache(unsigned dirty) {
+        transition(*list.Get(),stormOptical.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->SetComputeRootSignature(root.Get());
+        list->SetComputeRootConstantBufferView(0,frameUpload->GetGPUVirtualAddress());
+        list->SetComputeRootDescriptorTable(2,srv->GetGPUDescriptorHandleForHeapStart());
+        list->SetPipelineState(stormOpticalPipeline.Get());
+        for (UINT slot=0;slot<stormLightSlots;++slot) {
+            if (!(dirty&(1u<<slot))) continue;
+            list->SetComputeRoot32BitConstant(1,slot,0);
+            list->Dispatch(stormLightWidth/8,stormLightHeight/4,stormLightDepth/4);
+        }
+        transition(*list.Get(),stormOptical.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
 
     #include "renderer_materials.inl"
@@ -503,14 +554,16 @@ struct Dx12Renderer::Impl {
     }
 
     void createPipelines() {
-        D3D12_DESCRIPTOR_RANGE ranges[4]{};
+        D3D12_DESCRIPTOR_RANGE ranges[5]{};
         ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[0].NumDescriptors=29;
-        ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[1].NumDescriptors=3;
+        ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[1].NumDescriptors=4;
         ranges[1].BaseShaderRegister=30;ranges[1].OffsetInDescriptorsFromTableStart=30;
         ranges[2].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;ranges[2].NumDescriptors=1;
         ranges[2].OffsetInDescriptorsFromTableStart=40;
         ranges[3].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[3].NumDescriptors=1;
         ranges[3].BaseShaderRegister=36;ranges[3].OffsetInDescriptorsFromTableStart=36;
+        ranges[4].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;ranges[4].NumDescriptors=1;
+        ranges[4].BaseShaderRegister=3;ranges[4].OffsetInDescriptorsFromTableStart=stormOpticalUav;
         D3D12_ROOT_PARAMETER parameters[13]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[0].Descriptor.ShaderRegister = 0;
@@ -543,15 +596,19 @@ struct Dx12Renderer::Impl {
         samplers[1].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
         samplers[1].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        samplers[1].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
         samplers[2] = samplers[1]; samplers[2].ShaderRegister = 2;
         samplers[2].AddressU = samplers[2].AddressV = samplers[2].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplers[2].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
         samplers[3]=samplers[1];samplers[3].ShaderRegister=3;
+        samplers[3].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
         samplers[3].Filter=D3D12_FILTER_ANISOTROPIC;samplers[3].MaxAnisotropy=8;
         desc.NumStaticSamplers = UINT(std::size(samplers)); desc.pStaticSamplers = samplers;
         desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
         ComPtr<ID3DBlob> data;
         require(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &data, nullptr), "Serialize root signature");
         require(device->CreateRootSignature(0, data->GetBufferPointer(), data->GetBufferSize(), IID_PPV_ARGS(&root)), "Create root signature");
+        createStormOpticalCache();
         const auto properties = heap(D3D12_HEAP_TYPE_UPLOAD);
         const auto constantDesc = buffer((sizeof(FrameConstants) + 255) & ~UINT64(255));
         require(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &constantDesc,
@@ -1070,7 +1127,7 @@ struct Dx12Renderer::Impl {
 
     void enableCloudGpuTiming() {
         D3D12_QUERY_HEAP_DESC queries{};
-        queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; queries.Count = 3;
+        queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; queries.Count = 4;
         require(device->CreateQueryHeap(&queries, IID_PPV_ARGS(&cloudTimestamps)), "Create cloud timestamp queries");
         const auto properties = heap(D3D12_HEAP_TYPE_READBACK);
         const auto desc = buffer(queries.Count * sizeof(UINT64));
@@ -1082,6 +1139,7 @@ struct Dx12Renderer::Impl {
     struct PendingFrame {
         double presentMs;
         bool copiedTerrain, vsyncEnabled, tearingEnabled, atlasEnabled, cloudTiming, cloudAccumulation;
+        unsigned stormCacheUpdates;
     };
 
     void completeFrame() {
@@ -1130,13 +1188,15 @@ struct Dx12Renderer::Impl {
             materialTimestampReadback->Unmap(0,&noWrites);
         }
         if (frame.cloudTiming) {
-            const D3D12_RANGE read{0, 3 * sizeof(UINT64)}, noWrites{0, 0};
+            const D3D12_RANGE read{0, 4 * sizeof(UINT64)}, noWrites{0, 0};
             void* timestampData{};
             require(cloudTimestampReadback->Map(0, &read, &timestampData), "Read cloud GPU timestamps");
             const auto* ticks = static_cast<const UINT64*>(timestampData);
             const double toMilliseconds = 1000.0 / double(timestampFrequency);
             lastCloudTiming.integrationMs = double(ticks[1] - ticks[0]) * toMilliseconds;
             if (frame.cloudAccumulation) lastCloudTiming.reconstructionMs = double(ticks[2] - ticks[1]) * toMilliseconds;
+            lastCloudTiming.stormCacheUpdates=frame.stormCacheUpdates;
+            if (frame.stormCacheUpdates) lastCloudTiming.stormCacheMs=double(ticks[3]-ticks[0])*toMilliseconds;
             cloudTimestampReadback->Unmap(0, &noWrites);
         }
     }
@@ -1282,6 +1342,63 @@ struct Dx12Renderer::Impl {
         frame.cloudRender[0] = settings.cloudsEnabled ? 1.0f : 0.0f;
         frame.cloudRender[1] = float(settings.cloudSteps);
         frame.cloudRender[2] = float((width + 1) / 2); frame.cloudRender[3] = float((height + 1) / 2);
+        unsigned stormCacheDirty=0;
+        unsigned stormCacheUpdates=0;
+        if (settings.cloudsEnabled && settings.cloudStormStrength>0 && settings.cloudDensity>0 &&
+            settings.cloudCoverage>0 && length(planetEye)<planetRadius+185000) {
+            if (!stormSeed || *stormSeed!=camera.terrainSeed) {
+                stormSites=makeCloudStormSites(camera.terrainSeed);
+                stormSeed=camera.terrainSeed;
+                stormCacheKeys={};
+            }
+            constexpr Vec windAxis{0,.6,.8};
+            const double angle=std::remainder(camera.timeSeconds*settings.cloudWindSpeed/planetRadius,6.283185307179586);
+            const double sine=std::sin(angle), cosine=std::cos(angle);
+            const auto rotate=[&](Vec direction,double sign) {
+                return direction*cosine+cross(windAxis,direction)*(sine*sign)+windAxis*(dot(windAxis,direction)*(1-cosine));
+            };
+            const Vec query=rotate(unit(planetEye),-1);
+            std::array<std::pair<double,std::size_t>,stormLightSlots> closest;
+            closest.fill({.5*171000.0*171000.0/(planetRadius*planetRadius),0});
+            std::size_t selected=0;
+            for (std::size_t i=0;i<stormSites.size();++i) {
+                const double gap=1-dot(query,stormSites[i].up);
+                if (gap>=closest.back().first) continue;
+                closest.back()={gap,i};
+                std::sort(closest.begin(),closest.end());
+                selected=std::min(selected+1,closest.size());
+            }
+            for (std::size_t i=0;i<selected;++i) {
+                const auto& site=stormSites[closest[i].second];
+                const Vec up=rotate(site.up,1);
+                const double cloudBase=settings.cloudBaseKm*1000;
+                const Vec base=up*(planetRadius+cloudBase+390)-planetEye;
+                const double travel=length(base+up*(site.rise*.5));
+                const double fade=std::clamp((171000-travel)/45000,0.0,1.0);
+                const float strength=float(fade*fade*(3-2*fade)*site.strength*settings.cloudStormStrength*
+                                           std::min(1.0,2.7*settings.cloudCoverage));
+                if (strength<.001f) continue;
+                for (int axis=0;axis<3;++axis) {
+                    frame.stormCenter[i][axis]=float(base[axis]);
+                    frame.stormAxis[i][axis]=float(up[axis]);
+                }
+                frame.stormCenter[i][3]=float(site.radius);
+                frame.stormAxis[i][3]=float(site.rise);
+                frame.stormState[i][0]=strength;
+                frame.stormState[i][1]=float(site.phase);
+                if (settings.cloudSelfShadowStrength>0 && dot(up,sun)>-.09) {
+                    constexpr Vec wind{.62,.31,.72};
+                    const Vec east=unit(wind-up*dot(up,wind)+cross(up,{0,0,.08}));
+                    const Vec localSun{dot(sun,east),dot(sun,cross(up,east)),dot(sun,up)};
+                    auto& cache=stormCacheKeys[i];
+                    if (cache.site!=closest[i].second || dot(cache.sun,localSun)<.99994) {
+                        stormCacheDirty|=1u<<i;
+                        ++stormCacheUpdates;
+                        cache={closest[i].second,localSun};
+                    }
+                }
+            }
+        }
         const Camera& previous = previousCamera ? *previousCamera : camera;
         const auto inverseWind = [&](double seconds, float* rotation) {
             const double angle = std::remainder(-seconds * settings.cloudWindSpeed / planetRadius, 6.283185307179586);
@@ -1445,6 +1562,8 @@ struct Dx12Renderer::Impl {
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,3);
         if (settings.cloudsEnabled) {
             if (cloudTimestamps) list->EndQuery(cloudTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            if (stormCacheDirty) updateStormOpticalCache(stormCacheDirty);
+            if (cloudTimestamps) list->EndQuery(cloudTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,3);
             transition(*list.Get(), cloudLight.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
             transition(*list.Get(), cloudDepth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
             const D3D12_VIEWPORT cloudViewport{0, 0, frame.cloudRender[2], frame.cloudRender[3], 0, 1};
@@ -1467,7 +1586,7 @@ struct Dx12Renderer::Impl {
             }
             if (cloudTimestamps) {
                 list->EndQuery(cloudTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
-                list->ResolveQueryData(cloudTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 3, cloudTimestampReadback.Get(), 0);
+                list->ResolveQueryData(cloudTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, cloudTimestampReadback.Get(), 0);
             }
             list->RSSetViewports(1, &viewport); list->RSSetScissorRects(1, &scissor);
         }
@@ -1536,7 +1655,7 @@ struct Dx12Renderer::Impl {
         const HRESULT presented = swap->Present(settings.vsyncEnabled ? 1 : 0, presentFlags);
         pendingFrame = PendingFrame{milliseconds(presentStart), copiedTerrain, settings.vsyncEnabled, presentFlags != 0,
                                     settings.materialAtlas != MaterialAtlas::Off,
-                                    cloudTimestamps && settings.cloudsEnabled, cloudAccumulation};
+                                    cloudTimestamps && settings.cloudsEnabled, cloudAccumulation,stormCacheUpdates};
         require(presented, "Present frame");
         if (!pipelineFrames || !capture.empty() || inspectPipeline) completeFrame();
         previousCamera = camera; previousJitter = jitterNdc; previousProjection = {xScale, yScale};
@@ -1613,6 +1732,12 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12InfoQueue> infoQueue;
     std::array<ComPtr<ID3D12Resource>, buffers> back;
     ComPtr<ID3D12Resource> depth, albedo, normal, hdr, shadows, frameUpload, cloudLight, cloudDepth, cloudNoise;
+    std::optional<std::uint32_t> stormSeed;
+    std::vector<CloudStormSite> stormSites;
+    struct StormCacheKey { std::size_t site{std::numeric_limits<std::size_t>::max()}; Vec sun; };
+    std::array<StormCacheKey,stormLightSlots> stormCacheKeys{};
+    ComPtr<ID3D12Resource> stormOptical;
+    ComPtr<ID3D12PipelineState> stormOpticalPipeline;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> ecologyCull, ecologyDraw, ecologyShadow;
     ComPtr<ID3D12CommandSignature> ecologySignature;
