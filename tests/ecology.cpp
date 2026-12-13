@@ -1,6 +1,7 @@
 #include "ecology.hpp"
 #include "ecology_mesh.hpp"
 #include "ecology_shadow.hpp"
+#include "world.hpp"
 
 #include <cstring>
 #include <iostream>
@@ -193,6 +194,69 @@ int main() {
         const auto final = wait(nextSite, [](const auto& s) { return s.activeTiles && !s.fadingTiles; });
         for (const auto& p : final->instances)
             check(length(position(p) - nextSite) < 450, "departed region no longer occupies the instance snapshot");
+        const auto closestObject = [](const EcologySnapshot& snapshot, Vec site, auto accept) {
+            EcologyObject found{};
+            double distance = std::numeric_limits<double>::infinity();
+            std::set<std::uint64_t> ids;
+            for (const auto object : snapshot.objects) {
+                const auto& item = snapshot.instances[object.index];
+                check(object.id && ids.insert(object.id).second, "streamed ecology identities are unique");
+                const auto d = length(position(item) - site);
+                if (accept(PlantKind(item.kind)) && d < distance) {
+                    distance = d;
+                    found = object;
+                }
+            }
+            check(found.id != 0, "ecology stream published the requested collider species");
+            return found;
+        };
+        const auto treeObject = closestObject(*initial, firstSite, ecologyTree);
+        const auto stoneObject = closestObject(*final, nextSite, [](PlantKind kind) { return kind == PlantKind::Boulder; });
+        World collision(first, Method::Dag, false, .0625);
+        collision.setClipmapEnabled(false);
+        const auto treePose = ecologyModelTransform(initial->instances[treeObject.index]);
+        const auto stonePose = ecologyModelTransform(final->instances[stoneObject.index]);
+        const auto checkCasts = [&](std::uint64_t id, const ModelTransform& pose, Vec a, Vec b) {
+            const auto from = pose.point(a), to = pose.point(b);
+            const auto correct = [&](Hit h) { return h.state == Hit::State::Contact && h.ecology && h.instance == id; };
+            check(correct(collision.physics.ray(from, to)), "global RayCast returns the exact ecology instance");
+            for (const auto type : {ShapeKind::Sphere, ShapeKind::Capsule, ShapeKind::Box}) {
+                const Shape shape{type, {.07,.07,.08}, pose.axes};
+                check(correct(collision.physics.sweep(shape, from, to)),
+                      "global ShapeCast returns the exact ecology instance");
+            }
+        };
+        const auto published = [&](std::uint64_t id) -> const PublishedModel* {
+            if (const auto* snapshot = collision.models()) for (const auto& model : snapshot->instances())
+                if (model.instance.ecology && model.instance.id == id) return &model;
+            return nullptr;
+        };
+        const auto treeLoad = collision.update({treePose.position}, false);
+        check(published(treeObject.id) && published(treeObject.id)->voxels, "headless Invoker streams tree voxels");
+        const auto fineTree = published(treeObject.id)->voxels->spacing;
+        checkCasts(treeObject.id, treePose, {-1.3,0,1.8}, {1.3,0,1.8});
+        collision.setVoxelDensity(.5);
+        const auto treeLod = collision.update({treePose.position}, false);
+        check(published(treeObject.id) && published(treeObject.id)->voxels->spacing > fineTree,
+              "tree takes a coarser collision LOD and retains its ID");
+        checkCasts(treeObject.id, treePose, {-1.3,0,1.8}, {1.3,0,1.8});
+        collision.setVoxelDensity(.0625);
+        const auto stoneLoad = collision.update({stonePose.position}, false);
+        check(!published(treeObject.id) && published(stoneObject.id), "Invoker movement retires trees and streams stones");
+        checkCasts(stoneObject.id, stonePose, {0,0,2}, {0,0,.22});
+        std::cout << "Ecology collider preparation (ms): forest " << treeLoad.modelPrepareMs
+                  << ", forest LOD change " << treeLod.modelPrepareMs << ", Gobi " << stoneLoad.modelPrepareMs
+                  << "; " << collision.models()->residentEcology() << " Gobi colliders share "
+                  << collision.models()->ecologyVoxelBytes() << " bytes.\n";
+        for (const auto kind : {PlantKind::Broadleaf, PlantKind::Boulder, PlantKind::Pebbles}) {
+            const auto asset = makeEcologyCollisionAsset(kind);
+            const auto coarse = asset->voxelLod(asset->coarsestSpacing());
+            const auto mid = asset->voxelLod(asset->finestSpacing() * 2);
+            const auto high = asset->voxelLod(asset->finestSpacing());
+            check(coarse->hasSurface && mid->hasSurface && high->hasSurface &&
+                  coarse->spacing > mid->spacing && mid->spacing > high->spacing,
+                  "trees and rocks have three distinct resident HashDAG resolutions");
+        }
         const auto meshes = makeEcologyMeshes();
         for (unsigned kind=0; kind<plantKinds; ++kind) {
             if (!ecologyHerb(PlantKind(kind))) continue;
@@ -249,7 +313,7 @@ int main() {
             check(makeEcologyShadowField({oak},receiver,{0,0,1}).proxies.size()==2,
                   "new canopy silhouettes have distance shadow proxies");
         }
-        std::cout << "Ecology: five biomes, elevation and latitude, deterministic tiles, streaming retirement and fades passed.\n";
+        std::cout << "Ecology: deterministic biomes, streaming and fades, model LODs, and global ray/shape casts passed.\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

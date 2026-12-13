@@ -2,6 +2,7 @@
 
 #include "terrain_dag.hpp"
 #include "voxel_models.hpp"
+#include "ecology.hpp"
 
 #include <atomic>
 #include <functional>
@@ -87,7 +88,7 @@ class World {
 public:
     using TerrainPreparation = std::function<void(const Chunks& live, const Chunks& staged, const std::vector<Key>& removed)>;
     World(const Planet& planet, Method method, bool morton, double density = 1, TerrainPreparation prepareTerrain = {},
-          DagEncoding dagEncoding = DagEncoding::Svdag, int sdfThreads = 0);
+          DagEncoding dagEncoding = DagEncoding::Svdag, int sdfThreads = 0, bool ecologyCollision = true);
     SdfThreadStatus sdfThreadStatus() const;
     void setClipmapEnabled(bool enabled) { clipmapEnabled_ = enabled; }
     bool clipmapEnabled() const { return publishedClipmapEnabled_; }
@@ -152,7 +153,8 @@ private:
     void budgetDagMoves(Batch& batch, std::vector<LodSource>& desired, const std::vector<Vec>& positions,
                         double radius, std::size_t invokerCount, bool sameSettings) const;
     void build(Batch& batch, const Layout& layout, const AdaptiveLayout* adaptive);
-    void prepareModels(Batch& batch, const Layout* layout);
+    void prepareModels(Batch& batch, const Layout* layout, const std::vector<Vec>& sources);
+    bool updateEcologyModels(const std::vector<Vec>& sources);
     WorldStats publish(Batch batch);
     const Planet& planet_;
     Method method_;
@@ -179,6 +181,10 @@ private:
     std::shared_ptr<const ModelInstances> desiredModels_;
     std::unique_ptr<ModelSnapshot> models_;
     std::unique_ptr<ModelSnapshot> retiredModels_;
+    const bool ecologyCollision_;
+    std::vector<Vec> ecologyAnchors_;
+    std::map<EcologyTileKey, ModelInstances> ecologyModelTiles_;
+    std::array<std::shared_ptr<const ModelAsset>, plantKinds> ecologyAssets_;
     std::vector<ClipmapWindow> publishedWindows_;
     TerrainPreparation prepareTerrain_;
     Chunks retiredChunks_;

@@ -170,6 +170,7 @@ class Planet {
 public:
     explicit Planet(std::uint64_t seed, TerrainPreset preset = TerrainPreset::Classic);
     TerrainPreset preset() const { return preset_; }
+    std::uint64_t seed() const { return seed_; }
     TerrainElevationRange elevationRange() const { return voxel::elevationRange(preset_); }
     double elevation(Vec direction) const;
     PlanetSurfaceSample sampleSurface(Vec direction, double spacing = 0, bool sampleNormal = true) const;
@@ -194,6 +195,7 @@ private:
     template<bool withGradient> double geologyNoise(Vec p, Vec& gradient, unsigned layer) const;
     void buildGeology(std::uint64_t seed);
     TerrainPreset preset_;
+    std::uint64_t seed_;
     std::vector<Crater> craters_;
     std::array<std::vector<std::size_t>, 8> craterOctants_;
     std::array<double, 3> phase_{};
@@ -394,5 +396,6 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
                                   std::uint64_t samplingEpoch = 0, const AdaptiveLayout* adaptive = nullptr,
                                   const TerrainDag* previousDag = nullptr, DagEncoding encoding = DagEncoding::Svdag);
 void meshChunk(Chunk& chunk, bool indexField = true, const Chunk* previous = nullptr);
+void indexCollisionCells(Chunk& chunk);
 
 }  // namespace voxel

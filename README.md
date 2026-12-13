@@ -82,6 +82,10 @@ GPU 使用 df64 求视线球壳区间及积分锚点，保留空心云层的两�
 
 Ecology 默认生成稀疏的积雨云单元，位置随种子与纬度变化，并随球面风平移。局部云体有向上的云塔、沿风向铺开的砧状云顶和较暗的云底。单元在约 126–171 km 的观察距离内淡出，轨道视图继续使用全局天气场。`--cloud-storm-strength` 或 Clouds 页的 `Cumulonimbus strength` 调整强度。`--capture-cloud-storm` 输出云塔、砧顶、入云和轨道上的同镜头开关对照。[NOAA 积雨云构造](https://www.nssl.noaa.gov/education/svrwx101/thunderstorms/)
 
+Ecology 星球的树木和石头接入了全局模型体素场。Invoker 附近的生态瓦片生成确定性的实例 ID，由已发布的地形块决定碰撞体素何时驻留、使用哪一档 LOD。每种树共享 0.0625、0.125、0.25 m 三档模型局部体素，石头共享 0.03125、0.0625、0.125 m 三档，世界间隔随实例缩放。RayCast 与 ShapeCast 返回同一个实例 ID，`Hit::ecology` 区分生态实例和手动摆放的模型。树干与木质枝条参与碰撞，树叶用于渲染和鼠标选取。碎石簇内的石头共享该簇的实例 ID。Overview 显示树石碰撞实例数，Overview 和 Memory 都显示共享体素内存。
+
+按 `C` 进入 Free 模式，然后左键单击树或石头，橙色轮廓会沿可见边缘高亮。`Esc` 清除选中，拖动鼠标仍控制视角。选取读取已绘制像素的实例 ID，因此会跟随风动和渲染 LOD，也遵循实际遮挡。`--capture-ecology-pick <输出目录> --terrain ecology` 可复测树和石头的选中、轮廓及取消选中。
+
 低分辨率深度过滤和有限步数在复杂遮挡与掠射角仍有误差。多次散射、地面云影和大气耦合采用实时近似。[CIG 的轨道云报告](https://robertsspaceindustries.com/en/comm-link/transmission/18251-Star-Citizen-Monthly-Report-July-2021) · [Guerrilla 的天气与噪声建模](https://www.guerrilla-games.com/read/nubis-authoring-real-time-volumetric-cloudscapes-with-the-decima-engine)
 
 命令行支持 `--clouds` / `--no-clouds`、`--cloud-base-km`、`--cloud-thickness-km`、`--cloud-coverage`、`--cloud-density`、`--cloud-weather-km`、`--cloud-formation-km`、`--cloud-wind-speed`、`--cloud-steps 32|64|96`。例如：

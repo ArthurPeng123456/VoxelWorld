@@ -1,4 +1,5 @@
 #include "world.hpp"
+#include "ecology_mesh.hpp"
 
 #include <limits>
 #include <stdexcept>
@@ -357,9 +358,10 @@ std::size_t Clipmap::bytes() const {
 }
 
 World::World(const Planet& planet, Method method, bool morton, double density, TerrainPreparation prepareTerrain,
-             DagEncoding dagEncoding, int sdfThreads)
+             DagEncoding dagEncoding, int sdfThreads, bool ecologyCollision)
     : physics(method, chunks), planet_(planet), method_(method), dagEncoding_(dagEncoding), morton_(morton),
       densityShift_(voxelDensityShift(density)), publishedDensityShift_(densityShift_),
+      ecologyCollision_(ecologyCollision && planet.preset() == TerrainPreset::Ecology),
       prepareTerrain_(std::move(prepareTerrain)), sdfThreads_(resolveSdfThreads(sdfThreads)) {}
 
 SdfThreadStatus World::sdfThreadStatus() const {
@@ -446,7 +448,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
             if (sameSettings && dagSources_ == nextSources) {
                 const auto preparation = Clock::now();
                 batch.stats.selectMs = milliseconds(batch.start);
-                prepareModels(batch, nullptr);
+                prepareModels(batch, nullptr, sources);
                 if (prepareTerrain_) prepareTerrain_(chunks, batch.staged, batch.remove);
                 batch.stats.prepareMs = milliseconds(preparation);
                 return batch;
@@ -467,7 +469,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
             batch.stats.stagingBytes += addedFieldBytes + batch.dag->indexBytes();
         }
         const auto preparation = Clock::now();
-        prepareModels(batch, layout);
+        prepareModels(batch, layout, sources);
         if (prepareTerrain_) prepareTerrain_(chunks, batch.staged, batch.remove);
         batch.stats.prepareMs = milliseconds(preparation);
         if (!clipmapEnabled) {
@@ -706,7 +708,7 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
 void World::setModelInstances(ModelInstances instances) {
     std::set<InstanceId> ids;
     for (const auto& instance : instances) {
-        if (!instance.id || !ids.insert(instance.id).second || !instance.asset || !instance.transform.valid())
+        if (!instance.id || !ids.insert(instance.id).second || !instance.asset || instance.ecology || !instance.transform.valid())
             throw std::invalid_argument("Invalid model instance");
     }
     std::atomic_store(&desiredModels_, std::make_shared<const ModelInstances>(std::move(instances)));
@@ -717,11 +719,63 @@ bool World::modelsPending() const {
     return desired && (!models_ || desired != models_->source());
 }
 
-void World::prepareModels(Batch& batch, const Layout* layout) {
-    const auto desired = std::atomic_load(&desiredModels_);
-    if (!desired || (models_ && models_->source() == desired && batch.staged.empty() && batch.remove.empty())) return;
-    if (desired->empty() && models_ && models_->source() == desired) return;
+bool World::updateEcologyModels(const std::vector<Vec>& sources) {
+    if (!ecologyCollision_) return false;
+    if (sources.size() == ecologyAnchors_.size() &&
+        std::equal(sources.begin(), sources.end(), ecologyAnchors_.begin(),
+                   [](Vec a, Vec b) { return length(a - b) < 8; })) return false;
+
+    std::vector<Vec> nearSurface;
+    for (const Vec source : sources) if (length(source) > planetRadius / 2 && std::abs(planet_.sdf(source)) < 400)
+        nearSurface.push_back(source);
+    const auto tiles = ecologyCollisionTiles(nearSurface);
+    std::vector<EcologyTileKey> missing;
+    for (const auto key : tiles)
+        if (!ecologyModelTiles_.count(key)) missing.push_back(key);
+    const bool changed = !missing.empty() || tiles.size() != ecologyModelTiles_.size();
+    if (changed) {
+        updateHasWork_.store(true, std::memory_order_relaxed);
+        struct GeneratedTile {
+            std::vector<EcologyGpuInstance> plants;
+            std::vector<std::uint64_t> ids;
+        };
+        std::vector<GeneratedTile> generated(missing.size());
+        tbb::task_arena arena(std::min(4, sdfThreads_.limit));
+        arena.execute([&] {
+            tbb::parallel_for(std::size_t(0), missing.size(), [&](std::size_t i) {
+                auto& tile = generated[i];
+                tile.plants = generateEcologyTile(planet_, planet_.seed(), missing[i], (1u << 0) | (1u << 3), &tile.ids);
+            });
+        });
+        for (std::size_t i = 0; i < missing.size(); ++i) {
+            const auto& tile = generated[i];
+            ModelInstances instances;
+            instances.reserve(tile.plants.size());
+            for (std::size_t j = 0; j < tile.plants.size(); ++j) {
+                const auto& plant = tile.plants[j];
+                auto& asset = ecologyAssets_[plant.kind];
+                if (!asset) asset = makeEcologyCollisionAsset(PlantKind(plant.kind));
+                instances.push_back({tile.ids[j], asset, ecologyModelTransform(plant), true});
+            }
+            ecologyModelTiles_.emplace(missing[i], std::move(instances));
+        }
+        for (auto tile = ecologyModelTiles_.begin(); tile != ecologyModelTiles_.end();) {
+            if (std::binary_search(tiles.begin(), tiles.end(), tile->first)) ++tile;
+            else tile = ecologyModelTiles_.erase(tile);
+        }
+    }
+    ecologyAnchors_ = sources;
+    return changed;
+}
+
+void World::prepareModels(Batch& batch, const Layout* layout, const std::vector<Vec>& sources) {
     const auto start = Clock::now();
+    const bool ecologyChanged = updateEcologyModels(sources);
+    const auto desired = std::atomic_load(&desiredModels_);
+    if (!desired && ecologyModelTiles_.empty() && !models_) return;
+    if (models_ && models_->source() == desired && !ecologyChanged && !recoverPlan_ &&
+        ((batch.staged.empty() && batch.remove.empty()) ||
+         ((!desired || desired->empty()) && ecologyModelTiles_.empty()))) return;
     updateHasWork_.store(true, std::memory_order_relaxed);
     const auto terrainSpacing = [&](Box box) -> std::optional<double> {
         double best = std::numeric_limits<double>::infinity();
@@ -739,7 +793,10 @@ void World::prepareModels(Batch& batch, const Layout* layout) {
         }
         return std::isfinite(best) ? std::optional<double>(best) : std::nullopt;
     };
-    batch.models = std::make_unique<ModelSnapshot>(desired, terrainSpacing);
+    ModelInstances ecology;
+    for (const auto& [key, instances] : ecologyModelTiles_)
+        ecology.insert(ecology.end(), instances.begin(), instances.end());
+    batch.models = std::make_unique<ModelSnapshot>(desired, terrainSpacing, &ecology);
     batch.stats.modelPrepareMs = milliseconds(start);
 }
 
@@ -872,6 +929,7 @@ std::uint64_t World::collisionRevision(Box box) const {
     } else for (const auto& entry : chunks) if (overlaps(entry.second->box)) chunk(*entry.second);
     if (models_) for (const auto& model : models_->instances()) if (overlaps(model.bounds)) {
         add(model.instance.id);
+        if (model.instance.ecology) add(1);
         add(reinterpret_cast<std::uintptr_t>(model.instance.asset.get()));
         add(model.voxels ? std::hash<double>{}(model.voxels->spacing) : 0);
         const auto& pose = model.instance.transform;

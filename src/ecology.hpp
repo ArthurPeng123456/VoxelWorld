@@ -18,6 +18,7 @@ constexpr bool ecologyTree(PlantKind kind) {
 constexpr bool ecologyHerb(PlantKind kind) {
     return kind<=PlantKind::Carpet || (kind>=PlantKind::Silvergrass && kind<=PlantKind::Iris);
 }
+constexpr bool ecologyRock(PlantKind kind) { return kind>=PlantKind::Shale && kind<=PlantKind::Boulder; }
 constexpr Vec meadowPatchAxis{.083,-.037,.061}, meadowPatchAcross{-.041,.062,.028};
 constexpr unsigned ecologyTiers = 3;
 constexpr float ecologyFadeSeconds = 2.1f;
@@ -40,8 +41,14 @@ struct EcologyGpuInstance {
 };
 static_assert(sizeof(EcologyGpuInstance) == 64);
 
+struct EcologyObject {
+    std::uint64_t id;
+    std::uint32_t index;
+};
+
 struct EcologySnapshot {
     std::vector<EcologyGpuInstance> instances;
+    std::vector<EcologyObject> objects;
     std::array<std::uint32_t, plantKinds> counts{};
     std::size_t activeTiles{}, fadingTiles{};
 };
@@ -51,7 +58,8 @@ float ecologyVisibility(const EcologyGpuInstance& instance, float time);
 EcologyTileKey ecologyTileAt(Vec direction);
 Vec ecologyTileCenter(EcologyTileKey key);
 std::vector<EcologyGpuInstance> generateEcologyTile(const Planet& planet, std::uint64_t seed, EcologyTileKey key,
-                                                   unsigned families = 15);
+                                                   unsigned families = 15, std::vector<std::uint64_t>* ids = nullptr);
+std::vector<EcologyTileKey> ecologyCollisionTiles(const std::vector<Vec>& positions);
 
 class EcologyStream {
 public:

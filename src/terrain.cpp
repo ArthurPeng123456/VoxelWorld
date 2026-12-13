@@ -179,7 +179,7 @@ TerrainPreset parseTerrainPreset(std::string_view value) {
     throw std::invalid_argument("Choose classic, mars, volcanic or ecology for --terrain");
 }
 
-Planet::Planet(std::uint64_t seed, TerrainPreset preset) : preset_(preset) {
+Planet::Planet(std::uint64_t seed, TerrainPreset preset) : preset_(preset), seed_(seed) {
     if (preset_ != TerrainPreset::Classic) {
         buildGeology(seed);
         return;
@@ -740,12 +740,13 @@ void stitchFaces(Chunk& chunk, BoundarySampler& boundary, const Layout& layout) 
 }
 
 template<class ReadCell, class ResolveCell>
-void meshChunkFrom(Chunk& chunk, bool indexField, const Chunk* previous, ReadCell readCell, ResolveCell resolveCell) {
+void meshChunkFrom(Chunk& chunk, bool indexField, const Chunk* previous, ReadCell readCell, ResolveCell resolveCell,
+                   bool emitMesh = true) {
     // The table uses VTK's corner order and swaps the final two vertical edges.
     constexpr int corner[8] = {0, 1, 3, 2, 4, 5, 7, 6};
     static_assert(fineCells <= 32);
     chunk.interiorMesh.clear();
-    chunk.interiorMeshValid = indexField && chunk.cells > 2 && chunk.mesh.empty();
+    chunk.interiorMeshValid = emitMesh && indexField && chunk.cells > 2 && chunk.mesh.empty();
     if (indexField) chunk.rows.resize(std::size_t(chunk.cells) * chunk.cells);
     std::size_t previousSpan = 0;
     for (int z = 0; z < chunk.cells; ++z) for (int y = 0; y < chunk.cells; ++y) {
@@ -798,7 +799,7 @@ void meshChunkFrom(Chunk& chunk, bool indexField, const Chunk* previous, ReadCel
                     prior = {min(prior.lo, active.lo), max(prior.hi, active.hi)};
                 } else chunk.surfaceBounds = active;
             }
-            if (mask == 0 || mask == 255) continue;
+            if (!emitMesh || mask == 0 || mask == 255) continue;
             resolveCell(cell, x, y, z);
             if (!chunk.mesh.capacity()) chunk.mesh.reserve(std::size_t(2) * chunk.cells * chunk.cells);
             triangulateCell(cell, mask, [&](const Triangle& triangle) { chunk.mesh.push_back(triangle); });
@@ -811,6 +812,11 @@ void meshChunkFrom(Chunk& chunk, bool indexField, const Chunk* previous, ReadCel
 void meshChunk(Chunk& chunk, bool indexField, const Chunk* previous) {
     meshChunkFrom(chunk, indexField, previous, [&](int x, int y, int z) { return chunk.cell({x, y, z}); },
                   [](Cell&, int, int, int) {});
+}
+
+void indexCollisionCells(Chunk& chunk) {
+    meshChunkFrom(chunk, true, nullptr, [&](int x, int y, int z) { return chunk.cell({x, y, z}); },
+                  [](Cell&, int, int, int) {}, false);
 }
 
 namespace {

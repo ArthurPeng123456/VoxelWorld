@@ -46,6 +46,7 @@ cbuffer Camera : register(b0) {
     float4 stormCenter[3]; // camera-relative tower base and core radius
     float4 stormAxis[3]; // local up and tower rise
     float4 stormState[3]; // visibility and shape phase
+    uint4 ecologySelection; // tagged instance index for the visible outline, zero if none
 };
 cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; uint terrainTransition; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);

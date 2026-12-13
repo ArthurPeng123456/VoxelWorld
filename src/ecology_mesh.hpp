@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ecology.hpp"
+#include "voxel_models.hpp"
 
 namespace voxel {
 
@@ -29,6 +30,8 @@ struct EcologyMeshes {
     std::array<EcologyMeshRange, ecologyTiers * plantKinds> ranges;
 };
 EcologyMeshes makeEcologyMeshes();
+std::shared_ptr<const ModelAsset> makeEcologyCollisionAsset(PlantKind kind);
+ModelTransform ecologyModelTransform(const EcologyGpuInstance& instance);
 
 struct EcologyTextureLevel { unsigned edge; std::vector<std::uint8_t> pixels; };
 using EcologyTextures = std::array<std::vector<EcologyTextureLevel>, unsigned(EcologySurface::Count) - 1>;

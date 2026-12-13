@@ -145,6 +145,7 @@ struct EcoSurface {
     nointerpolation uint surface : TEXCOORD4;
     nointerpolation uint tier : TEXCOORD5;
     nointerpolation float4 leafFilter : TEXCOORD6;
+    nointerpolation uint identity : TEXCOORD7;
     float farClip : SV_ClipDistance0;
 };
 
@@ -221,6 +222,7 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     const float sheen=grass ? .93+.13*saturate(length(record.wind.xy)) : 1;
     const bool solidLeaf=grass || ((item.kind==5 || item.kind==11) && input.keys>>16==0);
     const bool rock=item.kind>=12 && item.kind<=14;
+    result.identity = rock || ecologyTree(item.kind) ? ecologyPixelTag | record.index : 0;
     const uint climate=rock?uint(item.shade):0;
     const float3 substrate=float3(climate&255u,(climate>>8)&255u,(climate>>16)&255u)/255;
     result.material=rock?float4(substrate,251.0/255):
@@ -271,7 +273,7 @@ GBuffer ecologyPS(EcoSurface input) {
         result.normal=float4(normalize(lerp(input.leafFilter.xyz,normal,.69+.31*exposed)),1+exposed);
         result.motion.w=251;
     }
-    result.primitiveRecord=0;
+    result.primitiveRecord=input.identity;
     return result;
 }
 

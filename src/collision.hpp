@@ -24,6 +24,7 @@ struct Hit {
     Vec position{}, normal{};
     bool initial{};
     std::uint64_t instance{}; // Zero identifies terrain.
+    bool ecology{}; // Model IDs for generated ecology and imported objects have separate namespaces.
 };
 
 struct BodyPose {

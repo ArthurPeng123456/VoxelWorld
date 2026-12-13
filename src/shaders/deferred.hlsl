@@ -6,6 +6,7 @@ Texture2D<float4> resolvedMaterialColor : register(t22);
 Texture2D<float4> resolvedMaterialNormal : register(t23);
 
 struct GBuffer { float4 albedo : SV_Target0; float4 normal : SV_Target1; float4 motion : SV_Target2; uint primitiveRecord : SV_Target3; };
+static const uint ecologyPixelTag = 0x80000000u;
 GBuffer surfacePS(Surface input,uint primitive:SV_PrimitiveID) {
     GBuffer result;
     result.albedo = input.material;
@@ -225,6 +226,14 @@ float3 acesToneMap(float3 radiance, float exposure) {
 }
 float4 toneMapPS(Sky input) : SV_Target {
     int2 pixel = int2(input.clip.xy);
+    [branch] if (ecologySelection.x != 0 && triangleIds.Load(int3(pixel, 0)) == ecologySelection.x) {
+        const int2 last = int2(renderParams.xy) - 1;
+        const int2 edgeOffsets[4] = {int2(-2,0), int2(2,0), int2(0,-2), int2(0,2)};
+        [unroll] for (int edge = 0; edge < 4; ++edge) {
+            const int2 p = clamp(pixel + edgeOffsets[edge], int2(0,0), last);
+            if (triangleIds.Load(int3(p, 0)) != ecologySelection.x) return float4(1, .67, .2, 1);
+        }
+    }
     float3 radiance = taaResolved.Load(int3(pixel, 0)).rgb;
     [branch] if (taaParams.x > 0.5 && taaFilter.z > 0) {
         float3 mean = 0, lower = radiance, upper = radiance;

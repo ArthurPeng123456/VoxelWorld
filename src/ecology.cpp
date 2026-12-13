@@ -149,7 +149,8 @@ Vec ecologyTileCenter(EcologyTileKey key) {
 }
 
 static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::uint64_t seed, EcologyTileKey key,
-                                                    unsigned families, double width) {
+                                                    unsigned families, double width,
+                                                    std::vector<std::uint64_t>* ids = nullptr) {
     std::vector<EcologyGpuInstance> result;
     if (planet.preset() != TerrainPreset::Ecology) return result;
     const auto root = tileHash(seed, key);
@@ -252,20 +253,39 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
             const double sink=rock?rockBurial(planet,ground,normal,kind,size,angle):family==0?.36:.085;
             const Vec anchor=ground-(rock?normal:dir)*sink;
             result.push_back(pack(anchor,up,kind,size,angle,rock?rockClimate(climate):.78+.38*rand01(hash^195)));
+            if (ids) {
+                // Cube coordinates fit in 18 signed bits at the 80 m tile width.
+                constexpr std::uint64_t mask = (1u << 18) - 1;
+                const auto tileCode = (std::uint64_t(key.face) << 36) |
+                    ((std::uint64_t(key.u) & mask) << 18) | (std::uint64_t(key.v) & mask);
+                ids->push_back(1 + ((tileCode << 15) | (std::uint64_t(family) << 12) | unsigned(y * n + x)));
+            }
         }
     }
     return result;
 }
 
 std::vector<EcologyGpuInstance> generateEcologyTile(const Planet& planet, std::uint64_t seed, EcologyTileKey key,
-                                                  unsigned families) {
-    return generateTile(planet, seed, key, families, tileSize);
+                                                  unsigned families, std::vector<std::uint64_t>* ids) {
+    return generateTile(planet, seed, key, families, tileSize, ids);
+}
+
+std::vector<EcologyTileKey> ecologyCollisionTiles(const std::vector<Vec>& positions) {
+    std::vector<Vec> directions;
+    for (const auto p : positions)
+        if (length(p) > planetRadius / 2) directions.push_back(unit(p));
+    const double radius = std::clamp(236.0 * std::sqrt(3.0 / std::max<std::size_t>(1, directions.size())), 76.0, 290.0);
+    std::vector<EcologyTileKey> tiles;
+    for (const auto& tile : desiredTiles(directions, radius)) tiles.push_back(tile.key);
+    std::sort(tiles.begin(), tiles.end());
+    return tiles;
 }
 
 struct EcologyStream::State {
     using Layer = std::pair<EcologyTileKey, unsigned>;
     struct Tile {
         std::vector<EcologyGpuInstance> instances;
+        std::vector<std::uint64_t> ids;
         float transition{}, from{}, to{1};
     };
     std::map<Layer, Tile> tiles;
@@ -336,7 +356,8 @@ struct EcologyStream::State {
                 tbb::parallel_for(std::size_t(0), missing.size(), [&](std::size_t i) {
                     const auto [tile, family] = missing[i];
                     generated[i].instances = generateTile(planet, seed, tile, 1u << family,
-                                                          family == carpetFamily ? carpetTileSize : tileSize);
+                        family == carpetFamily ? carpetTileSize : tileSize,
+                        family == 0 || family == 3 ? &generated[i].ids : nullptr);
                 });
             });
         }
@@ -368,12 +389,17 @@ struct EcologyStream::State {
             total += result->counts[i];
         }
         result->instances.resize(total);
-        for (const auto& [key, tile] : tiles) for (auto item : tile.instances) {
+        for (const auto& [key, tile] : tiles) for (std::size_t i = 0; i < tile.instances.size(); ++i) {
+            auto item = tile.instances[i];
             item.transition = tile.transition;
             item.from = tile.from;
             item.to = tile.to;
-            result->instances[offsets[item.kind]++] = item;
+            const auto index = offsets[item.kind]++;
+            if (!tile.ids.empty()) result->objects.push_back({tile.ids[i], std::uint32_t(index)});
+            result->instances[index] = item;
         }
+        std::sort(result->objects.begin(), result->objects.end(),
+                  [](EcologyObject a, EcologyObject b) { return a.index < b.index; });
         return result;
     }
 };

@@ -28,6 +28,8 @@ struct Builder {
     EcologyMeshes& mesh;
     unsigned pivot{};
     EcologySurface surface{EcologySurface::Flat};
+    std::vector<ModelTube>* collisionTubes{};
+    bool closeStoneBases{};
 
     unsigned joint(Vec center, double strength, unsigned parent, double phase, double flutter) {
         if (mesh.pivots.size() >= 65536) throw std::runtime_error("Ecology pivot budget exceeded");
@@ -37,6 +39,7 @@ struct Builder {
     }
 
     void vertex(Vec p, Vec n, Vec rgb, UV uv) {
+        if (collisionTubes) return;
         const auto color = unsigned(byte(rgb.x)) | (unsigned(byte(rgb.y)) << 8) | (unsigned(byte(rgb.z)) << 16) | (254u << 24);
         mesh.vertices.push_back({{float(p.x),float(p.y),float(p.z)},{float(n.x),float(n.y),float(n.z)},
                                  {uv.u,uv.v},color,(unsigned(surface) << 16) | pivot});
@@ -53,6 +56,10 @@ struct Builder {
     }
 
     void tube(Vec a, Vec b, double radius, double end, Vec tint, int sides) {
+        if (collisionTubes) {
+            collisionTubes->push_back({a, b, radius, end});
+            return;
+        }
         const Vec axis = unit(b-a);
         const Vec u = unit(cross(std::abs(axis.z)<.9 ? Vec{0,0,1} : Vec{0,1,0}, axis));
         const Vec v = cross(axis,u);
@@ -431,6 +438,7 @@ struct Builder {
                     emit(ring(r,j+1),ring(r+1,j+1),ring(r+1,j));
                 }
                 emit(ring(2,j),ring(2,j+1),center+Vec{.11*size,-.07*size,height*.94});
+                if (closeStoneBases) emit(ring(0,j+1),ring(0,j),center-Vec{0,0,.11*height});
             }
         }
     }
@@ -531,6 +539,41 @@ EcologyMeshes makeEcologyMeshes() {
         range.count=std::uint32_t(output.vertices.size())-range.first;
     }
     return output;
+}
+
+std::shared_ptr<const ModelAsset> makeEcologyCollisionAsset(PlantKind kind) {
+    EcologyMeshes mesh{};
+    mesh.pivots.emplace_back();
+    Builder builder{mesh};
+    if (ecologyTree(kind)) {
+        std::vector<ModelTube> tubes;
+        builder.collisionTubes = &tubes;
+        builder.tree(kind, 0);
+        return ModelAsset::fromCollisionGeometry(std::move(tubes), {}, .0625, .25);
+    }
+    if (!ecologyRock(kind)) throw std::invalid_argument("Ecology species has no solid collider");
+    builder.closeStoneBases = true;
+    builder.rock(kind, 0);
+    std::vector<Triangle> triangles;
+    for (std::size_t i = 0; i < mesh.vertices.size(); i += 3) {
+        Triangle tri{};
+        for (unsigned corner = 0; corner < 3; ++corner) {
+            const auto& p = mesh.vertices[i + corner].position;
+            tri.vertices[corner] = {p[0], p[1], p[2]};
+        }
+        triangles.push_back(tri);
+    }
+    return ModelAsset::fromCollisionGeometry({}, std::move(triangles), .03125, .125);
+}
+
+ModelTransform ecologyModelTransform(const EcologyGpuInstance& instance) {
+    const Vec position{double(instance.hi[0]) + instance.lo[0], double(instance.hi[1]) + instance.lo[1],
+                       double(instance.hi[2]) + instance.lo[2]};
+    const Vec up = unit({instance.up[0], instance.up[1], instance.up[2]});
+    const Vec tangent = unit(cross(std::abs(up.z) < .9 ? Vec{0,0,1} : Vec{0,1,0}, up));
+    const Vec across = cross(up, tangent);
+    const double sine = std::sin(instance.yaw), cosine = std::cos(instance.yaw);
+    return {position, {tangent * cosine + across * sine, across * cosine - tangent * sine, up}, instance.scale};
 }
 
 EcologyTextures makeEcologyTextures() {

@@ -1,5 +1,6 @@
 #include "dx12_renderer.hpp"
 #include "cloud_noise.hpp"
+#include "ecology_mesh.hpp"
 #include "terrain_material_data.hpp"
 #include "lod_range_dialog.hpp"
 #include "render_settings_dialog.hpp"
@@ -79,6 +80,7 @@ struct Options {
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool invokerLod0Captures{};
     bool ecologyCaptures{}, meadowCaptures{}, alpineCaptures{}, alpineFlightCaptures{}, ecologyObjects{true};
+    bool ecologyPickCaptures{};
     int clipmapCaptureCount{};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
@@ -231,6 +233,7 @@ Options readOptions() {
             result.captures = next();
             result.ecologyCaptures = true;
         }
+        else if (option == L"--capture-ecology-pick") { result.captures = next(); result.ecologyPickCaptures = true; }
         else if (option == L"--capture-meadow") {
             result.captures = next();
             result.meadowCaptures = true;
@@ -529,6 +532,7 @@ public:
         if (opts_.alpineFlightCaptures) return captureAlpineFlight();
         if (opts_.alpineCaptures) return captureAlpine();
         if (opts_.meadowCaptures) return captureMeadow();
+        if (opts_.ecologyPickCaptures) return captureEcologyPick();
         if (opts_.ecologyCaptures) return captureEcology();
         if(opts_.cloudGrazingCaptures)return captureCloudGrazing();
         if(opts_.surfaceCaptures)return captureSurfaces();
@@ -807,6 +811,8 @@ private:
 
     void rebuild() {
         cameraTerrain_={};++cameraTerrainRevision_;
+        if (selectedEcology_) modelStatus_.clear();
+        selectedEcology_ = 0;
         ecology_.reset();
         renderer_->setEcology(nullptr);
         if (opts_.terrain == TerrainPreset::Ecology && opts_.ecologyObjects)
@@ -838,7 +844,7 @@ private:
         world_ = std::make_unique<World>(planet_, methods[method_], opts_.morton, opts_.voxelDensity,
             [this](const Chunks& live, const Chunks& staged, const std::vector<Key>& removed) {
                 prepareTerrainPages(live, staged, removed);
-            }, opts_.dagEncoding, opts_.sdfThreads);
+            }, opts_.dagEncoding, opts_.sdfThreads, opts_.ecologyObjects);
         world_->setClipmapEnabled(opts_.clipmap);
         world_->setLod0Cells(lod0Cells_);
         world_->setProgressiveStreaming(true);
@@ -1044,6 +1050,15 @@ private:
                 cameraSurface = view.eye;
             if (const auto next = ecology_->update(invokerLodSources_, cameraSurface))
                 renderer_->setEcology(next.get());
+            if (selectedEcology_) if (const auto* snapshot = ecology_->snapshot()) {
+                const auto object = std::find_if(snapshot->objects.begin(), snapshot->objects.end(),
+                    [&](EcologyObject o) { return o.id == selectedEcology_; });
+                if (object != snapshot->objects.end()) scene.selectedEcologyIndex = object->index;
+                else {
+                    selectedEcology_ = 0;
+                    modelStatus_.clear();
+                }
+            }
         }
         // World workers only read terrainPages_/chunks. Residency changes the
         // renderer and this separate set, so camera teleport works even while
@@ -1062,7 +1077,7 @@ private:
                 residentTerrainPages_.erase(key);
             }
         }
-        if (world_->models() || !modelRenderPages_.empty()) refreshModelRenderPages(view);
+        if (!modelInstances_.empty() || !modelRenderPages_.empty()) refreshModelRenderPages(view);
         if (navPreview_.empty()) {
             renderer_->draw(scene, objects, capture, inspectPipeline);
             return;
@@ -1084,6 +1099,7 @@ private:
         };
         std::set<InstanceId> resident;
         if (const auto* models = world_->models()) for (const auto& model : models->instances()) {
+            if (model.instance.ecology) break; // Imported models precede the procedural entries.
             if (!model.voxels) continue;
             const auto delta = model.bounds.center() - view.eye;
             const double radius = length(model.bounds.hi - model.bounds.lo) / 2;
@@ -1714,6 +1730,74 @@ private:
                     drawTerrain(windView, {}, opts_.captures / "forest-distance-off.bmp");
                 }
             }
+        }
+        return 0;
+    }
+
+    int captureEcologyPick() {
+        if (!ecology_) throw std::invalid_argument("Ecology picking capture requires --terrain ecology");
+        std::filesystem::create_directories(opts_.captures);
+        std::ofstream report(opts_.captures / "ecology-pick.csv");
+        report << "kind,instance_id,raycast_id,visible_id,selected_id,after_escape_id\n";
+        for (const auto biome : {Biome::Forest, Biome::Gobi}) {
+            const bool tree = biome == Biome::Forest;
+            const auto site = planet_.surface(planet_.ecologySite(biome));
+            std::uint64_t id{};
+            ModelTransform pose{};
+            double closest = std::numeric_limits<double>::infinity();
+            for (const auto key : ecologyCollisionTiles({site})) {
+                std::vector<std::uint64_t> ids;
+                const auto plants = generateEcologyTile(planet_, opts_.seed, key, tree ? 1u : 8u, &ids);
+                for (std::size_t i = 0; i < plants.size(); ++i) {
+                    if (!tree && plants[i].kind != unsigned(PlantKind::Boulder)) continue;
+                    const auto candidate = ecologyModelTransform(plants[i]);
+                    const double distance = length(candidate.position - site);
+                    if (distance >= closest) continue;
+                    closest = distance;
+                    id = ids[i];
+                    pose = candidate;
+                }
+            }
+            if (!id) throw std::runtime_error("Picking capture found no suitable ecology object");
+            const auto up = pose.axes[2];
+            const auto target = pose.point({0,0,tree ? 1.8 : .38});
+            auto shot = camera();
+            shot.eye = target - pose.axes[0] * (tree ? 7 : 4) + up * (tree ? .7 : 2.4);
+            shot.eye = shot.eye + up * std::max(0.0, .6 - double(planet_.sdf(shot.eye)));
+            shot.forward = unit(target - shot.eye);
+            shot.right = unit(cross(shot.forward, up));
+            shot.up = cross(shot.right, shot.forward);
+            shot.nearPlane = .15;
+            shot.settings.taaEnabled = false;
+            shot.foliageTime = 0.0f;
+            moveEcologyView(shot, planet_.surface(unit(pose.position)));
+            updateTerrain(true);
+            const auto hit = world_->physics.ray(shot.eye, target);
+            if (hit.state != Hit::State::Contact || !hit.ecology || hit.instance != id)
+                throw std::runtime_error("Global RayCast did not hit the target ecology object");
+            const auto begins = Clock::now();
+            do {
+                drawTerrain(shot, {});
+                if (milliseconds(begins) > 20000) throw std::runtime_error("Ecology picking capture streaming timed out");
+            } while (milliseconds(begins) < 2600 || !ecology_->snapshot());
+            RECT client{};
+            GetClientRect(viewport_, &client);
+            const int x = client.right / 2, y = client.bottom / 2;
+            const auto index = renderer_->pickEcology(x, y);
+            const auto& visible = ecology_->snapshot()->objects;
+            const auto object = std::find_if(visible.begin(), visible.end(), [&](EcologyObject o) { return index && o.index == *index; });
+            if (object == visible.end() || object->id != id)
+                throw std::runtime_error("Cursor and global RayCast picked different ecology objects");
+            const auto visibleId = object->id;
+            const auto mouse = MAKELPARAM(x, y);
+            SendMessageW(viewport_, WM_LBUTTONDOWN, MK_LBUTTON, mouse);
+            SendMessageW(viewport_, WM_LBUTTONUP, 0, mouse);
+            if (selectedEcology_ != id) throw std::runtime_error("Free mode left click did not select the ecology object");
+            const std::string kind = tree ? "tree" : "stone";
+            drawTerrain(shot, {}, opts_.captures / (kind + "-selected.bmp"), true);
+            if (!key(VK_ESCAPE, true) || selectedEcology_) throw std::runtime_error("Escape did not clear ecology selection");
+            drawTerrain(shot, {}, opts_.captures / (kind + "-cleared.bmp"), true);
+            report << kind << ',' << id << ',' << hit.instance << ',' << visibleId << ',' << id << ',' << selectedEcology_ << '\n';
         }
         return 0;
     }
@@ -3385,6 +3469,25 @@ private:
         navPreview_.clear();
     }
 
+    void pickEcologyAt(POINT point) {
+        if (!ecology_ || !ecology_->snapshot()) return;
+        const auto& snapshot = *ecology_->snapshot();
+        const auto index = renderer_->pickEcology(point.x, point.y);
+        selectedModel_ = selectedEcology_ = 0;
+        modelStatus_.clear();
+        if (index) {
+            const auto it = std::lower_bound(snapshot.objects.begin(), snapshot.objects.end(), *index,
+                [](EcologyObject object, std::uint32_t value) { return object.index < value; });
+            if (it != snapshot.objects.end() && it->index == *index) {
+                selectedEcology_ = it->id;
+                const auto kind = PlantKind(snapshot.instances[*index].kind);
+                modelStatus_ = (ecologyTree(kind) ? L"Selected tree " : L"Selected stone ") +
+                    std::to_wstring(selectedEcology_);
+            }
+        }
+        updateFooter();
+    }
+
     void navigationPick(Hit hit) {
         if (hit.state != Hit::State::Contact) {
             modelStatus_ = L"Aim the camera at a walkable surface";
@@ -3448,8 +3551,10 @@ private:
                     const auto hit = world_->physics.ray(view.eye, aim);
                     if (command == VK_F11) navigationPick(hit);
                     else {
-                        selectedModel_ = hit.state == Hit::State::Contact ? hit.instance : 0;
-                        modelStatus_ = selectedModel_ ? L"Selected instance " + std::to_wstring(selectedModel_) : L"No model under screen center";
+                        const auto id = hit.state == Hit::State::Contact ? hit.instance : 0;
+                        selectedModel_ = hit.ecology ? 0 : id;
+                        selectedEcology_ = hit.ecology ? id : 0;
+                        modelStatus_ = id ? L"Selected instance " + std::to_wstring(id) : L"No model under screen center";
                     }
                 } else {
                     const auto selected = std::find_if(modelInstances_.begin(), modelInstances_.end(),
@@ -3480,6 +3585,7 @@ private:
                                 if (create) { modelInstances_.push_back(instance); ++nextModelId_; }
                                 else *selected = instance;
                                 selectedModel_ = instance.id;
+                                selectedEcology_ = 0;
                                 modelStatus_ = L"Placed instance " + std::to_wstring(instance.id);
                                 publishModelEdits();
                             }
@@ -3532,7 +3638,12 @@ private:
         }
         if (code == VK_ESCAPE) {
             if (first) {
-                if (controlling_) action(View);
+                if (selectedModel_ || selectedEcology_) {
+                    selectedModel_ = selectedEcology_ = 0;
+                    modelStatus_.clear();
+                    updateFooter();
+                } else if (controlling_) action(View);
+                else if (freeView_) return true;
                 else PostMessageW(window_, WM_CLOSE, 0, 0);
             }
             return true;
@@ -3828,16 +3939,19 @@ private:
             overview << (gpuMemory.shared ? L" | GPU shared " : L" | GPU local ")
                      << gpuMemory.usage / mib << L" / " << gpuMemory.budget / mib << L" MiB";
         else overview << L" | GPU memory N/A";
-        if (!modelInstances_.empty() || !modelStatus_.empty()) {
-            const auto* models = world_->models();
+        const auto* models = world_->models();
+        if (!modelInstances_.empty()) {
             const auto resident = models ? std::count_if(models->instances().begin(), models->instances().end(),
-                [](const auto& model) { return model.voxels != nullptr; }) : 0;
+                [](const auto& model) { return !model.instance.ecology && model.voxels; }) : 0;
             overview << L"\r\nModels " << resident << L"/" << modelInstances_.size()
-                     << L" resident | Model LOD data " << (models ? models->voxelBytes() / mib : 0) << L" MiB";
+                     << L" resident | Model LOD data " << (models ? (models->voxelBytes() - models->ecologyVoxelBytes()) / mib : 0) << L" MiB";
             if (world_->modelsPending()) overview << L" | Pending";
-            if (!modelStatus_.empty()) overview << L" | " << modelStatus_;
         }
+        if (!modelStatus_.empty()) overview << L"\r\n" << modelStatus_;
         if (opts_.terrain == TerrainPreset::Ecology) {
+            if (models && models->residentEcology())
+                overview << L"\r\nTree and rock colliders " << models->residentEcology()
+                         << L" | Shared voxel data " << models->ecologyVoxelBytes() / mib << L" MiB";
             const Vec site = unit(camera().eye);
             const double height = planet_.elevation(site);
             const auto weather = planet_.climate(site, height);
@@ -3882,6 +3996,8 @@ private:
                    << L"\r\nTerrain est. MiB: Collision " << memory.physics / mib << L" (Mesh AABB " << memory.meshAabb / mib
                    << L") | Metadata " << memory.metadata / mib
                    << L"\r\nGPU allocations MiB: Material detail " << gpu.materialBytes / mib << L" | Atlas " << gpu.atlasBytes / mib;
+        if (models && models->residentEcology())
+            memoryInfo << L"\r\nTree and rock shared voxel data " << models->ecologyVoxelBytes() / mib << L" MiB";
         footerPages_[FooterMemory] = memoryInfo.str();
 
         std::wostringstream rendering;
@@ -3907,7 +4023,8 @@ private:
         footerPages_[FooterRendering] = rendering.str();
 
         std::wostringstream controls;
-        if (freeView_) controls << L"WASD: move | Q/E: down/up | Shift: x5 | Wheel: speed\r\nDrag: look | C: free camera | F4: terrain guard " << (opts_.render.freeCameraGroundGuard?L"On":L"Off");
+        if (freeView_) controls << L"WASD: move | Q/E: down/up | Shift: x5 | Wheel: speed\r\nDrag: look | C: free camera | F4: terrain guard " << (opts_.render.freeCameraGroundGuard?L"On":L"Off")
+                                << L"\r\nLeft click: select tree or stone | Esc: clear selection";
         else if (controlling_)
             controls << (manualControl_ ? L"Manual: " : L"Cruise follow; WASD takes control: ")
                      << std::setprecision(5) << opts_.invoker.controlSpeed << L" m/s | Numpad +/-: speed | Shift: x3\r\n"
@@ -4115,11 +4232,16 @@ private:
                 SetCapture(window);
                 SetFocus(window);
                 app->dragging_ = true;
+                app->clickEcology_ = message == WM_LBUTTONDOWN && app->freeView_ && app->ecology_;
                 app->mouse_ = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 return 0;
             case WM_MOUSEMOVE:
                 if (app->dragging_) {
                     const POINT next{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                    if (app->clickEcology_) {
+                        if (std::abs(next.x - app->mouse_.x) <= 3 && std::abs(next.y - app->mouse_.y) <= 3) return 0;
+                        app->clickEcology_ = false;
+                    }
                     const double dx = (next.x - app->mouse_.x) * 0.006, dy = (next.y - app->mouse_.y) * 0.006;
                     if (app->freeView_) {
                         app->flight_.look(dx, -dy);
@@ -4133,9 +4255,20 @@ private:
                     app->mouse_ = next;
                 }
                 return 0;
-            case WM_LBUTTONUP:
+            case WM_LBUTTONUP: {
+                const bool click = app->clickEcology_ && GetCapture() == window;
+                if (GetCapture() == window) ReleaseCapture();
+                if (click) {
+                    try {
+                        app->pickEcologyAt({GET_X_LPARAM(l), GET_Y_LPARAM(l)});
+                    } catch (const std::exception& error) {
+                        MessageBoxA(app->window_, error.what(), "VoxelWorld selection", MB_OK | MB_ICONERROR);
+                    }
+                }
+                return 0;
+            }
             case WM_RBUTTONUP: if (GetCapture() == window) ReleaseCapture(); return 0;
-            case WM_CAPTURECHANGED: app->dragging_ = false; return 0;
+            case WM_CAPTURECHANGED: app->dragging_ = app->clickEcology_ = false; return 0;
             case WM_MOUSEWHEEL: {
                 const double factor = std::pow(0.84, double(GET_WHEEL_DELTA_WPARAM(w)) / WHEEL_DELTA);
                 if (app->freeView_) app->flightSpeed_ = std::clamp(app->flightSpeed_ / factor, 1.0, 10000000.0);
@@ -4194,7 +4327,7 @@ private:
     std::wstring status_, processMemory_, terrainMemory_, lodLegend_;
     std::wstring cameraTitle_;
     std::array<std::wstring, 5> cameraValues_;
-    bool closed_{}, dragging_{}, surface_{}, lodTint_{}, showRanges_{}, wireframe_{}, paused_{};
+    bool closed_{}, dragging_{}, clickEcology_{}, surface_{}, lodTint_{}, showRanges_{}, wireframe_{}, paused_{};
     bool freeView_{}, controlling_{}, manualControl_{};
     FreeCamera flight_;
     double flightSpeed_{200};
@@ -4204,7 +4337,7 @@ private:
     int lastSdfWorkerPeak_{};
     ModelInstances modelInstances_;
     std::shared_ptr<const ModelAsset> modelAsset_;
-    InstanceId nextModelId_{1}, selectedModel_{};
+    InstanceId nextModelId_{1}, selectedModel_{}, selectedEcology_{};
     std::wstring modelStatus_;
     std::optional<Vec> navStart_;
     std::vector<Vec> navPreview_;

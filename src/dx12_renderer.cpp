@@ -37,6 +37,7 @@ constexpr double terrainTransitionMs=420;
 // Match stormLightGrid and numthreads in cloud_storm.hlsli.
 constexpr UINT stormLightWidth=48, stormLightHeight=32, stormLightDepth=32, stormLightSlots=3;
 constexpr UINT stormOpticalSrv=33, stormOpticalUav=41;
+constexpr UINT ecologyPixelTag = 0x80000000u; // Matches the ecology tag in deferred.hlsl.
 static_assert(unsigned(PlantKind::Broadleaf)==9 && unsigned(PlantKind::Silvergrass)==15 &&
               unsigned(PlantKind::Maple)==20 && plantKinds==22, "Plant groups match ecology.hlsl");
 struct FrameConstants {
@@ -58,8 +59,9 @@ struct FrameConstants {
     float alpineRows[3][4]{}, alpineFog[4]{};
     float alpineProfile[4]{};
     float stormCenter[3][4]{}, stormAxis[3][4]{}, stormState[3][4]{};
+    UINT ecologySelection[4]{};
 };
-static_assert(sizeof(FrameConstants) == 324 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 328 * sizeof(float));
 
 struct EcologyDrawCommand {
     UINT visibleBase, tier;
@@ -784,6 +786,7 @@ struct Dx12Renderer::Impl {
 
     void uploadEcology(const EcologySnapshot* snapshot) {
         completeFrame();
+        ecologyPickReady = false;
         if (!snapshot || snapshot->instances.empty()) {
             ecologyCount = 0;
             ecologyUploadPending = false;
@@ -971,6 +974,39 @@ struct Dx12Renderer::Impl {
         list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
         transition(*list.Get(), source, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
         return result;
+    }
+
+    std::optional<UINT> pickEcology(int x, int y) {
+        if (!ecologyPickReady || x < 0 || y < 0 || UINT(x) >= width || UINT(y) >= height) return {};
+        completeFrame();
+        if (!ecologyPickReadback)
+            ecologyBuffer(ecologyPickReadback, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+                          D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        require(allocator->Reset(), "Reset ecology pick allocator");
+        require(list->Reset(allocator.Get(), nullptr), "Reset ecology pick command list");
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = triangleIds.Get();
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.pResource = ecologyPickReadback.Get();
+        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        to.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_UINT, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+        const D3D12_BOX pixel{UINT(x), UINT(y), 0, UINT(x + 1), UINT(y + 1), 1};
+        transition(*list.Get(), triangleIds.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, &pixel);
+        transition(*list.Get(), triangleIds.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        require(list->Close(), "Close ecology pick command list");
+        checkValidation();
+        ID3D12CommandList* commands[]{list.Get()};
+        queue->ExecuteCommandLists(1, commands);
+        submitted = true;
+        wait();
+        const D3D12_RANGE read{0, sizeof(UINT)}, noWrites{0, 0};
+        void* data{};
+        require(ecologyPickReadback->Map(0, &read, &data), "Read ecology instance under cursor");
+        const auto value = *static_cast<const UINT*>(data);
+        ecologyPickReadback->Unmap(0, &noWrites);
+        if ((value & ecologyPixelTag) == 0 || (value & ~ecologyPixelTag) >= ecologyCount) return {};
+        return value & ~ecologyPixelTag;
     }
 
     template<class Operation> void readRows(const Readback& source, Operation operation) {
@@ -1238,6 +1274,8 @@ struct Dx12Renderer::Impl {
         upload(objects, vertices);
         prepareSurfaceEdits(camera);
         FrameConstants frame{};
+        if (camera.selectedEcologyIndex && *camera.selectedEcologyIndex < ecologyCount)
+            frame.ecologySelection[0] = ecologyPixelTag | *camera.selectedEcologyIndex;
         const bool drawPlants = camera.terrain == TerrainPreset::Ecology && ecologyCount != 0;
         if (camera.terrain == TerrainPreset::Ecology) {
             frame.ecology[0] = ecologyTime();
@@ -1657,6 +1695,7 @@ struct Dx12Renderer::Impl {
                                     settings.materialAtlas != MaterialAtlas::Off,
                                     cloudTimestamps && settings.cloudsEnabled, cloudAccumulation,stormCacheUpdates};
         require(presented, "Present frame");
+        ecologyPickReady = drawPlants;
         if (!pipelineFrames || !capture.empty() || inspectPipeline) completeFrame();
         previousCamera = camera; previousJitter = jitterNdc; previousProjection = {xScale, yScale};
         lastEcologyTime = frame.wind[0];
@@ -1742,6 +1781,8 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12PipelineState> ecologyCull, ecologyDraw, ecologyShadow;
     ComPtr<ID3D12CommandSignature> ecologySignature;
     ComPtr<ID3D12Resource> ecologyInput, ecologyStaging, ecologyVisible, ecologyArgs, ecologyTemplate;
+    ComPtr<ID3D12Resource> ecologyPickReadback;
+    bool ecologyPickReady{};
     ComPtr<ID3D12Resource> ecologyAlbedo, ecologyPivots;
     std::array<ComPtr<ID3D12Resource>,3> ecologyFieldBuffers;
     std::vector<EcologyGpuInstance> ecologyCasters;
@@ -1782,6 +1823,7 @@ struct Dx12Renderer::Impl {
 Dx12Renderer::Dx12Renderer(HWND target, bool forceWarp, bool debug) : impl_(std::make_unique<Impl>(target, forceWarp, debug)) {}
 Dx12Renderer::~Dx12Renderer() = default;
 void Dx12Renderer::setEcology(const EcologySnapshot* ecology) { impl_->uploadEcology(ecology); }
+std::optional<std::uint32_t> Dx12Renderer::pickEcology(int x, int y) { return impl_->pickEcology(x, y); }
 EcologyDrawStats Dx12Renderer::ecologyDrawStats() const { return impl_->ecologyReadStats; }
 void Dx12Renderer::setTerrain(const std::vector<Vertex>& terrain) {
     clearTerrain();

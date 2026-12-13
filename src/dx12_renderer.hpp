@@ -27,6 +27,7 @@ struct Camera {
     Vec sunDirection{0.45, 0.25, 0.86};
     std::optional<float> foliageTime;
     std::optional<AlpineAtmosphereRegion> alpineRegion;
+    std::optional<std::uint32_t> selectedEcologyIndex;
 };
 
 struct EcologyDrawStats {
@@ -84,6 +85,7 @@ public:
     void setResidentTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices);
     void setResidentModel(std::uint64_t instance, Box bounds, const std::vector<GpuVertex>& vertices);
     void setEcology(const EcologySnapshot* ecology);
+    std::optional<std::uint32_t> pickEcology(int x, int y);
     EcologyDrawStats ecologyDrawStats() const;
     bool terrainUploadsReady() const;
     void publishTerrainPages(const std::vector<Key>& removals, bool smooth);

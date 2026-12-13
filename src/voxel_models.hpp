@@ -16,10 +16,17 @@ struct ModelVoxelLod {
     std::size_t bytes() const;
 };
 
+struct ModelTube {
+    Vec from, to;
+    double radius, endRadius;
+};
+
 class ModelAsset {
 public:
     static std::shared_ptr<ModelAsset> loadObj(const std::filesystem::path& file, double finestSpacing,
                                                double coarsestSpacing);
+    static std::shared_ptr<ModelAsset> fromCollisionGeometry(std::vector<ModelTube> tubes,
+        std::vector<Triangle> closedTriangles, double finestSpacing, double coarsestSpacing);
     ~ModelAsset();
 
     const Box& bounds() const;
@@ -51,6 +58,7 @@ struct ModelInstance {
     InstanceId id{};
     std::shared_ptr<const ModelAsset> asset;
     ModelTransform transform;
+    bool ecology{};
 };
 
 using ModelInstances = std::vector<ModelInstance>;
@@ -64,19 +72,23 @@ struct PublishedModel {
 class ModelSnapshot {
 public:
     using TerrainSpacing = std::function<std::optional<double>(Box)>;
-    ModelSnapshot(std::shared_ptr<const ModelInstances> source, const TerrainSpacing& terrainSpacing);
+    ModelSnapshot(std::shared_ptr<const ModelInstances> source, const TerrainSpacing& terrainSpacing,
+                  const ModelInstances* ecology = nullptr);
     ~ModelSnapshot();
 
     const std::vector<PublishedModel>& instances() const { return instances_; }
     const std::shared_ptr<const ModelInstances>& source() const { return source_; }
     Hit cast(const Shape* shape, Vec from, Vec to, Hit terrain) const;
-    std::size_t voxelBytes() const;
+    std::size_t voxelBytes() const { return voxelBytes_; }
+    std::size_t ecologyVoxelBytes() const { return ecologyVoxelBytes_; }
+    std::size_t residentEcology() const { return residentEcology_; }
 
 private:
     struct Index;
     std::shared_ptr<const ModelInstances> source_;
     std::vector<PublishedModel> instances_;
     std::unique_ptr<Index> index_;
+    std::size_t voxelBytes_{}, ecologyVoxelBytes_{}, residentEcology_{};
 };
 
 ModelInstances loadModelScene(const std::filesystem::path& file);

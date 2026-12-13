@@ -110,15 +110,33 @@ std::string pathText(const std::filesystem::path& path) { return path.u8string()
 } // namespace
 
 struct ModelAsset::Data {
+    struct Tube { Vec from, edge; double inverseLengthSq, radius, endRadius; };
     std::filesystem::path source;
     Box box;
     double finest{}, coarsest{};
+    bool collisionOnly{};
     std::vector<Triangle> triangles;
+    std::vector<Tube> tubes;
     std::unique_ptr<BoundsTree> tree;
     mutable std::mutex mutex;
     mutable std::map<double, std::weak_ptr<const ModelVoxelLod>> lods;
 
     float sdf(Vec p, std::vector<double>& crossings) const {
+        if (!tubes.empty()) {
+            double closest = 2 * coarsest;
+            tree->query([&](Box b) {
+                const auto limit = std::max(0.0, closest);
+                return squared(b.clamp(p) - p) <= limit * limit;
+            }, [&](auto i) {
+                const auto& tube = tubes[i];
+                const Vec relative = p - tube.from;
+                const double t = std::clamp(dot(relative, tube.edge) * tube.inverseLengthSq, 0.0, 1.0);
+                const double distance = length(relative - tube.edge * t) -
+                    (tube.radius + (tube.endRadius - tube.radius) * t);
+                closest = std::min(closest, distance);
+            });
+            return float(closest);
+        }
         double closest = std::numeric_limits<double>::infinity();
         tree->query([&](Box b) { return squared(b.clamp(p) - p) <= closest; },
                     [&](auto i) { closest = std::min(closest, triangleDistanceSquared(p, triangles[i])); });
@@ -134,11 +152,18 @@ struct ModelAsset::Data {
             return clip(b.expanded(splat(1e-10)), p, ray, a, end);
         }, [&](auto i) {
             const auto hit = triangleRay(triangles[i], p, p + ray);
-            if (hit.state == Hit::State::Contact && hit.fraction > 0) crossings.push_back(hit.fraction);
+            if (hit.state == Hit::State::Contact && hit.fraction > 0)
+                crossings.push_back(collisionOnly && dot(hit.normal, ray) < 0 ? -hit.fraction : hit.fraction);
         });
         std::sort(crossings.begin(), crossings.end());
         const auto last = std::unique(crossings.begin(), crossings.end(),
             [&](double a, double b) { return std::abs(a - b) * ray.x < 1e-9; });
+        if (collisionOnly) {
+            // Oriented closed stone shells compose as a union, including when
+            // two stones in a gravel cluster intersect.
+            const auto entering = std::count_if(crossings.begin(), last, [](double t) { return t < 0; });
+            return last - crossings.begin() > 2 * entering ? -distance : distance;
+        }
         return (last - crossings.begin()) % 2 ? -distance : distance;
     }
 };
@@ -150,6 +175,29 @@ const Box& ModelAsset::bounds() const { return data_->box; }
 const std::filesystem::path& ModelAsset::source() const { return data_->source; }
 double ModelAsset::finestSpacing() const { return data_->finest; }
 double ModelAsset::coarsestSpacing() const { return data_->coarsest; }
+
+std::shared_ptr<ModelAsset> ModelAsset::fromCollisionGeometry(std::vector<ModelTube> tubes,
+    std::vector<Triangle> closedTriangles, double finestSpacing, double coarsestSpacing) {
+    if (tubes.empty() == closedTriangles.empty() || !(finestSpacing >= .001 && coarsestSpacing >= finestSpacing))
+        throw std::invalid_argument("Invalid procedural collision geometry");
+    auto data = std::make_unique<Data>();
+    data->finest = finestSpacing;
+    data->coarsest = coarsestSpacing;
+    data->collisionOnly = true;
+    data->triangles = std::move(closedTriangles);
+    std::vector<Box> boxes;
+    for (const auto& triangle : data->triangles) boxes.push_back(triangleBounds(triangle));
+    for (const auto& tube : tubes) {
+        const Vec edge = tube.to - tube.from;
+        data->tubes.push_back({tube.from, edge, 1 / squared(edge), tube.radius, tube.endRadius});
+        boxes.push_back(Box{min(tube.from, tube.to), max(tube.from, tube.to)}.expanded(
+            splat(std::max(tube.radius, tube.endRadius))));
+    }
+    data->tree = std::make_unique<BoundsTree>(boxes);
+    data->box = data->tree->nodes.front().box;
+    brickCounts(data->box, finestSpacing);
+    return std::shared_ptr<ModelAsset>(new ModelAsset(std::move(data)));
+}
 
 std::shared_ptr<ModelAsset> ModelAsset::loadObj(const std::filesystem::path& file, double finestSpacing,
                                                 double coarsestSpacing) {
@@ -240,6 +288,13 @@ std::shared_ptr<const ModelVoxelLod> ModelAsset::voxelLod(double localSpacing) c
         brick.box.lo = origin + Vec{double(x), double(y), double(z)} * (fineCells * spacing);
         brick.box.hi = brick.box.lo + splat(fineCells * spacing);
         if (!overlaps(brick.box, data_->box.expanded(splat(spacing)))) continue;
+        if (!data_->tubes.empty()) {
+            bool occupied = false;
+            data_->tree->query([&](Box box) {
+                return !occupied && overlaps(box, brick.box.expanded(splat(spacing)));
+            }, [&](auto) { occupied = true; });
+            if (!occupied) continue;
+        }
         std::size_t i = 0;
         for (int sz = 0; sz < count; ++sz) for (int sy = 0; sy < count; ++sy) for (int sx = 0; sx < count; ++sx) {
             const Vec p = origin + Vec{double(x * fineCells + sx), double(y * fineCells + sy),
@@ -253,11 +308,16 @@ std::shared_ptr<const ModelVoxelLod> ModelAsset::voxelLod(double localSpacing) c
             brick.rows.push_back({0, 0xffffffffu});
         } else {
             brick.field = makeStorage(Method::Dag, count, samples, false, spacing, brick.box.lo);
-            meshChunk(brick);
-            brick.interiorMesh = {};
-            brick.interiorMeshValid = false;
-            brick.indexMesh(true);
-            lod->hasSurface |= !brick.meshEmpty();
+            if (data_->collisionOnly) {
+                indexCollisionCells(brick);
+                lod->hasSurface |= brick.surfaceBounds.has_value();
+            } else {
+                meshChunk(brick);
+                brick.interiorMesh = {};
+                brick.interiorMeshValid = false;
+                brick.indexMesh(true);
+                lod->hasSurface |= !brick.meshEmpty();
+            }
         }
         lod->bricks.push_back(std::move(brick));
     }
@@ -300,28 +360,31 @@ bool ModelTransform::valid() const {
 struct ModelSnapshot::Index : BoundsTree { using BoundsTree::BoundsTree; };
 ModelSnapshot::~ModelSnapshot() = default;
 
-ModelSnapshot::ModelSnapshot(std::shared_ptr<const ModelInstances> source, const TerrainSpacing& terrainSpacing)
+ModelSnapshot::ModelSnapshot(std::shared_ptr<const ModelInstances> source, const TerrainSpacing& terrainSpacing,
+                             const ModelInstances* ecology)
     : source_(std::move(source)) {
     std::vector<Box> boxes;
-    if (source_) for (const auto& instance : *source_) {
+    std::set<const ModelVoxelLod*> counted;
+    const auto add = [&](const ModelInstance& instance) {
         const auto box = instance.transform.bounds(instance.asset->bounds());
         const auto spacing = terrainSpacing(box);
         std::shared_ptr<const ModelVoxelLod> voxels;
         if (spacing && *spacing <= maxResidentTerrainSpacing)
             voxels = instance.asset->voxelLod(*spacing / instance.transform.scale);
         if (voxels && !voxels->hasSurface) voxels.reset();
+        if (instance.ecology && !voxels) return;
+        if (instance.ecology) ++residentEcology_;
+        if (voxels && counted.insert(voxels.get()).second) {
+            const auto bytes = voxels->bytes();
+            voxelBytes_ += bytes;
+            if (instance.ecology) ecologyVoxelBytes_ += bytes;
+        }
         boxes.push_back(box.expanded(splat(instance.asset->coarsestSpacing() * instance.transform.scale)));
         instances_.push_back({instance, boxes.back(), std::move(voxels)});
-    }
+    };
+    if (source_) for (const auto& instance : *source_) add(instance);
+    if (ecology) for (const auto& instance : *ecology) add(instance);
     index_ = std::make_unique<Index>(boxes);
-}
-
-std::size_t ModelSnapshot::voxelBytes() const {
-    std::set<const ModelVoxelLod*> counted;
-    std::size_t result = 0;
-    for (const auto& model : instances_) if (model.voxels && counted.insert(model.voxels.get()).second)
-        result += model.voxels->bytes();
-    return result;
 }
 
 Hit ModelSnapshot::cast(const Shape* shape, Vec from, Vec to, Hit best) const {
@@ -356,8 +419,10 @@ Hit ModelSnapshot::cast(const Shape* shape, Vec from, Vec to, Hit best) const {
         if (best.state == Hit::State::Miss || candidate.fraction < best.fraction ||
             (candidate.fraction == best.fraction &&
              ((candidate.state == Hit::State::Contact && best.state == Hit::State::Unresolved) ||
-              (candidate.state == best.state && model.instance.id < best.instance)))) {
+              (candidate.state == best.state &&
+               std::tie(model.instance.ecology, model.instance.id) < std::tie(best.ecology, best.instance))))) {
             candidate.instance = model.instance.id;
+            candidate.ecology = model.instance.ecology;
             best = candidate;
         }
     });
