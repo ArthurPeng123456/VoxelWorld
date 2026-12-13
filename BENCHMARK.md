@@ -68,6 +68,52 @@ Intel Core i7-13700KF、RTX 4070 Ti SUPER、原生 DX12、种子 42、1324 × 52
 
 云塔、砧顶和穿云三张对照图的最终画面最大 RGB 通道差值为 4/255，轨道和关闭积雨云的画面逐像素一致。七张抓图的无效 GPU 数值均为 0。Win64 的 10 项测试全部通过。使用上方命令复测时，`storm-timing.csv` 会记录逐帧积分、重建、整帧时间和缓存更新。
 
+### 云海形态与近场云缘
+
+天气种子决定局部对流单元的形态。双塔用共用的云底和错开的上升柱形成间隔，弧形云列用连续底座和几处凸起形成迎风的波峰，浅层积云簇由高度各异的云团组成。部分主云团周围有一到两簇低层伴生云，在 55–92 km 的距离内淡出。射线最多积分两个相交的局部单元，太阳光缓存使用对应形态的局部范围。轨道与关闭局部云后的背景天气场沿用原有实现。
+
+近处将积分步分配给更靠近相机的区间，用步长和像素足迹一起选密度纹理 mip，并只为含有少量到中等密度的近处区间补两个采样。该段的云内光照仍只计算一次。与局部云包围体相交的像素使用完整的半分辨率射线采样，随后由深度和时序重建还原到全分辨率。
+
+关闭局部云后，五种配置的 209 帧往返回放、固定云内镜头与自阴影对照共输出 1,069 个 BMP，均与上一版的对应文件逐字节一致。现有普通云回放通过轨道、双向过渡、近景细节和自阴影检查。
+
+种子 42 的 700 km 轨道镜头与上一版逐像素一致。原生 DX12 在 1324 × 527 视口复拍四种约 21–34 km 的轮廓。另记录一条 60 帧双塔穿云轨迹和六张关键帧，肉眼检查云缘平顺。18 张局部云验证图的无效 GPU 数值为 0。Win64 的 10 项测试全部通过。[四种中距轮廓](docs/benchmarks/cloud-forms/midrange-forms.jpg) · [主塔与低层伴生云](docs/benchmarks/cloud-forms/cloud-sea.jpg) · [穿云六帧](docs/benchmarks/cloud-forms/cloud-crossing.jpg) · [原尺寸云缘](docs/benchmarks/cloud-forms/near-edge.png)
+
+下表记录两组抓图并行执行时的 DX12 时间。原塔和原穿云镜头沿用上一节的相机轨迹。
+
+| 场景 | 云积分 P50 / P95（ms） | GPU 整帧 P50 / P95（ms） |
+| --- | ---: | ---: |
+| 23 km 原塔镜头 | 0.546 / 0.564 | 0.803 / 0.830 |
+| 原穿云轨迹 | 0.580 / 0.655 | 0.844 / 0.921 |
+| 新混合云海 | 0.450 / 0.474 | 0.662 / 0.685 |
+| 新双塔穿云轨迹 | 0.434 / 0.550 | 0.699 / 0.826 |
+
+```powershell
+Start-Process .\build-windows-native\Release\VoxelWorldViewer.exe -WindowStyle Hidden -Wait -ArgumentList @('--capture-cloud-forms','results-cloud-forms','--terrain','ecology','--clipmap','off','--invokers','1','--voxel-density','0.5','--lod0-range','64','--no-vsync')
+```
+
+### 行星级云海与种子
+
+四个地形预设分别选择天气场的跨度、延伸方向、云量和对流高度。后台线程从预设与 64 位种子生成 6 面 256 × 256 的 RGBA8 天气图和完整 mip 链，纹理数据共约 2 MiB。每个方向存云海覆盖、云顶发展、云层缺口与密度。上传成功后约 0.72 秒平滑显现，过期的生成结果按星球和种子丢弃。
+
+主视线、照明采样和地面云影都用球面风移动后的天气坐标。远景保留大尺度覆盖范围。中景沿同一张天气图铺出低云层，在其上生成高度和间隔变化的三维云丘。远近两种密度在原有 45–145 km 区间内平滑交接。穿云继续使用积分足迹过滤、半透明区间补采与时域重建。各层在同一次云积分内采样。
+
+用种子 42 生成四张图。按 1° 经纬网格抽样，对天气图覆盖通道达到 60% 的网格做球面连通统计，按纬度修正面积。等面积直径用于描述天气系统所占面积，实际云图中仍有云间缺口。
+
+| 星球 | 达到阈值的球面面积（%） | 最大连通区的等面积直径（km） |
+| --- | ---: | ---: |
+| Classic | 31.17 | 8,160 |
+| Mars Craters | 16.00 | 3,582 |
+| Volcanic Highlands | 17.83 | 5,143 |
+| Ecology | 37.89 | 7,147 |
+
+原生 DX12 以 1280 × 720 在四个星球分别抓取轨道和中距画面，再记录 Ecology 的 60 帧穿云轨迹。五张天气图在后台单线程生成，各用 159.57–162.36 ms。Ecology 的轨道镜头切换近景细节后 RGB 逐像素一致。在同一机位改用种子 `11562461410679940101` 后，有 702,434 个像素的最大 RGB 通道差值超过 5/255。关闭大云海的原有普通云回放仍通过各项时序检查，1,069 张 BMP 与上一版逐字节一致。17 张诊断抓图均无无效 GPU 数值。Win64 的 10 项测试全部通过。[四星轨道](docs/benchmarks/planet-cloud-seas/orbit-worlds.jpg) · [四星中距](docs/benchmarks/planet-cloud-seas/midrange-worlds.jpg) · [同机位换种子](docs/benchmarks/planet-cloud-seas/seed-comparison.jpg) · [Ecology 穿云](docs/benchmarks/planet-cloud-seas/crossing.jpg)
+
+并行抓图时，Ecology 启用大云海的轨道、中距、穿云三组整帧 GPU P95 分别为 3.99、3.05、6.00 ms。同一轨道机位关闭大云海时为 2.40 ms。穿云关键帧的云缘没有明显台阶。Mars 的厚云层在中距仍可见轻微的积分条纹。
+
+```powershell
+Start-Process .\build-windows-native\Release\VoxelWorldViewer.exe -WindowStyle Hidden -Wait -ArgumentList @('--capture-cloud-seas','results-cloud-seas-validation','--terrain','ecology','--cloud-seed','42','--clipmap','off','--invokers','1','--voxel-density','0.5','--lod0-range','64','--no-vsync')
+```
+
 ### 下坡排水、自动地形加密与三段云景
 
 ![峡谷谷底视角的山体对照](docs/benchmarks/drainage-and-clouds/slope-comparison.jpg)

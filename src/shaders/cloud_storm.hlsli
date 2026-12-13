@@ -1,4 +1,4 @@
-struct StormFrame { float3 base, up, east, north; float radius, rise, phase, strength; };
+struct StormFrame { float3 base, up, east, north; float radius, rise, phase, strength; uint form; };
 Texture3D<float> stormOpticalDepth : register(t33);
 RWTexture3D<float> stormOpticalOutput : register(u3);
 static const uint3 stormLightGrid=uint3(48,32,32);
@@ -14,6 +14,7 @@ StormFrame stormFrame(uint index) {
     cell.rise=stormAxis[index].w;
     cell.phase=stormState[index].y;
     cell.strength=stormState[index].x;
+    cell.form=uint(stormState[index].z);
     return cell;
 }
 
@@ -25,8 +26,29 @@ float3 stormLocal(float3 relative,StormFrame cell) {
     return stormVector(relative-cell.base,cell);
 }
 
+float3 stormLightOrigin(StormFrame cell) {
+    if (cell.form==2) return float3(-1.65*cell.radius,-2.50*cell.radius,0);
+    if (cell.form==3) return float3(-2.38*cell.radius,-1.62*cell.radius,0);
+    return float3(-1.8*cell.radius,-1.4*cell.radius,0);
+}
+
+float3 stormLightExtent(StormFrame cell) {
+    if (cell.form==1) return float3(4.04*cell.radius,3.22*cell.radius,1.02*cell.rise);
+    if (cell.form==2) return float3(4.08*cell.radius,5.22*cell.radius,1.02*cell.rise);
+    if (cell.form==3) return float3(5.68*cell.radius,3.26*cell.radius,1.02*cell.rise);
+    return float3(5.45*cell.radius,2.95*cell.radius,1.02*cell.rise);
+}
+
 float2 stormRaySpan(StormFrame cell,float3 ray,float limit) {
     const float3 eye=stormLocal(0,cell);
+    if (cell.form!=0) {
+        const float3 direction=stormVector(ray,cell);
+        const float3 inverse=lerp(-1,1,step(0,direction))/max(abs(direction),1e-6);
+        const float3 origin=stormLightOrigin(cell);
+        const float3 a=(origin-eye)*inverse,b=(origin+stormLightExtent(cell)-eye)*inverse;
+        const float3 lo=min(a,b),hi=max(a,b);
+        return float2(max(0,max(lo.x,max(lo.y,lo.z))),min(limit,min(hi.x,min(hi.y,hi.z))));
+    }
     const float3 sizes=float3(cell.radius*3.32,cell.radius*1.74,cell.rise*.62);
     const float3 p=(eye-float3(cell.radius*.71,0,cell.rise*.50))/sizes;
     const float3 d=stormVector(ray,cell)/sizes;
@@ -37,19 +59,57 @@ float2 stormRaySpan(StormFrame cell,float3 ray,float limit) {
     return float2(max(0,(-b-root)/a),min(limit,(-b+root)/a));
 }
 
+float stormLobe(float3 p,float3 center,float3 radii) {
+    return 1-length((p-center)/radii);
+}
+
+float2 stormProfile(float3 p,float2 horizontal,StormFrame cell) {
+    const float h=p.z;
+    [branch] if (cell.form==1) {
+        // A shared base feeds two updrafts with a visible gap beneath the crowns.
+        const float shift=.23*(cell.phase-.5);
+        const float base=stormLobe(p,float3(-.14,.04,.19),float3(1.10,.94,.25));
+        const float left=stormLobe(p,float3(-.23,-.47,.64+shift),float3(.64,.40,.40));
+        const float right=stormLobe(p,float3(.37,.62,.54-shift),float3(.69,.45,.38));
+        const float shelf=stormLobe(float3(horizontal,h),float3(.73,-.37,.87+shift*.54),float3(1.20,.57,.139));
+        return float2(max(base,max(left,right)),shelf);
+    }
+    [branch] if (cell.form==2) {
+        // A curved storm front has three scallops and a wind-sheared upper shelf.
+        const float front=p.x-.19*p.y*p.y;
+        const float3 q=float3(front,p.y,h);
+        const float bank=stormLobe(q,float3(-.30,.06,.27),float3(.79,1.79,.33));
+        const float left=stormLobe(q,float3(-.30,-1.02,.54),float3(.70,.72,.39));
+        const float core=stormLobe(q,float3(.09,.16,.69),float3(.76,.63,.31));
+        const float right=stormLobe(q,float3(-.08,1.25,.58-.17*cell.phase),float3(.61,.74,.35));
+        const float shelf=stormLobe(float3(horizontal,h),float3(.83,.21,.79),float3(1.17,1.30,.16));
+        return float2(max(max(bank,left),max(core,right)),shelf);
+    }
+    [branch] if (cell.form==3) {
+        // A shallow field of detached domes and low intermediate mounds.
+        const float3 q=float3(horizontal,h);
+        const float core=stormLobe(q,float3(.04,.05,.49),float3(.81,.72,.48));
+        const float left=stormLobe(q,float3(-1.18,-.44,.36),float3(.69,.62,.36));
+        const float right=stormLobe(q,float3(1.43,-.25,.44-.21*cell.phase),float3(.82,.56,.41));
+        const float tail=stormLobe(q,float3(.76,.76,.25),float3(.83,.53,.28));
+        return float2(max(max(core,left),max(right,tail)),-1);
+    }
+    const float lower=stormLobe(p,float3(-.13,.03,.21),float3(1.06,.90,.27));
+    const float column=stormLobe(p,float3(.04,-.10,.54),float3(.84,.76,.45));
+    const float shoulder=stormLobe(p,float3(-.58,.21,.36),float3(.55,.57,.34));
+    const float upper=stormLobe(p,float3(.39,.17,.73),float3(.60,.60,.28));
+    const float anvil=stormLobe(float3(horizontal,h),float3(1.06,.12,.873),float3(2.24,1.04,.128));
+    return float2(max(max(lower,column),max(shoulder,upper)),anvil);
+}
+
 float stormDensity(float3 p,StormFrame cell,float footprint) {
     const float h=p.z/cell.rise;
     [branch] if (h<=0 || h>=1.02) return 0;
     const float2 horizontal=p.xy/cell.radius;
     const float2 lean=float2(.42*h+.20*h*h,.13*h);
     const float3 shape=float3(horizontal-lean,h);
-    const float lower=1-length((shape-float3(-.13,.03,.21))/float3(1.06,.90,.27));
-    const float column=1-length((shape-float3(.04,-.10,.54))/float3(.84,.76,.45));
-    const float shoulder=1-length((shape-float3(-.58,.21,.36))/float3(.55,.57,.34));
-    const float upper=1-length((shape-float3(.39,.17,.73))/float3(.60,.60,.28));
-    const float tower=max(max(lower,column),max(shoulder,upper));
-    const float3 cap=float3((horizontal.x-1.06)/2.24,(horizontal.y-.12)/1.04,(h-.873)/.128);
-    const float anvil=1-length(cap);
+    const float2 profile=stormProfile(shape,horizontal,cell);
+    const float tower=profile.x,anvil=profile.y;
     const float envelope=max(tower,anvil);
     [branch] if (envelope<-.22) return 0;
     const float3 seed=float3(cell.phase,.37+cell.phase*.61,.79-cell.phase*.43);
@@ -63,9 +123,6 @@ float stormDensity(float3 p,StormFrame cell,float footprint) {
     const float ice=smoothstep(.09,.61,anvil+variation*.69)*smoothstep(.70,.85,h);
     return max(density,ice*.56);
 }
-
-float3 stormLightOrigin(StormFrame cell) { return float3(-1.8*cell.radius,-1.4*cell.radius,0); }
-float3 stormLightExtent(StormFrame cell) { return float3(5.45*cell.radius,2.95*cell.radius,1.02*cell.rise); }
 
 // Reuse long sun probes across all view rays. Their wider footprints already
 // filter out fine billows. Store the integral before extinction and visibility
@@ -94,11 +151,11 @@ StormLighting traceStorm(float3 ray,float2 interval,uint index,float jitter) {
     const float span=interval.y-interval.x;
     const int budget=clamp(int(cloudRender.y*.80),26,76);
     // A short chord grazing the cloud does not need the whole ray budget.
-    const float targetStep=lerp(125,320,smoothstep(3000,34000,interval.x));
+    const float targetStep=lerp(96,320,smoothstep(2400,34000,interval.x));
     const int steps=clamp(int(ceil(span/targetStep)),8,budget);
-    const float step=span/steps;
     const float3 start=stormLocal(ray*interval.x,cell);
-    const float3 stride=stormVector(ray,cell)*step;
+    const float3 localRay=stormVector(ray,cell);
+    const float nearBias=1-smoothstep(2600,15000,interval.x);
     const float3 sun=stormVector(sunlight.xyz,cell);
     const float day=smoothstep(-.09,.13,sun.z);
     const float phase=.90*cloudPhase(dot(ray,sunlight.xyz),.58)+.10*cloudPhase(dot(ray,sunlight.xyz),-.18);
@@ -108,11 +165,26 @@ StormLighting traceStorm(float3 ray,float2 interval,uint index,float jitter) {
     float3 radiance=0;
     float transmittance=1, distanceSum=0;
     [loop] for (int i=0;i<steps;++i) {
-        const float distance=interval.x+(i+jitter)*step;
-        const float3 location=start+(i+jitter)*stride;
-        const float footprint=max(distance*pixelAngle,step*.57);
-        const float cloud=stormDensity(location,cell,footprint)*cell.strength;
+        const float a=float(i)/steps,b=float(i+1)/steps;
+        const float t0=span*lerp(a,a*(.45+.55*a),nearBias),t1=span*lerp(b,b*(.45+.55*b),nearBias);
+        const float step=t1-t0,t=lerp(t0,t1,jitter);
+        const float distance=interval.x+t;
+        const float3 location=start+localRay*t;
+        const float angularFootprint=distance*pixelAngle;
+        const float footprint=max(angularFootprint,step*.65);
+        float density=stormDensity(location,cell,footprint);
         result.steps+=1;
+        const float refine=(1-smoothstep(3800,10000,distance))*smoothstep(42,104,step)*
+                           smoothstep(.004,.044,density)*(1-smoothstep(.42,.71,density));
+        [branch] if (refine>.001) {
+            const float offset=step*.25;
+            const float filter=max(angularFootprint,step*.37);
+            const float before=stormDensity(location-localRay*offset,cell,filter);
+            const float after=stormDensity(location+localRay*offset,cell,filter);
+            density=lerp(density,.5*(before+after),refine);
+            result.steps+=2;
+        }
+        const float cloud=density*cell.strength;
         if (cloud<.0005) continue;
         const float h=saturate(location.z/cell.rise);
         float direct=1;
@@ -150,7 +222,9 @@ float stormGroundShadow(float3 relative) {
             const float altitude=dot(relative-cell.base,cell.up);
             const float t=max(0,(.54*cell.rise-altitude)/max(.13,sunHeight));
             const float3 probe=stormLocal(relative+sunlight.xyz*t,cell);
-            const float factor=1-smoothstep(.20,1.62,length(probe.xy/cell.radius-float2(.37,0)));
+            const float2 p=probe.xy/cell.radius-float2(.37,0);
+            const float2 width=cell.form==2?float2(1,1.70):cell.form==3?float2(1.56,.88):float2(1,1);
+            const float factor=1-smoothstep(.20,1.62,length(p/width));
             optical+=cell.strength*factor*smoothstep(.035,.17,sunHeight)*smoothstep(0,1100,.90*cell.rise-altitude);
         }
     }

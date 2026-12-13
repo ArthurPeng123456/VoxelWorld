@@ -18,6 +18,7 @@
 
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <type_traits>
 #include <sstream>
@@ -38,6 +39,7 @@ constexpr double terrainTransitionMs=420;
 // Match stormLightGrid and numthreads in cloud_storm.hlsli.
 constexpr UINT stormLightWidth=48, stormLightHeight=32, stormLightDepth=32, stormLightSlots=3;
 constexpr UINT stormOpticalSrv=33, stormOpticalUav=41;
+constexpr UINT cloudWeatherSrv=38;
 constexpr UINT ecologyPixelTag = 0x80000000u; // Matches the ecology tag in deferred.hlsl.
 static_assert(unsigned(PlantKind::Broadleaf)==9 && unsigned(PlantKind::Silvergrass)==15 &&
               unsigned(PlantKind::Maple)==20 && plantKinds==22, "Plant groups match ecology.hlsl");
@@ -61,8 +63,9 @@ struct FrameConstants {
     float alpineProfile[4]{};
     float stormCenter[3][4]{}, stormAxis[3][4]{}, stormState[3][4]{};
     UINT ecologySelection[4]{};
+    float cloudWeather[4]{};
 };
-static_assert(sizeof(FrameConstants) == 328 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 332 * sizeof(float));
 
 struct EcologyDrawCommand {
     UINT visibleBase, tier;
@@ -297,7 +300,8 @@ struct Dx12Renderer::Impl {
         require(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())), "Create frame fence");
         completed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!completed) throw std::runtime_error("Create frame event failed");
-        if (!studio) createCloudNoise();
+        createCloudTextureView(nullptr,1,true,cloudWeatherSrv);
+        if (!studio) uploadCloudTexture(makeCloudNoise(),false,6,cloudNoise);
         createTerrainMaterials();
         D3D12_QUERY_HEAP_DESC materialQueries{};
         materialQueries.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;materialQueries.Count=gpuTimingQueryCount;
@@ -467,19 +471,34 @@ struct Dx12Renderer::Impl {
         previousObjects = std::move(next);
     }
 
-    void createCloudNoise() {
-        const auto mips = makeCloudNoise();
+    void createCloudTextureView(ID3D12Resource* resource,UINT levels,bool cube,UINT slot) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format=pixelFormat;
+        view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (cube) {
+            view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURECUBE;
+            view.TextureCube.MipLevels=levels;
+        } else {
+            view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE3D;
+            view.Texture3D.MipLevels=levels;
+        }
+        device->CreateShaderResourceView(resource,&view,shaderView(slot));
+    }
+
+    void uploadCloudTexture(const std::vector<CloudNoiseMip>& mips,bool cube,UINT slot,ComPtr<ID3D12Resource>& texture) {
+        const UINT faces=cube?6:1, levels=UINT(mips.size()), count=faces*levels;
         auto desc = buffer(mips.front().edge);
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        desc.Height = mips.front().edge; desc.DepthOrArraySize = UINT16(mips.front().edge);
-        desc.MipLevels = UINT16(mips.size()); desc.Format = pixelFormat;
+        desc.Dimension = cube?D3D12_RESOURCE_DIMENSION_TEXTURE2D:D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        desc.Height = mips.front().edge; desc.DepthOrArraySize = UINT16(cube?faces:mips.front().edge);
+        desc.MipLevels = UINT16(levels); desc.Format = pixelFormat;
         desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         const auto properties = heap(D3D12_HEAP_TYPE_DEFAULT);
+        ComPtr<ID3D12Resource> next;
         require(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&cloudNoise)), "Create cloud noise volume");
-        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(mips.size());
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&next)), "Create cloud texture");
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(count);
         UINT64 bytes = 0;
-        device->GetCopyableFootprints(&desc, 0, UINT(mips.size()), 0, layouts.data(), nullptr, nullptr, &bytes);
+        device->GetCopyableFootprints(&desc, 0, count, 0, layouts.data(), nullptr, nullptr, &bytes);
         ComPtr<ID3D12Resource> staging;
         const auto uploadHeap = heap(D3D12_HEAP_TYPE_UPLOAD);
         const auto uploadDesc = buffer(bytes);
@@ -487,33 +506,58 @@ struct Dx12Renderer::Impl {
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging)), "Create cloud noise upload");
         void* data = nullptr; const D3D12_RANGE noReads{0, 0};
         require(staging->Map(0, &noReads, &data), "Map cloud noise upload");
-        for (std::size_t i = 0; i < mips.size(); ++i) {
-            const auto& mip = mips[i]; const auto& layout = layouts[i];
-            for (unsigned z = 0; z < mip.edge; ++z) for (unsigned y = 0; y < mip.edge; ++y)
+        for (UINT i=0;i<count;++i) {
+            const auto& mip=mips[i%levels];
+            const auto& layout=layouts[i];
+            const UINT slices=cube?1:mip.edge;
+            const auto* source=mip.rgba.data()+SIZE_T(i/levels)*mip.edge*mip.edge*4;
+            for (unsigned z=0;z<slices;++z) for (unsigned y=0;y<mip.edge;++y)
                 std::memcpy(static_cast<std::uint8_t*>(data) + layout.Offset +
                     (SIZE_T(z) * mip.edge + y) * layout.Footprint.RowPitch,
-                    mip.rgba.data() + (SIZE_T(z) * mip.edge + y) * mip.edge * 4, mip.edge * 4);
+                    source+(SIZE_T(z)*mip.edge+y)*mip.edge*4,mip.edge*4);
         }
         staging->Unmap(0, nullptr);
         require(allocator->Reset(), "Reset cloud upload allocator");
         require(list->Reset(allocator.Get(), nullptr), "Reset cloud upload commands");
-        for (UINT i = 0; i < UINT(mips.size()); ++i) {
+        for (UINT i=0;i<count;++i) {
             D3D12_TEXTURE_COPY_LOCATION from{}, to{};
             from.pResource = staging.Get(); from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             from.PlacedFootprint = layouts[i];
-            to.pResource = cloudNoise.Get(); to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; to.SubresourceIndex = i;
+            to.pResource = next.Get(); to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; to.SubresourceIndex = i;
             list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
         }
-        transition(*list.Get(),cloudNoise.Get(),D3D12_RESOURCE_STATE_COPY_DEST,
+        transition(*list.Get(),next.Get(),D3D12_RESOURCE_STATE_COPY_DEST,
                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         require(list->Close(), "Close cloud upload commands");
         ID3D12CommandList* commands[]{list.Get()}; queue->ExecuteCommandLists(1, commands); submitted = true;
         wait();
-        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = pixelFormat; view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Texture3D.MipLevels = UINT(mips.size());
-        device->CreateShaderResourceView(cloudNoise.Get(), &view, shaderView(6));
+        createCloudTextureView(next.Get(),levels,cube,slot);
+        texture=std::move(next);
+    }
+
+    void prepareCloudWeather(CloudWeatherKey key) {
+        if (weatherInstalled==key || weatherJob.valid()) return;
+        weatherBuilding=key;
+        weatherJob=std::async(std::launch::async,[key] { return makeCloudWeather(key); });
+    }
+
+    double cloudWeatherVisibility() const {
+        const double t=std::clamp(milliseconds(weatherPublished)/720,0.0,1.0);
+        return t*t*(3-2*t);
+    }
+
+    void updateCloudWeather(CloudWeatherKey key) {
+        if (weatherJob.valid() && weatherJob.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+            const auto map=weatherJob.get();
+            if (weatherBuilding==key && weatherInstalled!=key) {
+                uploadCloudTexture(map.mips,true,cloudWeatherSrv,weatherTexture);
+                weatherInstalled=key;
+                weatherInfo={map.denseRegion,map.generationMs,0};
+                weatherPublished=Clock::now();
+                resetHistory();
+            }
+        }
+        prepareCloudWeather(key);
     }
 
     void createStormOpticalCache() {
@@ -595,7 +639,7 @@ struct Dx12Renderer::Impl {
     }
 
     void createPipelines(bool studio) {
-        D3D12_DESCRIPTOR_RANGE ranges[5]{};
+        D3D12_DESCRIPTOR_RANGE ranges[6]{};
         ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[0].NumDescriptors=29;
         ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[1].NumDescriptors=4;
         ranges[1].BaseShaderRegister=30;ranges[1].OffsetInDescriptorsFromTableStart=30;
@@ -605,6 +649,8 @@ struct Dx12Renderer::Impl {
         ranges[3].BaseShaderRegister=36;ranges[3].OffsetInDescriptorsFromTableStart=36;
         ranges[4].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;ranges[4].NumDescriptors=1;
         ranges[4].BaseShaderRegister=3;ranges[4].OffsetInDescriptorsFromTableStart=stormOpticalUav;
+        ranges[5].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[5].NumDescriptors=1;
+        ranges[5].BaseShaderRegister=cloudWeatherSrv;ranges[5].OffsetInDescriptorsFromTableStart=cloudWeatherSrv;
         D3D12_ROOT_PARAMETER parameters[13]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[0].Descriptor.ShaderRegister = 0;
@@ -1355,6 +1401,8 @@ struct Dx12Renderer::Impl {
         }
         if (infoQueue) infoQueue->ClearStoredMessages();
         const auto& settings = camera.settings;
+        const CloudWeatherKey weatherKey{camera.terrain,camera.cloudWeatherSeed};
+        if (settings.cloudsEnabled && settings.cloudSeaStrength>0) updateCloudWeather(weatherKey);
         const auto air = atmosphereDimensions(settings);
         setShadowResolution(settings.shadowResolution);
         const Vec planetEye = camera.eye - camera.planetCenter;
@@ -1375,6 +1423,8 @@ struct Dx12Renderer::Impl {
         upload(objects, vertices);
         prepareSurfaceEdits(camera);
         FrameConstants frame{};
+        if (weatherInstalled==weatherKey)
+            frame.cloudWeather[0]=float(settings.cloudSeaStrength*cloudWeatherVisibility());
         if (camera.selectedEcologyIndex && *camera.selectedEcologyIndex < ecologyCount)
             frame.ecologySelection[0] = ecologyPixelTag | *camera.selectedEcologyIndex;
         if (camera.ecologyPreviewLod && *camera.ecologyPreviewLod < ecologyTiers)
@@ -1505,6 +1555,7 @@ struct Dx12Renderer::Impl {
             for (std::size_t i=0;i<stormSites.size();++i) {
                 const double gap=1-dot(query,stormSites[i].up);
                 if (gap>=closest.back().first) continue;
+                if (stormSites[i].companion && gap>=.5*92000.0*92000.0/(planetRadius*planetRadius)) continue;
                 closest.back()={gap,i};
                 std::sort(closest.begin(),closest.end());
                 selected=std::min(selected+1,closest.size());
@@ -1514,8 +1565,10 @@ struct Dx12Renderer::Impl {
                 const Vec up=rotate(site.up,1);
                 const double cloudBase=settings.cloudBaseKm*1000;
                 const Vec base=up*(planetRadius+cloudBase+390)-planetEye;
-                const double travel=length(base+up*(site.rise*.5));
-                const double fade=std::clamp((171000-travel)/45000,0.0,1.0);
+                const double cloudRise=site.height();
+                const double travel=length(base+up*(cloudRise*.5));
+                const double fade=site.companion?std::clamp((92000-travel)/37000,0.0,1.0):
+                                                 std::clamp((171000-travel)/45000,0.0,1.0);
                 const float strength=float(fade*fade*(3-2*fade)*site.strength*settings.cloudStormStrength*
                                            std::min(1.0,2.7*settings.cloudCoverage));
                 if (strength<.001f) continue;
@@ -1524,9 +1577,10 @@ struct Dx12Renderer::Impl {
                     frame.stormAxis[i][axis]=float(up[axis]);
                 }
                 frame.stormCenter[i][3]=float(site.radius);
-                frame.stormAxis[i][3]=float(site.rise);
+                frame.stormAxis[i][3]=float(cloudRise);
                 frame.stormState[i][0]=strength;
                 frame.stormState[i][1]=float(site.phase);
+                frame.stormState[i][2]=float(unsigned(site.form));
                 if (settings.cloudSelfShadowStrength>0 && dot(up,sun)>-.09) {
                     constexpr Vec wind{.62,.31,.72};
                     const Vec east=unit(wind-up*dot(up,wind)+cross(up,{0,0,.08}));
@@ -1877,6 +1931,12 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12InfoQueue> infoQueue;
     std::array<ComPtr<ID3D12Resource>, buffers> back;
     ComPtr<ID3D12Resource> depth, albedo, normal, hdr, shadows, frameUpload, cloudLight, cloudDepth, cloudNoise;
+    ComPtr<ID3D12Resource> weatherTexture;
+    std::optional<CloudWeatherKey> weatherInstalled;
+    CloudWeatherKey weatherBuilding;
+    std::future<CloudWeatherMap> weatherJob;
+    CloudWeatherInfo weatherInfo;
+    Clock::time_point weatherPublished{};
     std::optional<std::uint32_t> stormSeed;
     std::vector<CloudStormSite> stormSites;
     struct StormCacheKey { std::size_t site{std::numeric_limits<std::size_t>::max()}; Vec sun; };
@@ -2058,6 +2118,15 @@ void Dx12Renderer::draw(const Camera& camera, const std::vector<Vertex>& objects
 }
 RenderDiagnostics Dx12Renderer::diagnostics() const { return impl_->lastDiagnostics; }
 CloudGpuTiming Dx12Renderer::cloudGpuTiming() const { return impl_->lastCloudTiming; }
+void Dx12Renderer::prepareCloudWeather(TerrainPreset terrain,std::uint64_t seed) {
+    impl_->prepareCloudWeather({terrain,seed});
+}
+std::optional<CloudWeatherInfo> Dx12Renderer::cloudWeatherInfo(TerrainPreset terrain,std::uint64_t seed) const {
+    if (impl_->weatherInstalled!=CloudWeatherKey{terrain,seed}) return {};
+    auto info=impl_->weatherInfo;
+    info.visibility=impl_->cloudWeatherVisibility();
+    return info;
+}
 MaterialGpuTiming Dx12Renderer::materialGpuTiming() const { return impl_->lastMaterialTiming; }
 GpuMemoryInfo Dx12Renderer::gpuMemoryInfo() const {
     return impl_->ownerMemoryInfo();

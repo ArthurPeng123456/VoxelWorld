@@ -108,6 +108,21 @@ python scripts/validate-cloud-flight.py results-cloud-flight
 
 回放记录五种配置各 209 帧。GPU 时间分为云积分和云重建，后者包含无效历史触发的补采样。对照固定轨道和云内镜头，以及同路线的全采样结果检测时序噪点。两组太阳方向截图验证自阴影改变光照且保持不透明度。原始数据保存在输出目录的 `cloud-flight.csv`，指标汇总在 `cloud-flight-metrics.json`。
 
+#### 局部云海形态
+
+局部云海可同时出现砧顶塔云、双塔、弧形云列和浅层积云簇。部分大云团附近会生成一到两簇低层伴生云，在约 55–92 km 的距离内淡出。掠过近处的云缘时，积分区间向相机侧加密，对半透明区间补采两点，并按像素和积分步长过滤密度。用 `--capture-cloud-forms <目录>` 抓取四类轮廓、混合云海与连续穿云的关键帧。
+
+#### 行星级云海与天气种子
+
+Classic、Mars Craters、Volcanic Highlands 和 Ecology 有各自的天气分布。加载或切换星球时，后台线程生成一张球面天气立方体纹理，记录大范围云带、云顶发展、缺口与密度。轨道、近处的体积云和云影读取同一张图。视距加大时逐步滤掉小尺度结构。
+
+云海默认使用当前星球的种子。用 `--cloud-seed 123` 可以独立重现一个天气布局，也可以用 `--cloud-seed random` 每次启动随机生成。Rendering 页显示实际使用的种子。Clouds 页的 **Large cloud systems** 控制大范围云海的强度，对应启动参数 `--cloud-sea-strength 0.0–1.0`。
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --terrain ecology --cloud-seed random
+.\build-windows-native\Release\VoxelWorldViewer.exe --terrain ecology --cloud-seed 42 --capture-cloud-seas results-cloud-seas --clipmap off --invokers 1 --no-vsync
+```
+
 ### 离线运镜导出
 
 可将 `forest`（绕林地树木推进）、`alpine`（峡谷与雪山航线）或 `cloud`（轨道到云层往返）导出为 PNG 序列。分辨率由 `--flight-resolution` 指定，FPS 和时长由 `--flight-fps`、`--flight-seconds` 指定。导出画面不包含查看器工具栏，分辨率独立于窗口大小。相机、云和风动按帧计算，地形生成或 PNG 写盘耗时不会造成跳帧。

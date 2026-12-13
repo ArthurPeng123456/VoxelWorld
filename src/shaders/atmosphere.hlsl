@@ -47,6 +47,7 @@ cbuffer Camera : register(b0) {
     float4 stormAxis[3]; // local up and tower rise
     float4 stormState[3]; // visibility and shape phase
     uint4 ecologySelection; // tagged index for the outline, preview LOD plus one
+    float4 cloudSea; // strength after weather texture publication
 };
 cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; uint terrainTransition; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);

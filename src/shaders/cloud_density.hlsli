@@ -4,6 +4,7 @@ Texture2D<float> gDepth : register(t2);
 Texture3D<float4> cloudNoise : register(t6);
 Texture2D<float4> cloudLighting : register(t7);
 Texture2D<float4> cloudDistances : register(t8);
+TextureCube<float4> seaWeatherCube : register(t38);
 SamplerState cloudSampler : register(s1);
 
 float cloudLod(float footprint, float period) {
@@ -40,6 +41,16 @@ float2 cloudWeather(float3 position, float footprint) {
     return float2(coverage, a.a);
 }
 
+float4 largeCloudWeather(float3 position,float footprint) {
+    [branch] if (cloudSea.x<=0) return 0;
+    // The cube supplies the same spherical systems to view rays and shadow
+    // rays. Footprint is in meters along the reference sphere.
+    const float mip=clamp(log2(max(1,footprint*256/(atmosphere.x*1.5707963))),0,8);
+    float4 weather=seaWeatherCube.SampleLevel(cloudSampler,position,mip);
+    weather.x=smoothstep(.13,.84,weather.x)*cloudSea.x*smoothstep(.02,.42,cloudLayer.z);
+    return weather;
+}
+
 float cloudDetailBand(float3 position, float footprint, float period, float3 phase) {
     // The Worley channel has 16 feature cells across the periodic volume.
     // Fade this band across its sampling limit, independently of the others.
@@ -65,8 +76,10 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     if (h <= 0 || h >= 1) return 0;
     const float bank=orographicCloud(position);
     position += cloudRotationOffset(position, cloudWind.xy);
+    const float4 sea=largeCloudWeather(position,footprint);
     float2 weather = cloudWeather(position, footprint);
-    weather.x=max(weather.x,bank);
+    const float ordinaryCover=max(weather.x,bank);
+    weather.x=max(ordinaryCover,sea.x);
     if (weather.x <= 0.001) return 0;
     float period = cloudShape.y * 8;
     // Convection height: a mid-scale field decides how tall this column grows.
@@ -74,6 +87,7 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     // one flat sheet instead of a field of towers with different heights.
     float tower = cloudNoise.SampleLevel(cloudSampler, position / period, cloudLod(footprint, period)).r;
     float top = lerp(0.38, 1.0, saturate(lerp(weather.y, tower, 0.65)));
+    top=lerp(top,.48+.42*sea.y+.11*tower,sea.x);
     float profile = smoothstep(0, 0.10, h) * (1 - smoothstep(top * 0.72, top, h));
     if (profile <= 0 && localWeight <= .001) return 0;
     float verticalStretch = clamp(cloudShape.y / (thickness * 0.6), 1, 24);
@@ -85,6 +99,10 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     float detail = 1 - smoothstep(3000, 35000, footprint);
     shape = lerp(0.5, shape, detail);
     float amount = saturate((shape - 0.60 + weather.x * 0.22) * 5);
+    // Preserve large holes in oceanic decks, even when the ray footprint
+    // has filtered away the individual billows.
+    const float sheet=sea.x*smoothstep(.23,.68,.54*shape+.32*sea.z+.28*sea.w);
+    amount=max(amount,sheet);
     [branch] if (cloudShape.z > 0 && amount > 0 && amount < 1 && detailFootprint < cloudShape.y * (0.5 * 0.67 / 16)) {
         float edge = cloudDetailBand(position, detailFootprint, cloudShape.y * 0.5, float3(0.37, 0.11, 0.67));
         float curl = cloudDetailBand(position.zxy, detailFootprint, cloudShape.y * 0.13, float3(0.19, 0.71, 0.43));
@@ -109,9 +127,23 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     const float rim=cloudDetailBand(volume.yzx,detailFootprint,form*.17,float3(.31,.67,.12));
     const float localTop=lerp(.42,1,smoothstep(.19,.72,.76*convection.g+.24*weather.y));
     const float localProfile=smoothstep(.005,.14,h)*(1-smoothstep(localTop*.69,localTop,h));
-    const float boundary=(lobe.g-.50)*.82+(billow.g-.50)*.63+rim*.27+.24*weather.x-.135;
+    const float boundary=(lobe.g-.50)*.82+(billow.g-.50)*.63+rim*.27+.24*ordinaryCover-.135;
     const float edgeWidth=lerp(.046,.105,smoothstep(28,490,detailFootprint));
-    const float density=smoothstep(-edgeWidth,.20+edgeWidth,boundary)*localProfile;
+    float density=smoothstep(-edgeWidth,.20+edgeWidth,boundary)*localProfile;
+    [branch] if (sea.x>.001) {
+        // A low deck connects the system. Higher billows grow in partly
+        // separate groups, so the full macro cover does not fill every gap.
+        const float broad=smoothstep(.26,.76,.64*convection.g+.36*lobe.g);
+        const float roof=.39+.18*sea.y+.45*broad;
+        const float baseRoof=.28+.17*sea.y+.08*(sea.z-.5);
+        const float bed=smoothstep(.015,.12,h)*(1-smoothstep(baseRoof*.64,baseRoof,h));
+        const float column=smoothstep(.11,.29,h)*(1-smoothstep(roof-.19,roof,h));
+        const float curls=(lobe.g-.49)*1.22+(billow.g-.48)*.82+rim*.24;
+        const float gaps=(convection.r-.51)*.39+(sea.z-.5)*.10;
+        const float puff=smoothstep(-edgeWidth,.16+edgeWidth,curls+gaps+.035)*column;
+        const float shelf=bed*(.36+.51*smoothstep(.22,.74,lobe.g+rim*.08));
+        density=lerp(density,max(shelf,puff),sea.x);
+    }
     return lerp(globalDensity,density,localWeight);
 }
 

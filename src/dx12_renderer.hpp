@@ -29,6 +29,7 @@ struct Camera {
     std::optional<AlpineAtmosphereRegion> alpineRegion;
     std::optional<std::uint32_t> selectedEcologyIndex;
     std::optional<unsigned> ecologyPreviewLod;
+    std::uint64_t cloudWeatherSeed{};
 };
 
 struct EcologyDrawStats {
@@ -54,6 +55,11 @@ struct CloudGpuTiming {
     double integrationMs{}, reconstructionMs{};
     double stormCacheMs{};
     unsigned stormCacheUpdates{};
+};
+struct CloudWeatherInfo {
+    Vec denseRegion;
+    double generationMs{};
+    double visibility{};
 };
 struct MaterialGpuTiming {
     // Historical comparison scope: GBuffer through tone mapping/readback.
@@ -97,6 +103,8 @@ public:
     void setShadowResolution(int resolution);
     void resetTemporalHistory();
     void enableCloudGpuTiming();
+    void prepareCloudWeather(TerrainPreset terrain, std::uint64_t seed);
+    std::optional<CloudWeatherInfo> cloudWeatherInfo(TerrainPreset terrain, std::uint64_t seed) const;
     void setMaterialEdits(const std::vector<SurfaceMaterialEdit>& edits);
     void setFramePipelining(bool enabled);
     void setCaptureResolution(unsigned width, unsigned height);

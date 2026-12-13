@@ -23,6 +23,7 @@
 #include <cstring>
 #include <iomanip>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -86,8 +87,9 @@ struct Options {
     std::uint64_t seed{42};
     InvokerSettings invoker;
     bool clipmap{true}, showRanges{};
-    bool warp{}, morton{}, cloudCaptures{}, stormCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
+    bool warp{}, morton{}, cloudCaptures{}, stormCaptures{}, stormFormCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
+    bool cloudSeaCaptures{};
     bool invokerLod0Captures{};
     bool ecologyCaptures{}, meadowCaptures{}, alpineCaptures{}, alpineFlightCaptures{}, alpineCliffCapture{}, ecologyObjects{true};
     bool ecologyPickCaptures{};
@@ -97,6 +99,7 @@ struct Options {
     TerrainPreset terrain{TerrainPreset::Classic};
     DagEncoding dagEncoding{DagEncoding::Svdag};
     int sdfThreads{};
+    std::optional<std::uint64_t> cloudWeatherSeed;
     RenderSettings render;
     std::filesystem::path captures;
     FlightExport flightExport;
@@ -109,20 +112,24 @@ struct Options {
 
 constexpr std::array terrainRenderFields{&RenderSettings::atmosphereHeightKm,
     &RenderSettings::cloudBaseKm, &RenderSettings::cloudThicknessKm, &RenderSettings::cloudCoverage,
-    &RenderSettings::cloudStormStrength};
+    &RenderSettings::cloudStormStrength, &RenderSettings::cloudSeaStrength};
 
 constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
     RenderSettings settings;
+    settings.cloudSeaStrength=.82;
     if (preset == TerrainPreset::Mars) {
         settings.atmosphereHeightKm = 300;
         settings.cloudThicknessKm = 24;
         settings.cloudCoverage = 0.35;
+        settings.cloudSeaStrength=.64;
     }
+    if (preset==TerrainPreset::Volcanic) settings.cloudSeaStrength=.76;
     if (preset == TerrainPreset::Ecology) {
         settings.cloudBaseKm = 3.7;
         settings.cloudThicknessKm = 2.9;
         settings.cloudCoverage = 0.44;
         settings.cloudStormStrength = 1;
+        settings.cloudSeaStrength=1;
         settings.shadowResolution = 4096;
     }
     return settings;
@@ -238,6 +245,20 @@ Options readOptions() {
         else if (option == L"--capture-dir") result.captures = next();
         else if (option == L"--capture-clouds") { result.captures = next(); result.cloudCaptures = true; }
         else if (option == L"--capture-cloud-storm") { result.captures = next(); result.stormCaptures = true; }
+        else if (option == L"--capture-cloud-forms") { result.captures = next(); result.stormFormCaptures = true; }
+        else if (option == L"--capture-cloud-seas") { result.captures = next(); result.cloudSeaCaptures=true; }
+        else if (option == L"--cloud-seed") {
+            const auto value=next();
+            if (value==L"random") {
+                std::random_device random;
+                const std::uint64_t high=random();
+                result.cloudWeatherSeed=(high<<32)|std::uint64_t(random());
+            } else {
+                if (value.empty() || value.find_first_not_of(L"0123456789")!=std::wstring::npos)
+                    throw std::invalid_argument("--cloud-seed requires an unsigned integer or random");
+                result.cloudWeatherSeed=std::stoull(value);
+            }
+        }
         else if (option == L"--capture-cloud-grazing") {result.captures=next();result.cloudGrazingCaptures=true;}
         else if (option == L"--capture-temporal") { result.captures = next(); result.temporalCaptures = true; }
         else if (option == L"--capture-stability") { result.captures = next(); result.stabilityCaptures = true; }
@@ -394,6 +415,9 @@ Options readOptions() {
     if (!shadowResolutionOverride) result.render.shadowResolution = defaults.shadowResolution;
     for (std::size_t field = 0; field < terrainRenderFields.size(); ++field)
         if (!renderOverrides[field]) result.render.*terrainRenderFields[field] = defaults.*terrainRenderFields[field];
+    if (!renderOverrides.back() && (result.cloudFlightCaptures || result.cloudCaptures || result.stormCaptures ||
+         result.stormFormCaptures || result.temporalCaptures || result.cloudGrazingCaptures))
+        result.render.cloudSeaStrength=0;
     if (!validInvokerSettings(result.invoker)) throw std::invalid_argument("Invalid Invoker settings");
     if(result.render.surfaceLodEnd<=result.render.surfaceLodStart)throw std::invalid_argument("Surface LOD fade end must be greater than start");
     if ((!result.stressModel.empty() || result.stressModelBaseline) &&
@@ -570,6 +594,8 @@ public:
         ShowWindow(window_, show);
         UpdateWindow(window_);
         renderer_ = std::make_unique<Dx12Renderer>(viewport_, opts_.warp, !opts_.captures.empty());
+        if (opts_.render.cloudsEnabled && opts_.render.cloudSeaStrength>0)
+            renderer_->prepareCloudWeather(opts_.terrain,opts_.cloudWeatherSeed.value_or(opts_.seed));
         renderer_->setShadowResolution(opts_.render.shadowResolution);
         showRanges_ = opts_.showRanges;
         rebuild();
@@ -606,12 +632,13 @@ public:
             return 0;
         }
         if (opts_.cloudFlightCaptures) return captureCloudFlight();
+        if (opts_.cloudSeaCaptures) return captureCloudSeas();
         if (opts_.cloudFlight) return replayCloudFlight();
         if (opts_.lodRangeCaptures) return captureLodRanges();
         if (opts_.stabilityCaptures) return captureStability();
         if (opts_.temporalCaptures) return captureTemporal();
         if (opts_.cloudCaptures) return captureClouds();
-        if (opts_.stormCaptures) return captureCloudStorm();
+        if (opts_.stormCaptures || opts_.stormFormCaptures) return captureCloudStorm();
         if (!opts_.captures.empty()) return captureAll();
         renderer_->setFramePipelining(true);
         std::ofstream profile;
@@ -1372,9 +1399,12 @@ private:
 
     Camera camera() const {
         const auto textureSeed = std::uint32_t((opts_.seed ^ (opts_.seed >> 32)) % 1021);
+        const auto cloudSeed=opts_.cloudWeatherSeed.value_or(opts_.seed);
         if (freeView_) {
-            return {flight_.position(), flight_.right(), flight_.up(), flight_.forward(), 0.05, 20 * planetRadius,
+            Camera view{flight_.position(), flight_.right(), flight_.up(), flight_.forward(), 0.05, 20 * planetRadius,
                     lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_, sunlightAt(flight_.position())};
+            view.cloudWeatherSeed=cloudSeed;
+            return view;
         }
         const Vec target = invokerGround_[selected_].ready ? invokers_[selected_] : invokerLodSources_[selected_];
         const Vec radial = unit(target);
@@ -1403,8 +1433,10 @@ private:
             nearPlane = std::max(12.0, (orbitDistance_ - planetRadius) * 0.03);
         }
         const Vec forward = unit(center - eye), right = unit(cross(forward, nominalUp), basis[0]);
-        return {eye, right, unit(cross(right, forward)), forward, nearPlane, 20 * planetRadius,
+        Camera view{eye, right, unit(cross(right, forward)), forward, nearPlane, 20 * planetRadius,
                 lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_, sunlightAt(eye)};
+        view.cloudWeatherSeed=cloudSeed;
+        return view;
     }
 
     Vec sunlightAt(Vec point) const {
@@ -1985,6 +2017,8 @@ private:
         if (!poses.empty()) ground=planet_.surface(unit(first.eye));
         moveEcologyView(first,ground);
         updateTerrain(false);
+        if (first.settings.cloudsEnabled && first.settings.cloudSeaStrength>0)
+            settleCloudWeather(first);
         if (options.route==FlightRoute::Forest) {
             const auto start=Clock::now();
             while (!ecology_->snapshot() || ecology_->pending()) {
@@ -2079,6 +2113,109 @@ private:
             drawTerrain(view, {});
             if (progress >= 1) return 0;
         }
+    }
+
+    CloudWeatherInfo settleCloudWeather(const Camera& view) {
+        const auto start=Clock::now();
+        for (;;) {
+            const auto info=renderer_->cloudWeatherInfo(view.terrain,view.cloudWeatherSeed);
+            if (info && info->visibility>=1) return *info;
+            renderer_->draw(view,{});
+            if (milliseconds(start)>15000) throw std::runtime_error("Planetary weather texture did not become ready");
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+    }
+
+    int captureCloudSeas() {
+        std::filesystem::create_directories(opts_.captures);
+        renderer_->clearTerrain();
+        renderer_->setClipmapLines({});
+        renderer_->setCaptureResolution(1280,720);
+        renderer_->enableCloudGpuTiming();
+        std::ofstream report(opts_.captures/"weather-systems.csv");
+        report << "planet,weather_seed,weather_generation_ms,center_x,center_y,center_z\n";
+        std::ofstream timing(opts_.captures/"cloud-sea-timing.csv");
+        timing << "view,frame,integration_ms,reconstruction_ms,total_gpu_ms\n";
+        const auto record=[&](const std::string& name,int frame) {
+            const auto cloud=renderer_->cloudGpuTiming();
+            timing << name << ',' << frame << ',' << cloud.integrationMs << ',' << cloud.reconstructionMs
+                   << ',' << renderer_->materialGpuTiming().totalMs << '\n';
+        };
+        auto view=camera();
+        view.settings.shadowsEnabled=false;
+        view.settings.cloudsEnabled=true;
+        view.settings.taaEnabled=false;
+        view.timeSeconds=0;
+        view.sunDirection=unit(Vec{.45,.25,.86});
+        const auto look=[&](Vec eye,Vec target,Vec radial) {
+            view.eye=eye;
+            view.forward=unit(target-eye);
+            view.right=unit(cross(view.forward,radial),frameAt(radial)[0]);
+            view.up=cross(view.right,view.forward);
+            view.nearPlane=std::max(.5,length(target-eye)*.00010);
+        };
+        const auto fixed=[&](const std::string& name) {
+            renderer_->resetTemporalHistory();
+            for (int i=0;i<16;++i) renderer_->draw(view,{});
+            for (int i=0;i<48;++i) { renderer_->draw(view,{}); record(name,i); }
+            renderer_->draw(view,{},opts_.captures/(name+".bmp"),true);
+        };
+        const auto seed=view.cloudWeatherSeed;
+        constexpr std::array names{"classic","mars","volcanic","ecology"};
+        for (const auto preset:terrainPresets) {
+            view.terrain=preset;
+            const auto defaults=defaultRenderSettings(preset);
+            for (const auto field:terrainRenderFields) view.settings.*field=defaults.*field;
+            auto info=settleCloudWeather(view);
+            const auto name=std::string(names[unsigned(preset)]);
+            const Vec up=info.denseRegion;
+            report << name << ',' << seed << ',' << info.generationMs << ',' << up.x << ',' << up.y << ',' << up.z << '\n';
+            const Vec root=up*(planetRadius+1000*(view.settings.cloudBaseKm+view.settings.cloudThicknessKm*.58));
+            const auto basis=frameAt(up);
+            const Vec side=unit(basis[0]*.84+basis[1]*.54);
+            look(root+up*1350000+side*780000,root,up);
+            view.sunDirection=unit(Vec{.45,.25,.86});
+            fixed(name+"-orbit");
+            const Vec orbitEye=view.eye;
+            const Vec midEye=root+side*27500+up*(1650+view.settings.cloudThicknessKm*460);
+            const Vec sideSun=unit(up*.47+unit(cross(up,side))*.79+side*.24);
+            view.sunDirection=sideSun;
+            look(midEye,root,up);
+            fixed(name+"-mid");
+            if (preset!=TerrainPreset::Ecology) continue;
+
+            look(orbitEye,root,up);
+            view.sunDirection=unit(Vec{.45,.25,.86});
+            const double detail=view.settings.cloudDetailStrength;
+            view.settings.cloudDetailStrength=0;
+            fixed(name+"-orbit-no-detail");
+            view.settings.cloudDetailStrength=detail;
+            const double strength=view.settings.cloudSeaStrength;
+            view.settings.cloudSeaStrength=0;
+            fixed(name+"-orbit-legacy");
+            view.settings.cloudSeaStrength=strength;
+
+            view.settings.taaEnabled=true;
+            view.sunDirection=sideSun;
+            renderer_->resetTemporalHistory();
+            for (int i=0;i<60;++i) {
+                const double t=i/59.0;
+                look(root+(midEye-root)*std::pow(.023,t),root-side*430,up);
+                renderer_->draw(view,{});
+                record("ecology-crossing",i);
+                if (i%12==0 || i==59)
+                    renderer_->draw(view,{},opts_.captures/("ecology-crossing-"+std::to_string(i)+".bmp"),true);
+            }
+            view.settings.taaEnabled=false;
+            look(orbitEye,root,up);
+            view.sunDirection=unit(Vec{.45,.25,.86});
+            view.cloudWeatherSeed=seed^0xa0761d6478bd642full;
+            info=settleCloudWeather(view);
+            report << "ecology-alt," << view.cloudWeatherSeed << ',' << info.generationMs << ',' << info.denseRegion.x
+                   << ',' << info.denseRegion.y << ',' << info.denseRegion.z << '\n';
+            fixed("ecology-orbit-alt-seed");
+        }
+        return 0;
     }
 
     int captureCloudFlight() {
@@ -2490,7 +2627,7 @@ private:
         const auto selected=std::max_element(sites.begin(),sites.end(),[&](const auto& a,const auto& b) { return score(a)<score(b); });
         if (selected==sites.end()) throw std::runtime_error("No convective cloud sites in generated weather");
         const auto& storm=*selected;
-        const Vec up=storm.up;
+        Vec up=storm.up;
         const Vec wind{.62,.31,.72};
         const Vec east=unit(wind-up*dot(up,wind)+cross(up,{0,0,.08}));
         const Vec tangent=unit(east*.25-cross(up,east));
@@ -2538,6 +2675,78 @@ private:
             Camera clear=view; clear.settings.cloudStormStrength=0;
             fixed(name+"-off",clear);
         };
+        if (opts_.stormFormCaptures) {
+            constexpr std::array names{"anvil","twin","line","cumulus"};
+            std::array<const CloudStormSite*,names.size()> variants{};
+            for (const auto& site:sites) {
+                auto& best=variants[unsigned(site.form)];
+                if (!site.companion && (!best || score(site)>score(*best))) best=&site;
+            }
+            std::ofstream report(opts_.captures/"cloud-forms.csv");
+            report << "form,site_x,site_y,site_z,radius_m,rise_m,distance_m\n";
+            for (unsigned i=0;i<variants.size();++i) {
+                if (!variants[i]) throw std::runtime_error("A cloud form has no site in generated weather");
+                const auto& site=*variants[i];
+                up=site.up;
+                view.sunDirection=sunlightAt(up);
+                const Vec center=up*(planetRadius+base);
+                const Vec eastward=unit(wind-up*dot(up,wind)+cross(up,{0,0,.08}));
+                const Vec north=cross(up,eastward);
+                const Vec side=i==0?unit(eastward*.25-north):i==3?unit(eastward*.19+north):unit(eastward+north*.16);
+                const Vec target=center+up*(site.height()*.52);
+                const double distance=i==2?33800:i==3?20600:24200;
+                const double altitude=(i==3?1.37:.14)*site.height();
+                look(center-side*distance+up*altitude,target);
+                fixed(std::string("form-")+names[i],view);
+                report << names[i] << ',' << up.x << ',' << up.y << ',' << up.z << ','
+                       << site.radius << ',' << site.height() << ',' << length(view.eye-target) << '\n';
+            }
+            // Frame a tower and its low surroundings from above the cloud deck.
+            const CloudStormSite* cluster=nullptr;
+            const CloudStormSite* neighbor=nullptr;
+            double clusterScore=-1;
+            for (const auto& primary:sites) {
+                if (primary.companion || primary.form!=CloudStormForm::Anvil) continue;
+                const double quality=score(primary);
+                if (quality<clusterScore) continue;
+                const auto companion=std::find_if(sites.begin(),sites.end(),[&](const CloudStormSite& site) {
+                    return site.companion && site.form==CloudStormForm::Cumulus &&
+                           length(site.up-primary.up)*planetRadius<30000;
+                });
+                if (companion!=sites.end()) {
+                    clusterScore=quality;
+                    cluster=&primary;
+                    neighbor=&*companion;
+                }
+            }
+            if (cluster && neighbor) {
+                up=unit(cluster->up*2+neighbor->up);
+                view.sunDirection=sunlightAt(up);
+                const Vec side=unit(neighbor->up-cluster->up);
+                const Vec center=up*(planetRadius+base);
+                const double separation=length(neighbor->up-cluster->up)*planetRadius;
+                look(center+unit(cross(up,side))*(separation*.57+17500)+up*(1.28*cluster->height()),
+                     center+up*(.30*cluster->height()));
+                fixed("cloud-sea",view);
+            }
+            const auto& twin=*variants[unsigned(CloudStormForm::TwinTower)];
+            up=twin.up;
+            view.sunDirection=sunlightAt(up);
+            const Vec twinRoot=up*(planetRadius+base);
+            const Vec eastward=unit(wind-up*dot(up,wind)+cross(up,{0,0,.08}));
+            const Vec left=unit(cross(up,eastward));
+            const Vec crossTarget=twinRoot+up*(.60*twin.height())-left*(.50*twin.radius);
+            view.settings.taaEnabled=true;
+            renderer_->resetTemporalHistory();
+            for (int i=0;i<60;++i) {
+                look(crossTarget-eastward*(11300-i*182)-up*(1480-i*22),crossTarget+eastward*900);
+                renderer_->draw(view,{});
+                record("twin-crossing",i);
+                if (i%12==0 || i==59)
+                    renderer_->draw(view,{},opts_.captures/("twin-crossing-"+std::to_string(i)+".bmp"),true);
+            }
+            return 0;
+        }
         look(root-up*950-tangent*23000,root+up*(storm.rise*.55));
         paired("storm-tower");
         auto unshadowed=view;
@@ -2558,7 +2767,7 @@ private:
         }
         renderer_->draw(view,{},opts_.captures/"storm-crossing.bmp",true);
         std::ofstream report(opts_.captures/"storm-site.txt");
-        report << "views=7\nbase_m=" << base << "\ntop_m=" << base+storm.rise << "\ncore_radius_m=" << storm.radius << '\n';
+        report << "views=7\nbase_m=" << base << "\ntop_m=" << base+storm.height() << "\ncore_radius_m=" << storm.radius << '\n';
         return 0;
     }
 
@@ -3599,6 +3808,9 @@ private:
                 if (preset != opts_.terrain) {
                     const bool wasEcology = opts_.terrain == TerrainPreset::Ecology;
                     if (preset == TerrainPreset::Ecology) standardShadowResolution_ = opts_.render.shadowResolution;
+                    const auto defaults = defaultRenderSettings(preset);
+                    if (opts_.render.cloudsEnabled && defaults.cloudSeaStrength>0)
+                        renderer_->prepareCloudWeather(preset,opts_.cloudWeatherSeed.value_or(opts_.seed));
                     Planet next(opts_.seed, preset);
                     // The old streamer holds a reference to this planet. Join
                     // its work before installing the new procedural field.
@@ -3607,7 +3819,6 @@ private:
                     planet_ = std::move(next);
                     opts_.terrain = preset;
                     renderer_->setMaterialEdits(materialPaint_[std::size_t(preset)]);
-                    const auto defaults = defaultRenderSettings(preset);
                     for (const auto field : terrainRenderFields) opts_.render.*field = defaults.*field;
                     if (preset == TerrainPreset::Ecology) opts_.render.shadowResolution = defaults.shadowResolution;
                     else if (wasEcology) opts_.render.shadowResolution = standardShadowResolution_;
@@ -4254,6 +4465,11 @@ private:
                   << L" | Clouds " << (opts_.render.cloudsEnabled ? L"On" : L"Off")
                   << L" | TAA " << (opts_.render.taaEnabled ? L"On" : L"Off")
                   << L" | VSync " << (opts_.render.vsyncEnabled ? L"On" : L"Off") << L" [F3]";
+        if (opts_.render.cloudsEnabled && opts_.render.cloudSeaStrength>0) {
+            const auto seed=opts_.cloudWeatherSeed.value_or(opts_.seed);
+            rendering << L"\r\nCloud weather seed " << seed;
+            if (!renderer_->cloudWeatherInfo(opts_.terrain,seed)) rendering << L" | Generating";
+        }
         footerPages_[FooterRendering] = rendering.str();
 
         std::wostringstream controls;

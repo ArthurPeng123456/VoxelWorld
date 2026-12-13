@@ -1,7 +1,15 @@
-struct CloudRay { float3 ray; float opaqueDistance; float4 intervals; float referenceDistance; float2 stormSpan; uint storm; };
+struct CloudRay {
+    float3 ray;
+    float opaqueDistance;
+    float4 intervals;
+    float referenceDistance;
+    float2 stormSpan,backStormSpan;
+    uint storm,backStorm;
+};
 CloudRay makeCloudRay(float2 uv) {
     CloudRay camera;
     camera.intervals=0; camera.referenceDistance=0; camera.stormSpan=0; camera.storm=0;
+    camera.backStormSpan=0; camera.backStorm=0;
     int2 pixel = min(int2(uv * renderParams.xy), int2(renderParams.xy) - 1);
     float depth = gDepth.Load(int3(pixel, 0));
     float3 view = cameraRay(uv);
@@ -21,9 +29,15 @@ CloudRay makeCloudRay(float2 uv) {
     [unroll] for (uint i=0;i<3;++i) {
         [branch] if (stormState[i].x>0) {
             const float2 span=stormRaySpan(stormFrame(i),ray,limit);
-            if (span.y>span.x && (camera.stormSpan.y<=camera.stormSpan.x || span.x<camera.stormSpan.x)) {
+            if (span.y<=span.x) continue;
+            if (camera.stormSpan.y<=camera.stormSpan.x || span.x<camera.stormSpan.x) {
+                camera.backStormSpan=camera.stormSpan;
+                camera.backStorm=camera.storm;
                 camera.stormSpan=span;
                 camera.storm=i;
+            } else if (camera.backStormSpan.y<=camera.backStormSpan.x || span.x<camera.backStormSpan.x) {
+                camera.backStormSpan=span;
+                camera.backStorm=i;
             }
         }
     }
@@ -146,8 +160,14 @@ CloudOutput traceCloudDeck(CloudRay camera, int2 pixel) {
 
 CloudOutput traceCloud(CloudRay camera,int2 pixel) {
     CloudOutput result=traceCloudDeck(camera,pixel);
-    [branch] if (camera.stormSpan.y>camera.stormSpan.x) {
-        const StormLighting storm=traceStorm(camera.ray,camera.stormSpan,camera.storm,.5);
+    // Integrate at most two local cells, then composite against the deck.
+    // Retaining the second span avoids replacing a visible bank with clear
+    // air when a foreground lobe slides past it.
+    [loop] for (uint layer=0;layer<2;++layer) {
+        const float2 span=layer==0?camera.backStormSpan:camera.stormSpan;
+        if (span.y<=span.x) continue;
+        const uint slot=layer==0?camera.backStorm:camera.storm;
+        const StormLighting storm=traceStorm(camera.ray,span,slot,.5);
         result.distances.w+=storm.steps;
         if (storm.distance>0) {
             const bool inFront=result.light.a>=.99998 || storm.distance<result.distances.x;

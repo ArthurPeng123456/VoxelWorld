@@ -55,6 +55,7 @@ struct RenderSettings {
     double cloudBaseKm{6}, cloudThicknessKm{8}, cloudCoverage{0.5}, cloudDensity{1};
     double cloudWeatherKm{1400}, cloudFormationKm{45}, cloudWindSpeed{25};
     double cloudDetailStrength{1}, cloudSelfShadowStrength{1}, cloudStormStrength{};
+    double cloudSeaStrength{};
     bool taaEnabled{true}, cloudTemporalEnabled{true};
     int taaSamples{16}, cloudSampling{1}; // Full / two-phase checkerboard / four-phase 2x2.
     double taaHistoryWeight{0.9}, taaJitter{1}, taaVarianceGamma{1.25}, taaDepthThreshold{0.01};
@@ -128,7 +129,8 @@ inline constexpr std::array cloudParameters{
     RenderParameter{L"--cloud-wind-speed", L"Wind speed (m/s)", &RenderSettings::cloudWindSpeed, 0, 300},
     RenderParameter{L"--cloud-detail", L"Fine detail strength", &RenderSettings::cloudDetailStrength, 0, 2},
     RenderParameter{L"--cloud-self-shadow", L"Self-shadow strength", &RenderSettings::cloudSelfShadowStrength, 0, 2},
-    RenderParameter{L"--cloud-storm-strength", L"Cumulonimbus strength", &RenderSettings::cloudStormStrength, 0, 1}
+    RenderParameter{L"--cloud-storm-strength", L"Cumulonimbus strength", &RenderSettings::cloudStormStrength, 0, 1},
+    RenderParameter{L"--cloud-sea-strength", L"Large cloud systems", &RenderSettings::cloudSeaStrength, 0, 1}
 };
 inline constexpr std::array taaParameters{
     RenderParameter{L"--taa-history", L"History weight", &RenderSettings::taaHistoryWeight, 0, 0.98},

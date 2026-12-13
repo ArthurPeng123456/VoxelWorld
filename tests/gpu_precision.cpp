@@ -72,6 +72,30 @@ int main(int argc, char** argv) {
                 previousVariance = variance;
             }
         }
+        {
+            const CloudWeatherKey key{TerrainPreset::Ecology,42};
+            const auto weather=makeCloudWeather(key);
+            const auto repeat=makeCloudWeather(key);
+            const auto reseeded=makeCloudWeather({key.terrain,key.seed+(1ull<<32)});
+            const auto mars=makeCloudWeather({TerrainPreset::Mars,key.seed});
+            if (weather.mips.size()!=9 || weather.mips.front().edge!=256 || weather.mips.back().edge!=1)
+                throw std::runtime_error("Planet weather cube mip chain is incomplete");
+            for (std::size_t level=0;level<weather.mips.size();++level) {
+                const auto& mip=weather.mips[level];
+                if (mip.rgba.size()!=6*mip.edge*mip.edge*4 || mip.rgba!=repeat.mips[level].rgba)
+                    throw std::runtime_error("Planet weather cube faces or deterministic seed failed");
+            }
+            const auto& surface=weather.mips.front().rgba;
+            if (surface==reseeded.mips.front().rgba || surface==mars.mips.front().rgba)
+                throw std::runtime_error("Planet weather ignores the world preset or the high seed bits");
+            std::size_t dense=0,clear=0;
+            for (std::size_t i=0;i<surface.size();i+=4) {
+                dense+=surface[i]>197;
+                clear+=surface[i]<29;
+            }
+            if (dense<4000 || clear<4000)
+                throw std::runtime_error("Ecology weather must contain both broad clouds and clear regions");
+        }
         const bool hardware = argc > 1 && std::string(argv[1]) == "--hardware";
         ComPtr<ID3D11Device> device;
         ComPtr<ID3D11DeviceContext> context;
@@ -133,7 +157,7 @@ int main(int argc, char** argv) {
         const Vec sun = unit(Vec{0.45, 0.25, 0.86});
         constexpr RenderSettings defaults;
         constexpr auto air = atmosphereDimensions(defaults);
-        float camera[240]{};
+        float camera[332]{};
         camera[11] = 1; // Atmosphere enabled, matching the viewer default.
         camera[24] = float(sun.x); camera[25] = float(sun.y); camera[26] = float(sun.z);
         camera[36] = float(planetRadius); camera[37] = float(planetRadius + air.thickness);

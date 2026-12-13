@@ -36,7 +36,8 @@ float cloudGroundShadow(float3 position) {
     float root = sqrt(max(0, b * b - c));
     float t = b < 0 ? root - b : -c / max(1, root + b);
     float3 p = position + sunlight.xyz * t;
-    float cover = max(orographicCloud(p),cloudWeather(p + cloudRotationOffset(p, cloudWind.xy), 5000).x);
+    const float3 advected=p+cloudRotationOffset(p,cloudWind.xy);
+    float cover=max(orographicCloud(p),max(cloudWeather(advected,5000).x,largeCloudWeather(advected,5000).x));
     float optical = cover * (cloudLayer.y - cloudLayer.x) * cloudLayer.w * 0.45;
     const float3 relative=(position-planetEyeHi.xyz)-planetEyeLo.xyz;
     return (.25+.75*exp(-optical))*stormGroundShadow(relative);
