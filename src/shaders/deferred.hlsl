@@ -206,6 +206,15 @@ float4 deferredPS(Sky input) : SV_Target {
     float3 halfVector = normalize(sunlight.xyz + eyeDirection);
     float specular = pow(saturate(dot(normal, halfVector)), lerp(96, 8, roughness)) * 0.08;
     float3 radiance = albedo * (0.12 + 1.8 * diffuse * shadow) + specular * shadow;
+    [branch] if (terrainParams.x>2.5 && code<252 && roughness<.61) {
+        const float ice=(1-smoothstep(.39,.61,roughness))*smoothstep(.024,.085,albedo.b-albedo.r);
+        const float grazing=1-saturate(dot(normal,eyeDirection));
+        const float fresnel=.021+.43*grazing*grazing*grazing*grazing*grazing;
+        const float3 radial=normalize(planetEyeHi.xyz+(planetEyeLo.xyz+relative));
+        const float sky=smoothstep(-.24,.78,dot(reflect(viewDirection,normal),radial));
+        const float daylight=smoothstep(-.12,.23,dot(radial,sunlight.xyz));
+        radiance+=ice*fresnel*sky*daylight*float3(.19,.32,.46);
+    }
     if (code == 253) {
         float facing = saturate(dot(normal, eyeDirection));
         float rim = 1 - facing;
@@ -216,6 +225,20 @@ float4 deferredPS(Sky input) : SV_Target {
     return float4(compositeLandscapeAir(radiance * transmittance + inscatter, uv, viewDirection, distance), 1);
 }
 float4 linePS(Surface input) : SV_Target { return float4(input.material.rgb * 2, 0); } // Reactive debug overlay.
+
+float4 modelStudioPS(Sky input) : SV_Target {
+    const int3 pixel=int3(int2(input.clip.xy),0);
+    const float4 normal=resolvedMaterialNormal.Load(pixel);
+    if (gDepth.Load(pixel)<=0 || normal.w<=0)
+        return float4(lerp(float3(.017,.023,.033),float3(.046,.058,.074),1-input.clip.y/renderParams.y),1);
+    const float3 albedo=resolvedMaterialColor.Load(pixel).rgb;
+    const float3 n=normalize(normal.xyz);
+    const float nl=dot(n,sunlight.xyz);
+    const float leaf=round(gAlbedo.Load(pixel).a*255)==252?.16:0;
+    const float3 eye=-normalize(cameraRay(input.clip.xy/renderParams.xy));
+    const float specular=.048*pow(saturate(dot(n,normalize(eye+sunlight.xyz))),lerp(64,6,saturate(normal.w)));
+    return float4(albedo*(.36+1.24*saturate(nl)+leaf*saturate(-nl))+specular,1);
+}
 
 // ACES filmic fit (Narkowicz), then linear -> sRGB. Applied exactly once.
 float toSrgb(float x) { return x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1.0 / 2.4) - 0.055; }

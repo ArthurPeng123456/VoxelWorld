@@ -19,7 +19,8 @@ static_assert(sizeof(EcologyVertex) == 40);
 struct EcologyPivot {
     float center[3], response;
     std::uint32_t parent;
-    float phase, flutter, padding{};
+    float phase, flutter;
+    std::uint32_t level{};
 };
 static_assert(sizeof(EcologyPivot) == 32);
 
@@ -30,7 +31,8 @@ struct EcologyMeshes {
     std::array<EcologyMeshRange, ecologyTiers * plantKinds> ranges;
 };
 EcologyMeshes makeEcologyMeshes();
-std::shared_ptr<const ModelAsset> makeEcologyCollisionAsset(PlantKind kind);
+EcologyMeshes makeEcologyMesh(PlantKind kind, unsigned tier);
+std::shared_ptr<const ModelAsset> makeEcologyCollisionAsset(PlantKind kind, double finest = 0, double coarsest = 0);
 ModelTransform ecologyModelTransform(const EcologyGpuInstance& instance);
 
 struct EcologyTextureLevel { unsigned edge; std::vector<std::uint8_t> pixels; };

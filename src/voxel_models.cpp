@@ -173,6 +173,7 @@ ModelAsset::~ModelAsset() = default;
 
 const Box& ModelAsset::bounds() const { return data_->box; }
 const std::filesystem::path& ModelAsset::source() const { return data_->source; }
+const std::vector<Triangle>& ModelAsset::sourceTriangles() const { return data_->triangles; }
 double ModelAsset::finestSpacing() const { return data_->finest; }
 double ModelAsset::coarsestSpacing() const { return data_->coarsest; }
 

@@ -108,6 +108,18 @@ python scripts/validate-cloud-flight.py results-cloud-flight
 
 回放记录五种配置各 209 帧。GPU 时间分为云积分和云重建，后者包含无效历史触发的补采样。对照固定轨道和云内镜头，以及同路线的全采样结果检测时序噪点。两组太阳方向截图验证自阴影改变光照且保持不透明度。原始数据保存在输出目录的 `cloud-flight.csv`，指标汇总在 `cloud-flight-metrics.json`。
 
+### 离线运镜导出
+
+可将 `forest`（绕林地树木推进）、`alpine`（峡谷与雪山航线）或 `cloud`（轨道到云层往返）导出为 PNG 序列。分辨率由 `--flight-resolution` 指定，FPS 和时长由 `--flight-fps`、`--flight-seconds` 指定。导出画面不包含查看器工具栏，分辨率独立于窗口大小。相机、云和风动按帧计算，地形生成或 PNG 写盘耗时不会造成跳帧。
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --export-flight results-forest-flight --flight-route forest --flight-resolution 1920x1080 --flight-fps 60 --flight-seconds 8 --clipmap off --voxel-density 0.5 --invokers 1
+```
+
+输出从 `frame-000000.png` 连续编号。帧数按时长乘 FPS 取最近整数。`flight.json` 记录实际宽高、FPS、帧数和时长，`trajectory.csv` 记录每帧时间及相机位置和朝向。可直接将 PNG 序列按清单中的 FPS 导入视频编辑器。
+
+加上 `--flight-trajectory <trajectory.csv>` 可以复用之前导出的相机位置和朝向，用于同机位对照。
+
 ### TAA 与体积云时域重建
 
 默认开启 TAA，流程为 G-buffer → 地表材质/可选图集 → 云积分与云时域重建 → 延迟 HDR 光照 → 场景 TAA → 输出锐化、曝光与色调映射。投影采用 Halton(2,3) 亚像素抖动，可选择 8 / 16 / 32 帧周期，默认 16 帧、1 像素范围。场景历史在未曝光的线性 HDR 空间累积，使用深度和材质拒绝、YCoCg 邻域与方差裁剪、亮度加权混合，以及随运动降低的历史权重。锐化仅作用于最终输出，不反馈到历史。
@@ -348,6 +360,18 @@ Overview 的 `SDF build threads` 显示实时活跃数量、有效上限、自�
 
 ### 模型体素与地面寻路
 
+#### 独立模型查看器
+
+`VoxelModelViewer.exe` 可以检查内置树木、灌木、岩块，也可以用 **Open OBJ** 打开封闭网格。拖动鼠标环绕，滚轮改变距离。**Source mesh** 显示原网格，内置植被可以单独切换渲染 LOD 和风动。**Voxel surface** 显示 HashDAG 零等值面，**Voxel slice** 可以沿 X、Y、Z 轴移动切片，蓝色表示实心格，橙色表示表面格。
+
+在 **Finest** 和 **Coarsest** 输入模型局部体素间隔（米），点击 **Apply** 后由后台重建。**Voxel LOD** 按二倍间隔选择档位。底栏显示实际间隔、砖块数、体素内存和预览三角形数。树、灌木的体素预览显示木质碰撞体，原网格视图可以查看完整叶片。查看器参数作用于当前预览。场景导入时可用 `--model-spacing` 和 `--model-coarsest-spacing` 设置相同参数。
+
+```powershell
+.\build-windows-native\Release\VoxelModelViewer.exe
+.\build-windows-native\Release\VoxelModelViewer.exe .\examples\voxel-models\bridge.obj
+.\build-windows-native\Release\VoxelModelViewer.exe --capture results-model-viewer
+```
+
 目前支持封闭的 Wavefront OBJ，单位为米，局部 +Z 朝上。三角面和凸多边形面可直接导入，凹面和非平面面先三角化。可以用 `examples/voxel-models/bridge.obj` 和 `doorway.obj` 测试上下层和门洞。
 
 ```powershell
@@ -376,13 +400,13 @@ F11 分两次拾取起终点，显示 30 m 内的区域寻路预览，F12 清除
 .\build-windows-native\Release\VoxelWorldViewer.exe --terrain ecology --clipmap off --voxel-density 0.5 --invokers 5
 ```
 
-`Ctrl+1` 到 `Ctrl+5` 将当前 Invoker 和观察视角带到草原、森林、雪地、荒漠和戈壁的种子落点。生态有 22 类程序生成资产。草原里的银穗芒、羽扇豆和一枝黄花随成片群落出现，潮湿地带长有灯芯草和鸢尾。暖湿山脚可出现琥珀色槭树和垂柳，前者采用低展树冠，后者用多级下垂小枝塑造冠缘。蕨类近景单独建模羽片。树冠使用带叶脉的透明切片、分支网格和分层树皮贴图。
+`Ctrl+1` 到 `Ctrl+5` 将当前 Invoker 和观察视角带到草原、森林、雪地、荒漠和戈壁的种子落点。生态有 22 类程序生成资产。草原里的银穗芒、羽扇豆和一枝黄花随成片群落出现，潮湿地带长有灯芯草和鸢尾。暖湿山脚可出现琥珀色槭树和垂柳，前者采用低展树冠，后者用多级下垂小枝塑造冠缘。树和灌木的近景有独立的叶片、松针和果实，叶缘、弯曲和中央叶脊由几何构成。根部到枝条使用连续变截面网格，树皮沟槽由几何与贴图共同表现。中远景用同一套分枝位置和透明叶簇控制三角形数。
 
 开阔草原上灌木集中在少数斑块，连片草层覆盖斑块之间的空地。近地镜头额外加载以 20 m 瓦片划分的高密度草层，湿暖平缓地带近景约有 80 根草叶/平方米。草种的三档网格都由封闭的三维草叶组成，折弯叶身沿截面收尖，简化档减少叶片和截面数量。远处地表色块采用与植物布点一致的球面相位，保留大片银穗和紫花的颜色趋势。
 
-DX12 计算着色器做视锥、距离剔除和近、中、远三档分桶，用 `ExecuteIndirect` 实例绘制。高密度草层在 8–13 m、22–34 m 两个交叠带切换模型，各簇在约 30–74 m 内错开淡出。草叶法线随像素足迹逐步接近承载坡面的方向，地表保留草簇尺度的明暗。基础草簇最远约 305 m，随后由连续的地表草甸材质延伸到地平线。蕨类和灌木最远约 533 m，树木约 1,000 m，石块约 493 m。瓦片入驻与退场用约 2.1 秒的曲线，距离和 LOD 交界使用物体空间抖动过渡。
+DX12 计算着色器做视锥、距离剔除和近、中、远三档分桶，用 `ExecuteIndirect` 索引实例绘制。各物种的顶点、索引和枢轴共用 GPU 本地缓冲。高面数树木在 10–24 m 过渡到中档，蕨类和灌木在 5–13 m 过渡。高密度草层在 8–13 m、22–34 m 两个交叠带切换模型，各簇在约 30–74 m 内错开淡出。草叶法线随像素足迹逐步接近承载坡面的方向，地表保留草簇尺度的明暗。基础草簇最远约 305 m，随后由连续的地表草甸材质延伸到地平线。蕨类和灌木最远约 533 m，树木约 1,000 m，石块约 493 m。瓦片入驻与退场用约 2.1 秒的曲线，距离和 LOD 交界使用物体空间抖动过渡。
 
-草浪由约 33 m 波长的行进阵风驱动，覆盖多簇草叶的波峰约以 7 m/s 向前推进。较短的阵风在同一风场里调制摆幅和侧摆。局部风向投影到星球切平面，草根保持原位，越靠近叶尖弯曲越明显。远处草甸材质共用世界坐标风场，并按像素覆盖范围逐步滤除过细的波纹。CPU 用双精度计算相机位置的风场相位，相机移动时阵风仍沿地面传播。树木的叶片和分枝沿枢轴层级继承运动，植被前一帧姿态用于 TAA 运动向量，可用 `--no-ecology-wind` 做静止对照。[分层风动参考](https://blog.playstation.com/?p=345372) · [枢轴动画参考](https://dev.epicgames.com/documentation/unreal-engine/pivot-painter-tool-2-0-in-unreal-engine)
+草浪由约 33 m 波长的行进阵风驱动，覆盖多簇草叶的波峰约以 7 m/s 向前推进。较短的阵风在同一风场里调制摆幅和侧摆。局部风向投影到星球切平面，草根保持原位，越靠近叶尖弯曲越明显。远处草甸材质共用世界坐标风场，并按像素覆盖范围逐步滤除过细的波纹。CPU 用双精度计算相机位置的风场相位，相机移动时阵风仍沿地面传播。每一档树木和灌木的叶片都沿树干、主枝、小枝、叶片四层枢轴继承风动。计算着色器为可见实例求球面风场，顶点着色器用枢轴表计算当前姿态、上一帧姿态和阴影姿态。可用 `--no-ecology-wind` 做静止对照。[分层风动参考](https://blog.playstation.com/?p=345372) · [枢轴动画参考](https://dev.epicgames.com/documentation/unreal-engine/pivot-painter-tool-2-0-in-unreal-engine)
 
 Ecology 的 CSM 默认为每级 4096 × 4096。草地近处用沿阳光方向的六步屏幕空间探针解析细叶阴影，逐步交接到地表草冠覆盖率估算的遮光。交接同时考虑约 11–56 m 的距离带、像素覆盖范围和屏幕边缘，草丛离开近场时远处仍保留草冠遮光。树木、灌木和岩块使用 CSM 与远景距离代理，约 105–180 m 开始交接，到约 1,060 m 渐出。可用 `--shadow-resolution` 更改 CSM 分辨率，`--no-ecology-contact-shadows` 关闭近处细叶阴影，`--no-ecology-distance-shadows` 关闭远景树冠等代理。
 
@@ -408,12 +432,20 @@ Ecology 的 CSM 默认为每级 4096 × 4096。草地近处用沿阳光方向的
 
 生成时另存几何重建误差的最大值金字塔。自适应 HashDAG 使用块的覆盖范围查误差，自动给沟壑和陡坡增加必要的 1–512 m 档覆盖。以 Invoker 为数据源的选层也能读取同一误差，摄像机可按更远的视距取用该数据。Clipmap 查同一误差并按档调整山区视点窗口。Invoker 近场精度及 LOD0 范围继续取用户设置。发布山区替换网格时，GPU 在约 0.42 秒内用互补覆盖率切换新旧地形，主视图和 CSM 共用同一进度。重叠保留一代旧页，额外 GPU 顶点缓冲预算为 160 MiB。大批次超出预算时，整批网格直接发布。
 
-地表按草甸、碎石、裸岩和雪冰四层着色。纬度和湿度给出雪线，坡度、坡向和多尺度地表斑块决定雪、岩和植被在局部的分布。近处用材质高度微调交界、叠加碎石及岩层法线，远处按像素足迹滤掉变得过细的纹理，同时保留山体的岩层与裸岩色块。
+山峰按各自种子方向生成副角峰。岩壁用四档不规则岩块接缝生成高差，裂隙和错台参与同一套 SDF、网格与碰撞采样。体素间隔变粗时逐渐滤掉较细的岩块，粗细网格接边使用同一套采样。
+
+地表按草甸、碎石、裸岩和雪冰四层着色。纬度和湿度给出雪线，坡度、坡向和多尺度地表斑块决定雪、岩和植被在局部的分布。贴近雪线的背风陡壁有局部致密冰层，裂纹、气泡霜和掠射光改变冰面的颜色与粗糙度。远处按像素足迹过滤细纹，保留山体的岩层与裸岩色块。
 
 谷雾以峡谷当地坐标计算，通过沿视线积分得到消光和散射。雾层贴着谷底和弯道变化，并受前方深度遮挡。可用 `--no-ecology-valley-fog` 查看关雾结果。`--capture-alpine` 生成谷底、崖缘、云上和岩壁近景，并保存地形剖面、按海拔统计的植被和碎石实例，以及雾开关对照。
 
 ```powershell
 .\build-windows-native\Release\VoxelWorldViewer.exe --capture-alpine results-ecology-alpine --clipmap off --invokers 1 --voxel-density 0.5 --lod0-range 64 --no-vsync
+```
+
+`--capture-alpine-cliff <目录>` 自动选择雪线附近的陡壁，保存近景截图、管线诊断、锚点处的网格间隔和相机到锚点的距离。可用 `--flight-resolution` 指定输出分辨率。
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --capture-alpine-cliff results-alpine-cliff --flight-resolution 1280x720 --clipmap off --invokers 1 --voxel-density 0.125 --lod0-range 128 --no-vsync
 ```
 
 `--capture-alpine-flight <目录>` 记录连续飞行时的渲染帧时间、地形发布次数和重叠绘制的旧页数。

@@ -138,12 +138,52 @@ int main() {
             const auto fine=slope.sampleRills(position,10500,0,true,.5);
             check(deepest>.01 && fine.depth==deepest && filtered.depth==0 && filtered.dx==0 && filtered.dy==0,
                   "coarse geometry removes unresolved rills while preserving the near field");
+            double fineRelief=0,fineGradient=0;
+            for (int i=-72;i<=72;++i) {
+                const double x=i*1.37,y=-192.08+i*.29;
+                const auto joint=slope.sampleJointedRock(x,y,0,true,.125);
+                const auto broad=slope.sampleJointedRock(x,y,0,true,12);
+                const auto unresolved=slope.sampleJointedRock(x,y,0,true,256);
+                const auto left=slope.sampleJointedRock(x-.001,y,0,false,.125);
+                const auto right=slope.sampleJointedRock(x+.001,y,0,false,.125);
+                const auto down=slope.sampleJointedRock(x,y-.001,0,false,.125);
+                const auto up=slope.sampleJointedRock(x,y+.001,0,false,.125);
+                check(std::abs(joint.dx-(right.height-left.height)*500)<.015 &&
+                      std::abs(joint.dy-(up.height-down.height)*500)<.015,
+                      "jointed bedrock mesh normals track the generated height on both axes");
+                check(unresolved.height==0 && unresolved.dx==0 && unresolved.dy==0,
+                      "fully unresolved bedrock bands contribute no height or normal");
+                fineRelief=std::max(fineRelief,std::abs(joint.height-broad.height));
+                fineGradient=std::max(fineGradient,std::hypot(joint.dx-broad.dx,joint.dy-broad.dy));
+            }
+            check(fineRelief>1.5 && fineGradient>.35,
+                  "resolved rock fractures add relief at close range in addition to shading");
+            AlpineRegion::ReliefSamples narrowRidges{};
+            constexpr int pitchCells=AlpineRegion::drainageCells;
+            constexpr double pitch=2*AlpineRegion::reach/pitchCells;
+            narrowRidges[20*pitchCells+14]=312;
+            slope.routeDrainage(elevations,&narrowRidges);
+            check(slope.reliefError(14.5*pitch-AlpineRegion::reach,20.5*pitch-AlpineRegion::reach,.5)>=312,
+                  "LOD error preserves narrow relief between drainage vertices");
         }
         check(first.alpineRegions().size()>125,"mountain ranges populate the globe");
         std::array<unsigned,8> regionsPerOctant{};
-        unsigned summitsAboveSnowline=0;
+        std::array<unsigned,8> dividesPerOctant{};
+        unsigned summitsAboveSnowline=0, sharpDivides=0;
         for (const auto& r:first.alpineRegions()) {
-            ++regionsPerOctant[(r.up.x>=0)+2*(r.up.y>=0)+4*(r.up.z>=0)];
+            const auto octant=(r.up.x>=0)+2*(r.up.y>=0)+4*(r.up.z>=0);
+            ++regionsPerOctant[octant];
+            dividesPerOctant[octant]+=r.divideCount;
+            for (unsigned j=0;j<r.divideCount;++j) {
+                const auto& d=r.divides[j];
+                const Vec across=unit(Vec{d.dy,-d.dx,0});
+                const Vec center{d.x+.5*d.dx+across.x*.92*d.bend,d.y+.5*d.dy+across.y*.92*d.bend,0};
+                const auto side=across*(.7/d.invWidth);
+                const auto high=first.elevation(r.direction(center.x,center.y));
+                const auto left=first.elevation(r.direction(center.x-side.x,center.y-side.y));
+                const auto right=first.elevation(r.direction(center.x+side.x,center.y+side.y));
+                if (high-std::max(left,right)>90) ++sharpDivides;
+            }
             for (unsigned j=0;j<r.summitCount;++j) {
                 const auto dir=r.direction(r.summits[j].x,r.summits[j].y);
                 const auto height=first.elevation(dir);
@@ -152,6 +192,10 @@ int main() {
         }
         check(*std::min_element(regionsPerOctant.begin(),regionsPerOctant.end())>8 && summitsAboveSnowline>80,
               "snow mountains occur across planetary octants");
+        check(*std::min_element(dividesPerOctant.begin(),dividesPerOctant.end())>12 && sharpDivides>80,
+              "connected glacial ridges occur worldwide with measurable drop on both sides");
+        std::cout << "Alpine provinces " << first.alpineRegions().size() << ", sharp saddle cross-sections "
+                  << sharpDivides << ", provinces with snowline summits " << summitsAboveSnowline << ".\n";
         const auto low=first.climate(unit(Vec{1,0,1}),700);
         check(low.snowline>2000 && low.biome()!=Biome::Snow && first.climate({1,0,0},700).snowline>4500,
               "700 meter temperate terrain lies below permanent snow and tropical snow starts higher");
@@ -266,16 +310,31 @@ int main() {
             for (unsigned tier=0; tier<ecologyTiers; ++tier) checkSolidGrass(meshes,meshes.ranges[tier*plantKinds+kind]);
         }
         const auto tree = unsigned(PlantKind::Broadleaf);
-        for (unsigned kind=0; kind<plantKinds; ++kind) if (ecologyTree(PlantKind(kind))) {
+        for (unsigned kind=0; kind<plantKinds; ++kind) if (ecologyTree(PlantKind(kind)) ||
+            (kind>=unsigned(PlantKind::Fern) && kind<=unsigned(PlantKind::BerryShrub))) {
             check(meshes.ranges[kind].count > meshes.ranges[plantKinds+kind].count &&
                   meshes.ranges[plantKinds+kind].count > meshes.ranges[2*plantKinds+kind].count,
-                  "tree has three distinct geometric LODs");
+                  "each woody species has three distinct geometric LODs");
+            for (unsigned tier=0;tier<ecologyTiers;++tier) {
+                const auto range=meshes.ranges[tier*plantKinds+kind];
+                unsigned leaves=0;
+                for (unsigned i=range.first;i<range.first+range.count;++i) {
+                    const auto& vertex=meshes.vertices[i];
+                    const auto material=EcologySurface(vertex.surfaceAndPivot>>16);
+                    if (material==EcologySurface::Bark || material==EcologySurface::BirchBark) continue;
+                    ++leaves;
+                    check(meshes.pivots[vertex.surfaceAndPivot&65535].level==4,
+                          "all woody foliage inherits a four-level pivot chain");
+                }
+                check(leaves>0, "every woody LOD retains a canopy");
+            }
         }
         unsigned maxDepth = 0;
         for (unsigned i=1;i<meshes.pivots.size();++i) {
             check(meshes.pivots[i].parent < i, "pivot hierarchy is acyclic");
             unsigned depth = 0;
             for (unsigned node=i;node;node=meshes.pivots[node].parent) ++depth;
+            check(depth==meshes.pivots[i].level,"GPU hierarchy level agrees with the parent chain");
             maxDepth = std::max(maxDepth,depth);
         }
         check(maxDepth >= 3 && maxDepth <= 4, "tree vertices inherit trunk, branch and leaf motion");

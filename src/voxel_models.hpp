@@ -31,6 +31,7 @@ public:
 
     const Box& bounds() const;
     const std::filesystem::path& source() const;
+    const std::vector<Triangle>& sourceTriangles() const;
     double finestSpacing() const;
     double coarsestSpacing() const;
     std::shared_ptr<const ModelVoxelLod> voxelLod(double localSpacing) const;

@@ -28,6 +28,7 @@ struct Camera {
     std::optional<float> foliageTime;
     std::optional<AlpineAtmosphereRegion> alpineRegion;
     std::optional<std::uint32_t> selectedEcologyIndex;
+    std::optional<unsigned> ecologyPreviewLod;
 };
 
 struct EcologyDrawStats {
@@ -74,7 +75,8 @@ struct SurfaceMaterialEdit { Vec center; double radius{3}; unsigned layer{}; dou
 
 class Dx12Renderer {
 public:
-    Dx12Renderer(HWND window, bool forceWarp, bool debug = false);
+    enum class Mode { Planet, Studio };
+    Dx12Renderer(HWND window, bool forceWarp, bool debug = false, Mode mode = Mode::Planet);
     ~Dx12Renderer();
     void setTerrain(const std::vector<Vertex>& terrain);
     bool usingTerrainPages() const;
@@ -97,6 +99,7 @@ public:
     void enableCloudGpuTiming();
     void setMaterialEdits(const std::vector<SurfaceMaterialEdit>& edits);
     void setFramePipelining(bool enabled);
+    void setCaptureResolution(unsigned width, unsigned height);
     void draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture = {}, bool inspectPipeline = false);
     RenderDiagnostics diagnostics() const;
     CloudGpuTiming cloudGpuTiming() const;

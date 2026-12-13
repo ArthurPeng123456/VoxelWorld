@@ -6,7 +6,7 @@ struct EcologyInstance {
 };
 struct EcologyJoint {
     float3 center; float response;
-    uint parent; float phase, flutter, padding;
+    uint parent; float phase, flutter; uint level;
 };
 struct VisiblePlant {
     float3 wind; uint index;
@@ -39,9 +39,9 @@ PlantRanges ecologyRanges(uint kind,float shade) {
     } else if (kind < 5) {
         range.nearBand=float2(12,20); range.farBand=float2(43,69); range.cutoff=305;
     } else if (kind < 9) {
-        range.nearBand=float2(49,89); range.farBand=float2(155,275); range.cutoff=533;
+        range.nearBand=float2(5,13); range.farBand=float2(125,233); range.cutoff=533;
     } else if (ecologyTree(kind)) {
-        range.nearBand=float2(66,123); range.farBand=float2(238,416); range.cutoff=1000;
+        range.nearBand=float2(10,24); range.farBand=float2(187,345); range.cutoff=1000;
     } else if (kind >= 15) {
         range.nearBand=float2(14,22); range.farBand=float2(43,70); range.cutoff=265;
     } else {
@@ -74,7 +74,7 @@ float3 planetaryWind(EcologyInstance item, float3 radial, float time, float3 rig
 }
 
 void ecologyAppend(uint command, VisiblePlant input) {
-    const uint offset = 24 * command;
+    const uint offset = 28 * command;
     uint index;
     ecologyArgs.InterlockedAdd(offset+12,1,index);
     ecologyCompact[ecologyArgs.Load(offset)+index]=input;
@@ -118,7 +118,9 @@ void ecologyCullCS(uint3 thread : SV_DispatchThreadID) {
         }
     }
     const uint kinds=(uint)ecologyParams.w;
-    if (visible) {
+    if (visible && ecologySelection.y!=0) {
+        ecologyAppend((ecologySelection.y-1)*kinds+item.kind,record);
+    } else if (visible) {
         if (d2<range.nearBand.y*range.nearBand.y) ecologyAppend(item.kind,record);
         if (d2>range.nearBand.x*range.nearBand.x && d2<range.farBand.y*range.farBand.y)
             ecologyAppend(kinds+item.kind,record);
@@ -172,8 +174,9 @@ void bendPlant(uint pivot, float3 wind, float time, inout float3 p, inout float3
     const float3 axis=float3(-wind.y,wind.x,0)/force;
     [loop] for (uint depth=0; depth<4 && pivot!=0; ++depth) {
         const EcologyJoint joint=ecologyJoints[pivot];
-        const float phase=joint.phase+time*(1.93+joint.flutter*9.3);
-        const float wiggle=sin(phase)*joint.flutter;
+        // A shared trunk sway, followed by faster branch, shoot and leaf motion.
+        const float speed=joint.level==1 ? .83 : joint.level==2 ? 1.61 : joint.level==3 ? 3.8 : 7.9;
+        const float wiggle=sin(joint.phase+time*speed)*joint.flutter;
         const float3 bentAxis=normalize(axis+float3(axis.y,-axis.x,.35)*wiggle);
         float s,c;
         sincos(force*joint.response*(.76+wiggle+.13*sin(time*2.04+joint.phase)),s,c);
@@ -220,7 +223,7 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     const float pixelMeters=distance/(.5*renderParams.y*projection.y);
     const float filter=grass?smoothstep(.011,.076,pixelMeters)*.94:smoothstep(.011,.13,pixelMeters)*.35;
     const float sheen=grass ? .93+.13*saturate(length(record.wind.xy)) : 1;
-    const bool solidLeaf=grass || ((item.kind==5 || item.kind==11) && input.keys>>16==0);
+    const bool solidLeaf=grass || ((item.kind>=5 && item.kind<=8 || ecologyTree(item.kind)) && input.keys>>16==0);
     const bool rock=item.kind>=12 && item.kind<=14;
     result.identity = rock || ecologyTree(item.kind) ? ecologyPixelTag | record.index : 0;
     const uint climate=rock?uint(item.shade):0;
@@ -233,6 +236,11 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     result.blend=float4(ecologyLife(item)*(1-smoothstep(range.cutoff*(grass?.49:.73),range.cutoff,distance)),
                         1-smoothstep(range.nearBand.x,range.nearBand.y,distance),
                         1-smoothstep(range.farBand.x,range.farBand.y,distance),item.yaw);
+    if (ecologySelection.y!=0) {
+        result.blend.x=ecologyLife(item);
+        result.blend.y=ecologySelection.y==1?1:0;
+        result.blend.z=ecologySelection.y==3?0:1;
+    }
     result.uv=input.uv;
     result.surface=input.keys>>16;
     result.tier=primitiveCount;

@@ -1,5 +1,7 @@
 #include "terrain.hpp"
 #include <atomic>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 
 namespace voxel {
 namespace {
@@ -18,8 +20,8 @@ constexpr unsigned alpineBinCount = alpineBins*alpineBins*alpineBins;
 constexpr double alpineSearchReach = 128000;
 struct RockBand { double period, relief; Vec offset; };
 constexpr RockBand alpineRockBands[]{
-    {1680,106,{23,91,61}}, {632,36,{72,31,94}}, {191,18,{96,54,28}},
-    {54,6.2,{56,13,82}}, {13.5,2.1,{15,68,47}}, {2.65,.42,{36,21,87}}
+    {1680,154,{23,91,61}}, {632,53,{72,31,94}}, {191,23,{96,54,28}},
+    {54,7.6,{56,13,82}}, {13.5,2.25,{15,68,47}}, {2.65,.42,{36,21,87}}
 };
 
 int alpineBinCoordinate(double value) { return std::clamp(int((value+1)*alpineBins*.5),0,alpineBins-1); }
@@ -53,32 +55,74 @@ AlpineSample alpineProfile(const AlpineRegion& region, double x, double y, doubl
     for (unsigned i=0;i<region.summitCount;++i) {
         const auto& s=region.summits[i];
         const double dy=(y-s.y)/s.along, dx=(x-s.x)/s.across+s.shear*dy;
-        if (std::abs(dx)>1.01 || std::abs(dy)>1.01) continue;
-        // Oblique ribs taper into a rounded few-meter summit, with steep faces on either side.
+        if (std::abs(dx)>1.38 || std::abs(dy)>1.38) continue;
         const double shoulder=dx+(s.shear+.44)*dy;
-        const double distance=std::sqrt(dx*dx+dy*dy+.018*dx*dy+0.000006)+
-                              .12*std::abs(shoulder)+.077*std::abs(dy-.64*dx);
+        const double r=std::sqrt(dx*dx+dy*dy+.018*dx*dy+0.000006);
+        const double u=dx*s.crestCos+dy*s.crestSin,v=dy*s.crestCos-dx*s.crestSin;
+        const double qx=u/r,qy=v/r;
+        // A small bend in each sector keeps arêtes from radiating as straight,
+        // evenly spaced spokes. Cirques cut the wall between two neighbouring crests.
+        const double axis=std::clamp(qx+.21*r*qy*qy-.17*r*r*qy,-1.0,1.0);
+        const double sector=axis*(4*axis*axis-3)+.22*qy+.11*qy*qx;
+        const double crest=smooth(.24,.91,sector);
+        const double bowl=1-smooth(-.68,.30,sector);
+        const double glac=s.glacial*smooth(.012,.11,r);
+        const double distance=r*(1+glac*(.15*bowl-.30*crest))+
+                              .081*std::abs(shoulder)+.055*std::abs(dy-.64*dx);
         if (distance>=1) continue;
         const double t=1-distance;
         const double buttress=smooth(.14,.33,t)*(1-smooth(.54,.84,t))*
                                (1-smooth(.07,.39,std::abs(shoulder)));
-        const double peak=s.relief*(t*(.29+.71*t)+.063*buttress);
+        // Steep upper headwall, then a longer concave apron into the valley.
+        const double cirque=smooth(.17,.37,r)*(1-smooth(.52,.84,r))*bowl;
+        double height=t*(.31+.69*t)+.063*buttress-glac*.179*cirque;
+        if (r<.83 && s.glacial>.10) {
+            // Subsidiary horns share the underlying divide but are displaced
+            // from its axis. Their sharp crowns sit above a broader rock apron.
+            const double a=u-(.29+.08*s.shear),b=v-(.13+.058*s.crestCos);
+            const double c=u+(.32-.075*s.shear),d=v+(.12-.078*s.crestSin);
+            const double first=1-std::sqrt(4.9*a*a+11.8*b*b+4.1*a*b+.00018);
+            const double second=1-std::sqrt(6.3*c*c+9.9*d*d-4.5*c*d+.00020);
+            const double spur=std::max(first*(.74+.095*s.crestSin),second*(.67+.13*s.crestCos*s.crestCos));
+            const double crestWeight=s.glacial*(1-smooth(.61,.83,r));
+            height+=crestWeight*std::max(0.0,spur-height);
+        }
+        const double peak=s.relief*std::max(0.0,height);
         if (peaks>0) {
             const double saddle=std::max(0.0,118-std::abs(peaks-peak))/118;
             peaks=std::max(peaks,peak)+saddle*saddle*29.5;
         } else peaks=std::max(peaks,peak);
     }
+    for (unsigned i=0;i<region.divideCount;++i) {
+        const auto& d=region.divides[i];
+        if (x<d.minX || x>d.maxX || y<d.minY || y>d.maxY) continue;
+        const double px=x-d.x,py=y-d.y;
+        const double t=(px*d.dx+py*d.dy)*d.invLengthSquared;
+        if (t<=0 || t>=1) continue;
+        const double transverse=(px*d.dy-py*d.dx)*std::sqrt(d.invLengthSquared);
+        const double arch=4*t*(1-t);
+        const double crestOffset=std::abs(transverse-d.bend*arch*(.62+.60*t))*d.invWidth;
+        if (crestOffset>=1.2) continue;
+        const double edge=std::sqrt(crestOffset*crestOffset+.00024)-std::sqrt(.00024);
+        const double crest=1-smooth(.015,1.18,edge);
+        const double saddle=mixHeight(d.reliefA,d.reliefB,t)*(.76-.34*arch);
+        const double ridge=saddle*crest*smooth(0,.12,t)*smooth(0,.12,1-t);
+        const double overlap=std::max(0.0,78-std::abs(peaks-ridge))/78;
+        if (ridge>0) peaks=std::max(peaks,ridge)+19.5*overlap*overlap;
+    }
     const double center=region.canyonCenter(y);
     const double side=x-center;
     const double shoulders=(1-smooth(6200,14700,std::abs(x))) * (1-smooth(11500,22500,std::abs(y)));
-    const double walls=(920+185*std::sin(y/1050+region.phase)) * shoulders;
-    const double rib=115*std::sin(y/480+.00115*side) + 65*std::sin(y/201-.0016*side);
+    const double walls=(980+194*std::sin(y/1050+region.phase)) * shoulders;
+    const double rib=84*std::sin(y/690+.00082*side+1.11*std::sin(y/1300+region.phase)) +
+                     63*std::sin(y/219-.00112*side+.48*std::sin(y/370));
     const double width=270+105*(.5+.5*std::cos(y/1700-region.phase));
     const double talus=smooth(width*.76,width+620,std::abs(side))*(1-smooth(width+1450,width+3200,std::abs(side)));
     const double erosion=std::max(.20+.80*smooth(400,4150,peaks+walls*.36),.85*talus);
     const double floor=region.canyonFloor(y);
     const double upland=floor+290+walls+peaks+rib*shoulders+detail*erosion;
-    const double wall= smooth(width,width+1450,std::abs(side));
+    const double bank=std::abs(side)-width;
+    const double wall=.76*smooth(0,1080,bank)+.24*smooth(340,1640,bank);
     const double incision=1-(1-wall)*(1-smooth(15400,21200,std::abs(y)));
     const double bed=floor+detail*.095+33*smooth(70,width,std::abs(side));
     return {mixHeight(bed,upland,incision),blend,mixHeight(.095,erosion,incision)};
@@ -239,6 +283,7 @@ void Planet::buildGeology(std::uint64_t seed) {
                 return dot(anchor,other.up)>1-.5*(gap/planetRadius)*(gap/planetRadius);
             })) continue;
             for (int sign : {-1,1}) {
+                const unsigned start=region.summitCount;
                 const unsigned peaks=4+unsigned(random()*4);
                 const double flank=3250+2150*random();
                 const double spine=2700+6800*random();
@@ -249,12 +294,42 @@ void Planet::buildGeology(std::uint64_t seed) {
                     const double x=region.canyonCenter(y)+sign*(flank+4400*random());
                     region.summits[region.summitCount++]={x,y,5300+3600*random(),
                         5800+5350*random(),std::min(6890.0,(4860+2110*random())*strength*uplift),(random()-.5)*.94};
+                    auto& s=region.summits[region.summitCount-1];
+                    const double orientation=phase+.88*s.shear+.73*j;
+                    s.crestCos=std::cos(orientation);
+                    s.crestSin=std::sin(orientation);
+                    const double latitude=std::asin(std::abs(anchor.z))*0.6366197723675814;
+                    const double snowline=std::max(1180.0,5050-4780*std::pow(latitude,1.22));
+                    s.glacial=smooth(snowline-580,snowline+1280,region.floor+1100+s.relief);
+                }
+                for (unsigned j=start+1;j<region.summitCount;++j) {
+                    const auto& from=region.summits[j-1];
+                    const auto& to=region.summits[j];
+                    const double dx=to.x-from.x,dy=to.y-from.y;
+                    const double lengthSquared=dx*dx+dy*dy;
+                    const double glacier=std::min(from.glacial,to.glacial);
+                    if (lengthSquared<2600*2600 || glacier<.10 || std::min(from.relief,to.relief)<1100) continue;
+                    const double width=1420+860*glacier+580*std::abs(from.shear-to.shear);
+                    const double bend=(to.shear-from.shear)*1410;
+                    const double pad=width*1.22+std::abs(bend)*1.25;
+                    region.divides[region.divideCount++]={from.x,from.y,dx,dy,1/lengthSquared,1/width,
+                        from.relief*glacier,to.relief*glacier,bend,
+                        std::min(from.x,to.x)-pad,std::max(from.x,to.x)+pad,
+                        std::min(from.y,to.y)-pad,std::max(from.y,to.y)+pad};
                 }
             }
+            alpineRegions_.push_back(std::move(region));
+        }
+        // Province placement is serial and deterministic. The relief and
+        // drainage for each accepted province depend only on that province.
+        tbb::task_arena reliefWorkers(4);
+        reliefWorkers.execute([&] {
+          tbb::parallel_for(std::size_t(0),alpineRegions_.size(),[&](std::size_t index) {
+            auto& region=alpineRegions_[index];
             constexpr int row=AlpineRegion::drainageCells+1;
             std::array<double,row*row> elevations{};
-            for (int y=0;y<row;++y) for (int x=0;x<row;++x) {
-                const auto point=region.drainagePoint(x,y);
+            std::array<Vec,row*row> points{};
+            const auto heightAt=[&](Vec point) {
                 const auto d=region.direction(point.x,point.y);
                 double relief=0;
                 for (unsigned band=0;band<2;++band) {
@@ -262,12 +337,25 @@ void Planet::buildGeology(std::uint64_t seed) {
                     Vec unused;
                     relief+=rock.relief*geologyNoise<false>(d*(planetRadius/rock.period)+rock.offset,unused,9+band);
                 }
+                relief+=region.sampleJointedRock(point.x,point.y,0,false,90).height;
                 const auto profile=alpineProfile(region,point.x,point.y,relief);
-                elevations[y*row+x]=mixHeight(region.floor,profile.height,profile.blend);
+                return mixHeight(region.floor,profile.height,profile.blend);
+            };
+            for (int y=0;y<row;++y) for (int x=0;x<row;++x) {
+                const int slot=y*row+x;
+                points[slot]=region.drainagePoint(x,y);
+                elevations[slot]=heightAt(points[slot]);
             }
-            region.routeDrainage(elevations);
-            alpineRegions_.push_back(std::move(region));
-        }
+            AlpineRegion::ReliefSamples residual{};
+            for (int y=0;y<row-1;++y) for (int x=0;x<row-1;++x) {
+                const int i=y*row+x;
+                const auto point=(points[i]+points[i+1]+points[i+row]+points[i+row+1])*.25;
+                const double average=.25*(elevations[i]+elevations[i+1]+elevations[i+row]+elevations[i+row+1]);
+                residual[y*(row-1)+x]=float(std::abs(heightAt(point)-average));
+            }
+            region.routeDrainage(elevations,&residual);
+          });
+        });
         std::vector<std::pair<unsigned,unsigned>> bins;
         const double range=alpineSearchReach/planetRadius;
         for (unsigned index=0;index<alpineRegions_.size();++index) {
@@ -491,6 +579,9 @@ double Planet::sampleGeology(Vec d,Vec& gradient,double* craterMaterial,double s
             detail+=b.relief*bandHeight;
             if constexpr (withGradient) rockGradient=rockGradient+slope*(b.relief*shapeSlope*frequency*resolved);
         }
+        const auto rock=region->sampleJointedRock(x,y,spacing,withGradient,fieldSpacing);
+        detail+=rock.height;
+        if constexpr (withGradient) rockGradient=rockGradient+(region->across*rock.dx+region->along*rock.dy)*inverseSpan;
         const auto m=alpineProfile(*region,x,y,detail);
         auto cut=region->sampleIncision(x,y,spacing,withGradient);
         const auto rills=region->sampleRills(x,y,spacing,withGradient,fieldSpacing);
@@ -634,7 +725,7 @@ double Planet::alpineDetail(Vec center,double radius) const {
     const double x=dot(center,r->across)/r->span,y=dot(center,r->along)/r->span;
     const double extent=radius/r->span;
     const double envelope=1-smooth(21900,alpineRadius,std::max(0.0,std::hypot(x,y)-extent));
-    return envelope*smooth(57,235,r->reliefError(x,y,extent));
+    return envelope*smooth(43,222,r->reliefError(x,y,extent));
 }
 
 VegetationElevationBands vegetationElevationBands(EcologyClimate climate,double height) {

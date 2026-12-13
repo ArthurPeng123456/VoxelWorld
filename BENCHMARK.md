@@ -4,6 +4,30 @@
 
 ## 生态星球的植被实例与 GPU 剔除
 
+### 冰斗、刃脊和高处雾带
+
+每个山峰用自身的种子方向形成弯曲的山脊。局部雪线和地形高度决定冰斗侵蚀强度。冰斗切入山脊之间的坡面，形成陡峭的上壁和较缓的下坡。同侧相邻山峰通过窄脊和鞍部连接。山谷保留成对的陡壁和较宽的谷底。新的中尺度岩体起伏与原有排水沟槽共用一个地形场。参考资料描述了冰斗、刃脊和角峰的自然形态。[美国国家公园管理局的冰蚀地貌示例](https://www.nps.gov/articles/nunataksareteshorns.htm) · [Forming Terrains by Glacial Erosion](https://doi.org/10.1145/3592422)
+
+排水网格预计算增加每格中心采样，保留窄脊在格点之间的高程残差。误差进入同一套 LOD 最大值层级，供 HashDAG 和 Clipmap 自动选档。雪量由当地雪线、坡度、背风和遮阴决定。较陡的迎风岩面露出冷色岩石，背风沟槽和缓坡留雪。裸岩叠加两档用世界坐标固定的断面颜色和法线，默认尺度为 182 m 和 52 m，随像素足迹过滤。原有谷底雾之外，山腰增加一层随时间流动的薄雾，积分到实际场景深度。
+
+种子 42 生成 830 个山地区域，其中 798 个有峰顶超过当地雪线。自检记录了 2,896 个在横截面两侧均下降超过 90 m 的山脊鞍部。八个球面卦限均生成连通刃脊。
+
+用同一份相机轨迹复拍了两个 640 × 360 机位。相机坐标和朝向逐分量一致。原生 DX12 冷光样张使用 1280 × 720、−0.55 EV，Rayleigh 和 Mie 强度分别为 0.48、0.63。Win64 的 10 项测试全部通过。[机位一](docs/benchmarks/alpine-glaciation/same-camera-1.jpg) · [机位二](docs/benchmarks/alpine-glaciation/same-camera-2.jpg) · [冷光样张](docs/benchmarks/alpine-glaciation/ridge-cool-light.jpg) · [复拍轨迹](docs/benchmarks/alpine-glaciation/trajectory.csv)
+
+### 副角峰、节理岩壁和致密冰
+
+按每个山峰已有的刃脊朝向和冰蚀强度生成偏心副角峰。每片山地用四档弯曲的岩体裂隙和错台构造岩壁，局部基准间距为 385、89、17 和 3.4 m。每条裂隙的长度、宽度、偏移和起伏由种子决定，并在两端逐渐消失。SDF 和解析法线取自同一个高程函数。采样间隔接近节理宽度时，高程贡献平滑衰减，接缝和样本复用沿用同一套过滤。较大的岩壁起伏也参与山地排水和 LOD 误差预计算。
+
+背风陡壁有局部致密冰，冰内裂纹和气泡区改变颜色、法线和粗糙度。雪线附近的近景陡壁逐步减弱通用土壤纹理，在岩面上用独立的矿物色带与细粒变化。裂纹和矿物细节随像素足迹过滤。山腰雾收窄，谷底雾保留，山脊之间的空间层次由遮挡和空气散射共同表达。
+
+用上一轮轨迹复拍可保持相机坐标和朝向一致。近景用 `--capture-alpine-cliff`，命令见 [README](README.md)。
+
+本轮用 Intel Core i7-13700KF 和 NVIDIA RTX 4070 Ti SUPER 在 DX12 硬件模式下抓图。同机位对照每行左侧为上一版，右侧为本版，每个画面为 640 × 360。冷光远景使用第二个机位，输出 1280 × 720。岩壁近景同为 1280 × 720，锚点海拔 3,973.61 m，距相机 14.02 m，网格间隔为 0.125 m。岩壁抓图的无效 GPU 数值为 0，并行抓图时记录的单帧 GPU 时间为 40.62 ms。Win64 的 10 项测试全部通过。[同机位对照](docs/benchmarks/alpine-glaciation/ridge-comparison.jpg) · [原生远景](docs/benchmarks/alpine-glaciation/ridge-native.jpg) · [原生岩壁近景](docs/benchmarks/alpine-glaciation/cliff-near.jpg)
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --export-flight results-alpine-ridges --flight-route alpine --flight-trajectory docs/benchmarks/alpine-glaciation/trajectory.csv --flight-resolution 640x360 --flight-fps 2 --flight-seconds 1 --clipmap off --voxel-density 0.5 --lod0-range 64 --invokers 1 --no-vsync
+```
+
 ### 不规则细沟、接地碎石和积雨云
 
 [崖缘沟槽前后对照](docs/benchmarks/weathering-and-storms/rill-comparison.jpg) · [岩壁碎石前后对照](docs/benchmarks/weathering-and-storms/scree-comparison.jpg)

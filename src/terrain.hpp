@@ -140,22 +140,35 @@ struct EcologyClimate {
     Biome biome() const;
 };
 struct AlpineRegion {
-    struct Summit { double x,y,across,along,relief,shear; };
+    struct Summit {
+        double x,y,across,along,relief,shear;
+        double crestCos{},crestSin{},glacial{};
+    };
+    struct Divide {
+        double x,y,dx,dy,invLengthSquared,invWidth,reliefA,reliefB,bend;
+        double minX,maxX,minY,maxY;
+    };
     static constexpr double reach = 29400;
     static constexpr int drainageCells = 64;
     static constexpr int incisionCells = drainageCells * 3;
     struct Incision { double depth{}, dx{}, dy{}; };
+    struct RockRelief { double height{}, dx{}, dy{}; };
     Vec up, across, along;
     double phase{}, span{1}, floor{690}, bend{1350};
     std::array<Summit,14> summits{};
     unsigned summitCount{};
+    std::array<Divide,12> divides{};
+    unsigned divideCount{};
     std::vector<std::uint8_t> incision;
     std::vector<std::array<std::int8_t,3>> drainageFlow;
     std::vector<std::uint8_t> reliefErrors;
     Vec drainagePoint(int x, int y) const;
-    void routeDrainage(const std::array<double, (drainageCells + 1) * (drainageCells + 1)>& heights);
+    using ReliefSamples = std::array<float, drainageCells * drainageCells>;
+    void routeDrainage(const std::array<double, (drainageCells + 1) * (drainageCells + 1)>& heights,
+                       const ReliefSamples* subcellRelief = nullptr);
     Incision sampleIncision(double x, double y, double spacing, bool gradient) const;
     Incision sampleRills(double x, double y, double spacing, bool gradient, double fieldSpacing=0) const;
+    RockRelief sampleJointedRock(double x, double y, double spacing, bool gradient, double fieldSpacing=0) const;
     double reliefError(double x, double y, double radius) const;
     Vec direction(double x, double y) const;
     double canyonCenter(double y) const;

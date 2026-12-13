@@ -71,6 +71,16 @@ constexpr std::array<ToolbarButton, UseClipmap> toolbarButtons{{
     {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}, {L"3D Clipmap", 108}
 }};
 
+enum class FlightRoute { Forest, Alpine, Cloud };
+constexpr std::array<const char*,3> flightRouteNames{"forest","alpine","cloud"};
+struct FlightExport {
+    bool enabled{};
+    FlightRoute route{FlightRoute::Forest};
+    unsigned width{1920},height{1080};
+    double fps{30},seconds{8};
+    std::filesystem::path trajectory;
+};
+
 struct Options {
     int method{1};
     std::uint64_t seed{42};
@@ -79,7 +89,7 @@ struct Options {
     bool warp{}, morton{}, cloudCaptures{}, stormCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool invokerLod0Captures{};
-    bool ecologyCaptures{}, meadowCaptures{}, alpineCaptures{}, alpineFlightCaptures{}, ecologyObjects{true};
+    bool ecologyCaptures{}, meadowCaptures{}, alpineCaptures{}, alpineFlightCaptures{}, alpineCliffCapture{}, ecologyObjects{true};
     bool ecologyPickCaptures{};
     int clipmapCaptureCount{};
     double voxelDensity{1};
@@ -89,6 +99,7 @@ struct Options {
     int sdfThreads{};
     RenderSettings render;
     std::filesystem::path captures;
+    FlightExport flightExport;
     std::filesystem::path streamProfile;
     std::filesystem::path modelScene;
     std::filesystem::path stressModel;
@@ -123,7 +134,7 @@ Options readOptions() {
     if (!args) throw std::runtime_error("Could not read the command line");
     Options result;
     std::array<bool, terrainRenderFields.size()> renderOverrides{};
-    bool shadowResolutionOverride = false;
+    bool shadowResolutionOverride = false, terrainOverride = false;
     for (int i = 1; i < count; ++i) {
         const std::wstring option = args.get()[i];
         auto next = [&] {
@@ -136,6 +147,14 @@ Options readOptions() {
                 throw std::invalid_argument("Expected a nonnegative integer");
             }
             return std::stoull(text);
+        };
+        const auto flightNumber=[&](double low,double high) {
+            const auto value=next();
+            std::size_t parsed{};
+            const auto number=std::stod(value,&parsed);
+            if (parsed!=value.size() || !(number>=low && number<=high))
+                throw std::invalid_argument("Invalid flight FPS or duration");
+            return number;
         };
         const auto renderOption = [&](const auto& parameters) {
             for (const auto& parameter : parameters) if (option == parameter.option) {
@@ -226,6 +245,27 @@ Options readOptions() {
         else if (option == L"--capture-surfaces") {result.captures=next();result.surfaceCaptures=true;}
         else if (option == L"--capture-materials") {result.captures=next();result.materialCaptures=true;}
         else if (option == L"--replay-cloud-flight") result.cloudFlight = true;
+        else if (option == L"--export-flight") { result.captures=next(); result.flightExport.enabled=true; }
+        else if (option == L"--flight-trajectory") result.flightExport.trajectory=next();
+        else if (option == L"--flight-route") {
+            const auto route=next();
+            if (route==L"forest") result.flightExport.route=FlightRoute::Forest;
+            else if (route==L"alpine") result.flightExport.route=FlightRoute::Alpine;
+            else if (route==L"cloud") result.flightExport.route=FlightRoute::Cloud;
+            else throw std::invalid_argument("--flight-route requires forest, alpine or cloud");
+        } else if (option == L"--flight-resolution") {
+            const auto size=next();
+            const auto x=size.find_first_of(L"xX");
+            if (x==std::wstring::npos || size.find_first_not_of(L"0123456789",0)!=x ||
+                x==0 || x+1==size.size() || size.find_first_not_of(L"0123456789",x+1)!=std::wstring::npos)
+                throw std::invalid_argument("--flight-resolution requires WIDTHxHEIGHT");
+            const auto width=std::stoull(size.substr(0,x)),height=std::stoull(size.substr(x+1));
+            if (width<16 || width>8192 || height<16 || height>8192)
+                throw std::invalid_argument("Flight dimensions require 16 to 8192 pixels per axis");
+            result.flightExport.width=unsigned(width);
+            result.flightExport.height=unsigned(height);
+        } else if (option == L"--flight-fps") result.flightExport.fps=flightNumber(1,240);
+        else if (option == L"--flight-seconds") result.flightExport.seconds=flightNumber(.01,3600);
         else if (option == L"--capture-cloud-flight") { result.captures = next(); result.cloudFlightCaptures = true; }
         else if (option == L"--capture-lod-ranges") { result.captures = next(); result.lodRangeCaptures = true; }
         else if (option == L"--capture-invokers") { result.captures = next(); result.invokerCaptures = true; }
@@ -240,6 +280,7 @@ Options readOptions() {
         }
         else if (option == L"--capture-alpine") { result.captures=next(); result.alpineCaptures=true; }
         else if (option == L"--capture-alpine-flight") { result.captures=next(); result.alpineFlightCaptures=true; }
+        else if (option == L"--capture-alpine-cliff") { result.captures=next(); result.alpineCliffCapture=true; }
         else if (option == L"--no-ecology-objects") result.ecologyObjects = false;
         else if (option == L"--no-ecology-wind") result.render.ecologyWind = false;
         else if (option == L"--no-ecology-distance-shadows") result.render.ecologyDistanceShadows = false;
@@ -288,6 +329,7 @@ Options readOptions() {
         else if (option == L"--lod0-range") result.lod0Cells = parseLod0Cells(next());
         else if (option == L"--seed") result.seed = integer();
         else if (option == L"--terrain") {
+            terrainOverride=true;
             const auto value = next();
             std::string ascii(value.size(), ' ');
             std::transform(value.begin(), value.end(), ascii.begin(), [](wchar_t c) {
@@ -342,7 +384,12 @@ Options readOptions() {
         result.terrain = TerrainPreset::Ecology;
         result.invoker.count = std::max(int(biomes.size()), result.invoker.count);
     }
-    if (result.alpineCaptures || result.alpineFlightCaptures) result.terrain=TerrainPreset::Ecology;
+    if (result.alpineCaptures || result.alpineFlightCaptures || result.alpineCliffCapture) result.terrain=TerrainPreset::Ecology;
+    if (result.flightExport.enabled && result.flightExport.route!=FlightRoute::Cloud) {
+        if (terrainOverride && result.terrain!=TerrainPreset::Ecology)
+            throw std::invalid_argument("Forest and alpine flights require the ecology planet");
+        result.terrain=TerrainPreset::Ecology;
+    }
     const auto defaults = defaultRenderSettings(result.terrain);
     if (!shadowResolutionOverride) result.render.shadowResolution = defaults.shadowResolution;
     for (std::size_t field = 0; field < terrainRenderFields.size(); ++field)
@@ -529,7 +576,9 @@ public:
     }
 
     int run() {
+        if (opts_.flightExport.enabled) return exportFlight();
         if (opts_.alpineFlightCaptures) return captureAlpineFlight();
+        if (opts_.alpineCliffCapture) return captureAlpineCliff();
         if (opts_.alpineCaptures) return captureAlpine();
         if (opts_.meadowCaptures) return captureMeadow();
         if (opts_.ecologyPickCaptures) return captureEcologyPick();
@@ -1430,11 +1479,16 @@ private:
         for (int y=-2400;y<=2400;y+=200) for (int x=900;x<=3600;x+=95) {
             const double along=summit.y+y;
             const Vec d=r.direction(r.canyonCenter(along)+std::copysign(double(x),summit.x),along);
-            const auto surface=planet_.sampleSurface(d);
+            const auto surface=planet_.sampleSurface(d,3);
             const auto weather=planet_.climate(d,surface.elevation);
             const double grade=1-dot(d,surface.normal);
-            const double score=-std::abs(surface.elevation-(weather.snowline-30))/920-
-                               2.1*std::abs(grade-.36)+.27*dot(sunlightAt(d),surface.normal);
+            const Vec side=unit(d-surface.normal*dot(d,surface.normal),r.across);
+            const auto nearby=planet_.sampleSurface(unit(d+side*(30/planetRadius)),3);
+            const double relief=std::clamp((nearby.elevation-surface.elevation)/30,0.0,1.0);
+            constexpr Vec wind{.69,-.16,.68};
+            const double lee=std::clamp(.5-.65*dot(surface.normal,wind-d*dot(wind,d)),0.0,1.0);
+            const double score=-std::abs(surface.elevation-(weather.snowline+390))/770-
+                               3.0*std::abs(grade-.58)+.62*relief+.85*lee;
             if (score>best) {
                 best=score;
                 up=d;
@@ -1443,14 +1497,14 @@ private:
             }
         }
         auto view=camera();
-        const Vec along=unit(r.along-normal*dot(r.along,normal));
-        view.eye=ground+normal*11+up*8-along*19;
-        view.eye=view.eye+up*std::max(0.0,5.0-double(planet_.sdf(view.eye)));
-        view.forward=unit(ground+along*77+up*6+normal*8-view.eye);
+        const Vec along=unit(cross(up,normal),r.along);
+        view.eye=ground+normal*11+up*2-along*7;
+        for (int i=0;i<6 && planet_.sdf(view.eye)<2;++i) view.eye=view.eye+normal*2+up*2;
+        view.forward=unit(ground+along*6.5+up*2-view.eye);
         view.right=unit(cross(view.forward,up));
         view.up=cross(view.right,view.forward);
         view.nearPlane=.20;
-        view.sunDirection=sunlightAt(view.eye);
+        view.sunDirection=unit(up*.46+along*.68+normal*.25);
         return {view,ground};
     }
 
@@ -1463,6 +1517,23 @@ private:
         freeView_=true;
         flight_.reset(view.eye,view.forward,unit(ground));
         renderer_->resetTemporalHistory();
+    }
+
+    int captureAlpineCliff() {
+        std::filesystem::create_directories(opts_.captures);
+        renderer_->setCaptureResolution(opts_.flightExport.width,opts_.flightExport.height);
+        const auto [view,ground]=alpineRockView();
+        moveEcologyView(view,ground);
+        updateTerrain(false);
+        const auto warm=Clock::now();
+        do { drawTerrain(view,{}); } while (milliseconds(warm)<2200);
+        drawTerrain(view,{},opts_.captures/"cliff.bmp",true);
+        std::ofstream mesh(opts_.captures/"cliff.csv");
+        mesh << "anchor_elevation_m,anchor_distance_m,anchor_spacing_m,eye_sdf_m,gpu_ms\n"
+             << length(ground)-planetRadius << ',' << length(view.eye-ground) << ','
+             << world_->terrainSpacingAt(ground).value_or(-1) << ',' << planet_.sdf(view.eye) << ','
+             << renderer_->materialGpuTiming().totalMs << '\n';
+        return 0;
     }
 
     int captureAlpine() {
@@ -1542,13 +1613,12 @@ private:
         return 0;
     }
 
-    int captureAlpineFlight() {
-        std::filesystem::create_directories(opts_.captures);
+    auto alpineFlightPath() const {
         auto [base,ground]=alpineView(1);
         const auto& r=planet_.alpineRegion();
         const Vec summit=alpineSummit(r);
         const Vec focus=r.direction(summit.x*.44,summit.y)*(planetRadius+r.floor+.53*(summit.z-r.floor));
-        const auto path=[&](double t) {
+        const auto path=[base,focus,&r](double t) {
             auto view=base;
             const double y=-11300+3650*t;
             const double x=r.canyonCenter(y)-2550+1150*t;
@@ -1560,6 +1630,12 @@ private:
             view.timeSeconds=t*12;
             return view;
         };
+        return std::pair{path,ground};
+    }
+
+    int captureAlpineFlight() {
+        std::filesystem::create_directories(opts_.captures);
+        const auto [path,ground]=alpineFlightPath();
         moveEcologyView(path(0),ground);
         updateTerrain(false);
         const auto warm=Clock::now();
@@ -1742,23 +1818,7 @@ private:
         for (const auto biome : {Biome::Forest, Biome::Gobi}) {
             const bool tree = biome == Biome::Forest;
             const auto site = planet_.surface(planet_.ecologySite(biome));
-            std::uint64_t id{};
-            ModelTransform pose{};
-            double closest = std::numeric_limits<double>::infinity();
-            for (const auto key : ecologyCollisionTiles({site})) {
-                std::vector<std::uint64_t> ids;
-                const auto plants = generateEcologyTile(planet_, opts_.seed, key, tree ? 1u : 8u, &ids);
-                for (std::size_t i = 0; i < plants.size(); ++i) {
-                    if (!tree && plants[i].kind != unsigned(PlantKind::Boulder)) continue;
-                    const auto candidate = ecologyModelTransform(plants[i]);
-                    const double distance = length(candidate.position - site);
-                    if (distance >= closest) continue;
-                    closest = distance;
-                    id = ids[i];
-                    pose = candidate;
-                }
-            }
-            if (!id) throw std::runtime_error("Picking capture found no suitable ecology object");
+            const auto [id,pose]=nearestEcologyObject(site,tree);
             const auto up = pose.axes[2];
             const auto target = pose.point({0,0,tree ? 1.8 : .38});
             auto shot = camera();
@@ -1799,6 +1859,180 @@ private:
             drawTerrain(shot, {}, opts_.captures / (kind + "-cleared.bmp"), true);
             report << kind << ',' << id << ',' << hit.instance << ',' << visibleId << ',' << id << ',' << selectedEcology_ << '\n';
         }
+        return 0;
+    }
+
+    std::pair<std::uint64_t,ModelTransform> nearestEcologyObject(Vec site,bool tree) const {
+        std::pair<std::uint64_t,ModelTransform> object{};
+        double closest=std::numeric_limits<double>::infinity();
+        for (const auto key : ecologyCollisionTiles({site})) {
+            std::vector<std::uint64_t> ids;
+            const auto plants=generateEcologyTile(planet_,opts_.seed,key,tree?1u:8u,&ids);
+            for (std::size_t i=0;i<plants.size();++i) {
+                if (!tree && plants[i].kind!=unsigned(PlantKind::Boulder)) continue;
+                const auto pose=ecologyModelTransform(plants[i]);
+                const auto distance=length(pose.position-site);
+                if (distance>=closest) continue;
+                closest=distance;
+                object={ids[i],pose};
+            }
+        }
+        if (!object.first) throw std::runtime_error("No suitable ecology object near capture route");
+        return object;
+    }
+
+    auto forestFlightPath() const {
+        const auto base=camera();
+        const auto site=planet_.surface(planet_.ecologySite(Biome::Forest));
+        const auto pose=nearestEcologyObject(site,true).second;
+        const auto path=[this,pose,base](double t) {
+            const double eased=t*t*(3-2*t);
+            const double angle=-.43+eased*1.13;
+            const Vec around=pose.axes[0]*std::cos(angle)+pose.axes[1]*std::sin(angle);
+            const Vec up=pose.axes[2];
+            auto shot=base;
+            shot.eye=pose.position-around*(17.6-3.7*eased)+up*(3.9+1.45*eased);
+            shot.eye=shot.eye+up*std::max(0.0,2.1-double(planet_.sdf(shot.eye)));
+            const Vec look=pose.point({0,0,4.1+.6*eased});
+            shot.forward=unit(look-shot.eye);
+            shot.right=unit(cross(shot.forward,up));
+            shot.up=cross(shot.right,shot.forward);
+            shot.nearPlane=.22;
+            shot.sunDirection=sunlightAt(shot.eye);
+            return shot;
+        };
+        return std::pair{path,planet_.surface(unit(pose.position))};
+    }
+
+    struct FlightPose { double progress; Vec eye,forward; };
+    static std::vector<FlightPose> readFlightPoses(const std::filesystem::path& path) {
+        std::ifstream file(path);
+        std::string line;
+        constexpr auto header="frame,seconds,route_progress,eye_x_m,eye_y_m,eye_z_m,forward_x,forward_y,forward_z";
+        if (!std::getline(file,line) || line!=header) throw std::invalid_argument("Invalid flight trajectory header");
+        std::vector<FlightPose> result;
+        while (std::getline(file,line)) {
+            std::replace(line.begin(),line.end(),',',' ');
+            std::istringstream row(line);
+            std::size_t frame{};
+            double seconds{};
+            FlightPose pose{};
+            if (!(row>>frame>>seconds>>pose.progress>>pose.eye.x>>pose.eye.y>>pose.eye.z>>
+                     pose.forward.x>>pose.forward.y>>pose.forward.z) ||
+                frame!=result.size() || !(pose.progress>=0 && pose.progress<=1) ||
+                (!result.empty() && pose.progress<=result.back().progress) ||
+                !std::isfinite(length(pose.eye)) || !(std::abs(length(pose.forward)-1)<.001))
+                throw std::invalid_argument("Invalid row in flight trajectory");
+            result.push_back(pose);
+        }
+        if (!file.eof() || result.empty() || result.front().progress!=0 ||
+            (result.size()>1 && result.back().progress!=1))
+            throw std::invalid_argument("Incomplete flight trajectory");
+        return result;
+    }
+
+    int exportFlight() {
+        const auto& options=opts_.flightExport;
+        const int frameCount=int(std::llround(options.seconds*options.fps));
+        if (frameCount<1) throw std::invalid_argument("Flight duration must cover at least one frame");
+        std::filesystem::create_directories(opts_.captures);
+        for (const auto& entry : std::filesystem::directory_iterator(opts_.captures)) {
+            const auto filename=entry.path().filename().wstring();
+            if (filename==L"flight.json" || filename==L"trajectory.csv" ||
+                (filename.rfind(L"frame-",0)==0 && entry.path().extension()==L".png"))
+                throw std::runtime_error("The flight output directory already contains a frame sequence");
+        }
+        std::function<Camera(double)> path;
+        Vec ground;
+        switch (options.route) {
+        case FlightRoute::Forest:
+            if (!ecology_) throw std::invalid_argument("Forest flight requires ecology objects");
+            std::tie(path,ground)=forestFlightPath();
+            break;
+        case FlightRoute::Alpine: std::tie(path,ground)=alpineFlightPath(); break;
+        case FlightRoute::Cloud:
+            path=[this](double t) { return cloudFlightCamera(t); };
+            ground=planet_.surface(unit(cloudFlightTarget(opts_.render)));
+            break;
+        }
+        const auto poses=options.trajectory.empty()?std::vector<FlightPose>{}:readFlightPoses(options.trajectory);
+        renderer_->setCaptureResolution(options.width,options.height);
+        renderer_->setFramePipelining(false);
+        const auto viewAt=[&](double progress,double time) {
+            auto view=path(progress);
+            if (!poses.empty()) {
+                const auto next=std::lower_bound(poses.begin(),poses.end(),progress,
+                    [](const FlightPose& pose,double t){return pose.progress<t;});
+                if (next==poses.begin() || poses.size()==1) {
+                    view.eye=poses.front().eye;
+                    view.forward=poses.front().forward;
+                } else {
+                    const auto& a=*std::prev(next);
+                    const auto& b=*next;
+                    const double t=(progress-a.progress)/(b.progress-a.progress);
+                    view.eye=a.eye+(b.eye-a.eye)*t;
+                    view.forward=unit(a.forward+(b.forward-a.forward)*t);
+                }
+                view.right=unit(cross(view.forward,unit(view.eye)),view.right);
+                view.up=cross(view.right,view.forward);
+            }
+            view.timeSeconds=time;
+            view.foliageTime=float(time);
+            view.settings.vsyncEnabled=false;
+            return view;
+        };
+        const auto first=viewAt(0,0);
+        if (!poses.empty()) ground=planet_.surface(unit(first.eye));
+        moveEcologyView(first,ground);
+        updateTerrain(false);
+        if (options.route==FlightRoute::Forest) {
+            const auto start=Clock::now();
+            while (!ecology_->snapshot() || ecology_->pending()) {
+                drawTerrain(first,{});
+                if (milliseconds(start)>30000) throw std::runtime_error("Flight ecology streaming timed out");
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            const auto ready=Clock::now();
+            // Resolve the first tile fade before recording, then advance wind and
+            // camera animation on the export clock regardless of encode speed.
+            while (milliseconds(ready)<1000*(ecologyFadeSeconds+.22)) {
+                drawTerrain(first,{});
+                std::this_thread::sleep_for(std::chrono::milliseconds(35));
+            }
+        }
+        for (int warmup=0;warmup<18;++warmup) drawTerrain(first,{});
+        auto terrainEye=first.eye;
+        std::ofstream trajectory(opts_.captures/"trajectory.csv");
+        trajectory.exceptions(std::ios::badbit|std::ios::failbit);
+        trajectory<<std::setprecision(17)<<"frame,seconds,route_progress,eye_x_m,eye_y_m,eye_z_m,forward_x,forward_y,forward_z\n";
+        for (int i=0;i<frameCount;++i) {
+            const double progress=frameCount==1?0:double(i)/(frameCount-1);
+            const double time=double(i)/options.fps;
+            const auto view=viewAt(progress,time);
+            if (options.route==FlightRoute::Alpine && length(view.eye-terrainEye)>=240) {
+                flight_.reset(view.eye,view.forward,unit(view.eye));
+                updateTerrain(false);
+                terrainEye=view.eye;
+            }
+            std::ostringstream filename;
+            filename<<"frame-"<<std::setw(6)<<std::setfill('0')<<i<<".png";
+            drawTerrain(view,{},opts_.captures/filename.str());
+            trajectory<<i<<','<<time<<','<<progress<<','<<view.eye.x<<','<<view.eye.y<<','<<view.eye.z
+                      <<','<<view.forward.x<<','<<view.forward.y<<','<<view.forward.z<<'\n';
+            if (i%30==0) trajectory.flush();
+        }
+        trajectory.close();
+        std::ofstream manifest(opts_.captures/"flight.json");
+        manifest.exceptions(std::ios::badbit|std::ios::failbit);
+        manifest<<std::setprecision(17)<<"{\n"
+                <<"  \"route\": \""<<flightRouteNames[unsigned(options.route)]<<"\",\n"
+                <<"  \"format\": \"png\",\n"
+                <<"  \"pattern\": \"frame-%06d.png\",\n"
+                <<"  \"width\": "<<options.width<<",\n"
+                <<"  \"height\": "<<options.height<<",\n"
+                <<"  \"fps\": "<<options.fps<<",\n"
+                <<"  \"frames\": "<<frameCount<<",\n"
+                <<"  \"duration_seconds\": "<<frameCount/options.fps<<"\n}\n";
         return 0;
     }
 
@@ -4361,8 +4595,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             std::filesystem::create_directories(options.captures);
             errorPath = options.captures / "error.txt";
         }
+        const bool offlineFlight=options.flightExport.enabled;
         voxel::App app(std::move(options));
-        app.create(instance, show == SW_HIDE ? SW_SHOWNORMAL : show);
+        app.create(instance, offlineFlight ? SW_HIDE : show==SW_HIDE ? SW_SHOWNORMAL : show);
         return app.run();
     } catch (const std::exception& e) {
         if (capture && !errorPath.empty()) std::ofstream(errorPath) << e.what() << '\n';

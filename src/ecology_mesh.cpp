@@ -7,9 +7,9 @@ namespace {
 
 constexpr double pi = 3.141592653589793;
 constexpr double tau = 2 * pi;
-constexpr Vec oakBark{.31,.213,.134}, birchBark{.60,.57,.48}, pineBark{.29,.207,.159};
-constexpr Vec grassGreen{.21,.33,.073}, oakGreen{.158,.314,.092}, birchGreen{.218,.358,.102};
-constexpr Vec pineGreen{.087,.208,.114}, shrubGreen{.19,.302,.112}, dryTint{.30,.347,.20};
+constexpr Vec oakBark{.23,.154,.101}, birchBark{.59,.56,.49}, pineBark{.24,.162,.112};
+constexpr Vec grassGreen{.21,.33,.073}, oakGreen{.089,.174,.049}, birchGreen{.133,.224,.062};
+constexpr Vec pineGreen{.049,.102,.067}, shrubGreen{.102,.199,.058}, dryTint{.22,.257,.13};
 constexpr Vec rockGray{.377,.337,.281};
 
 double noise(std::uint32_t seed) {
@@ -32,9 +32,10 @@ struct Builder {
     bool closeStoneBases{};
 
     unsigned joint(Vec center, double strength, unsigned parent, double phase, double flutter) {
-        if (mesh.pivots.size() >= 65536) throw std::runtime_error("Ecology pivot budget exceeded");
+        const auto level = mesh.pivots.at(parent).level + 1;
+        if (mesh.pivots.size() >= 65536 || level > 4) throw std::runtime_error("Ecology pivot budget exceeded");
         mesh.pivots.push_back({{float(center.x),float(center.y),float(center.z)},float(strength),parent,
-                               float(phase),float(flutter)});
+                               float(phase),float(flutter),level});
         return unsigned(mesh.pivots.size() - 1);
     }
 
@@ -71,6 +72,82 @@ struct Builder {
             const Vec p = a+n*radius, q = a+m*radius, r = b+m*end, w = b+n*end;
             vertex(p,n,tint,{s,0}); vertex(q,m,tint,{next,0}); vertex(r,m,tint,{next,lengthUv});
             vertex(p,n,tint,{s,0}); vertex(r,m,tint,{next,lengthUv}); vertex(w,n,tint,{s,lengthUv});
+        }
+    }
+
+    // Connected rings share a smooth cross-section, including the grooves in the bark.
+    template<class Curve, class Radius>
+    void woody(Curve curve, Radius radius, int rings, int sides, unsigned seed, Vec tint) {
+        if (collisionTubes) {
+            const int segments = std::min(4, rings);
+            for (int i=0;i<segments;++i) {
+                const double a=double(i)/segments, b=double(i+1)/segments;
+                collisionTubes->push_back({curve(a),curve(b),radius(a),radius(b)});
+            }
+            return;
+        }
+        const Vec start=curve(0), axis=unit(curve(1)-start);
+        const Vec reference=std::abs(axis.z)<.82 ? Vec{0,0,1} : Vec{0,1,0};
+        const double phase=noise(seed)*tau;
+        const double grainLength=length(curve(1)-start)/std::max(.25,4*radius(0));
+        const auto profile=[&](double t,double a) {
+            const Vec tangent=unit(curve(std::min(t+.002,1.0))-curve(std::max(t-.002,0.0)),axis);
+            const Vec u=unit(cross(reference,tangent));
+            const Vec v=cross(tangent,u);
+            const double flare=std::pow(1-t,6)*.14*std::sin(5*a+phase);
+            const double swirl=.32*std::sin(t*9+phase);
+            const double ribs=.049*std::sin(9*a+1.8*t+phase+swirl)+.025*std::sin(17*a-3*t-phase);
+            return curve(t)+(u*std::cos(a)+v*std::sin(a))*radius(t)*(1+flare+ribs);
+        };
+        struct RingVertex { Vec p,n,color; UV uv; };
+        std::vector<RingVertex> samples;
+        samples.reserve(std::size_t(rings+1)*(sides+1));
+        for (int y=0;y<=rings;++y) for (int x=0;x<=sides;++x) {
+            const double t=double(y)/rings,a=tau*(x%sides)/sides;
+            const Vec across=profile(t,a+.008)-profile(t,a-.008);
+            const Vec along=profile(std::min(1.0,t+.004),a)-profile(std::max(0.0,t-.004),a);
+            const double grain=.93+.082*std::sin(9*a+2*t+phase)+.06*std::sin(t*23-3*a+phase);
+            samples.push_back({profile(t,a),unit(cross(across,along)),tint*grain,{float(x)/sides,float(t*grainLength)}});
+        }
+        const auto emit=[&](int y,int x) {
+            const auto& p=samples[std::size_t(y)*(sides+1)+x];
+            vertex(p.p,p.n,p.color,p.uv);
+        };
+        for (int y=0;y<rings;++y) for (int x=0;x<sides;++x) {
+            emit(y,x); emit(y,x+1); emit(y+1,x+1);
+            emit(y,x); emit(y+1,x+1); emit(y+1,x);
+        }
+    }
+
+    // The lobes, curvature and center ridge are actual leaf geometry.
+    void lamina(Vec origin, Vec direction, double lengthM, double width, Vec tint, unsigned seed, PlantKind kind) {
+        surface=EcologySurface::Flat;
+        const Vec forward=unit(direction);
+        const Vec side=unit(cross(forward,Vec{0,0,1}),{0,1,0});
+        const Vec normal=unit(cross(side,forward));
+        constexpr int segments=7, columns=4;
+        const bool maple=kind==PlantKind::Maple,birch=kind==PlantKind::Birch,willow=kind==PlantKind::Willow;
+        const double wave=noise(seed+29)*tau;
+        struct LeafVertex { Vec p,n,color; };
+        const auto point=[&](double t,double u) {
+            const double belly=t==0||t==1?0:std::pow(std::sin(pi*t),willow?.78:.68);
+            const double lobes=1+(maple?.35:birch?.08:.16)*std::sin((maple?6:birch?24:10)*pi*t);
+            const double curve=.21*t*t+.047*std::sin(t*pi);
+            return origin+forward*(lengthM*t)+side*(width*belly*(u*lobes+.095*std::sin(4*t+wave)))+
+                   normal*(lengthM*curve+width*belly*(.25*(1-u*u)+.10*u*std::sin(8*t+wave)));
+        };
+        LeafVertex grid[segments+1][columns+1];
+        for (int y=0;y<=segments;++y) for (int x=0;x<=columns;++x) {
+            const double t=double(y)/segments,u=2.0*x/columns-1;
+            const Vec along=point(std::min(1.0,t+.012),u)-point(std::max(0.0,t-.012),u);
+            const Vec widthVector=point(t,u+.012)-point(t,u-.012);
+            const double veins=.023*std::sin(t*46-7*std::abs(u))+.11*(1-std::min(1.0,4*std::abs(u)));
+            grid[y][x]={point(t,u),unit(cross(widthVector,along),normal),tint*(.90+veins+.09*t)};
+        }
+        const auto emit=[&](int y,int x) { const auto& p=grid[y][x]; vertex(p.p,p.n,p.color,{}); };
+        for (int y=0;y<segments;++y) for (int x=0;x<columns;++x) {
+            if (y>0) { emit(y,x); emit(y,x+1); emit(y+1,x+1); }
+            if (y+1<segments) { emit(y,x); emit(y+1,x+1); emit(y+1,x); }
         }
     }
 
@@ -237,177 +314,166 @@ struct Builder {
         }
     }
 
-    void bush(PlantKind kind, unsigned tier) {
-        const bool fern = kind==PlantKind::Fern, dry=kind==PlantKind::DryScrub, berries=kind==PlantKind::BerryShrub;
-        const unsigned root = joint({}, .079, 0, .3, .11);
-        const int stems = tier == 0 ? (fern?11:12) : tier == 1 ? 7 : 3;
-        if(tier==2) {
-            pivot=root;
-            leafy({0,0,.57},{0,0,1}, dry?dryTint:shrubGreen,
-                 dry?EcologySurface::Scrub:berries?EcologySurface::Berries:EcologySurface::Foliage, .83, 41, 3);
+
+    // Main stem, side shoot and each visible leaf all retain local pivots.
+    void shoot(Vec base,Vec tip,unsigned parent,unsigned seed,unsigned tier,PlantKind kind,
+               Vec tint,EcologySurface wood,EcologySurface foliage,double radius,double leafSize) {
+        const bool pine=kind==PlantKind::Pine, willow=kind==PlantKind::Willow, dry=kind==PlantKind::DryScrub;
+        const Vec along=unit(tip-base);
+        const Vec lateral=unit(cross(along,{0,0,1}),{1,0,0});
+        const Vec curl=(Vec{0,0,willow?.16:.1}+lateral*(noise(seed+51)-.5)*.27)*length(tip-base);
+        const auto shape=[&](double t) { return base+(tip-base)*t+curl*(4*t*(1-t)); };
+        const unsigned twig=joint(base,pine?.13:.17,parent,noise(seed+31)*tau,.23);
+        pivot=twig;
+        surface=wood;
+        const auto taper=[&](double t) { return radius*(1-.91*t); };
+        if (collisionTubes) {
+            if (radius>=.027) woody(shape,taper,2,6,seed,tint);
             return;
         }
-        for(int i=0;i<stems;++i) {
-            const unsigned h = unsigned(i+83);
-            const double a=i*2.39996323, r=.24+.67*noise(h+7);
-            const Vec direction{std::cos(a),std::sin(a),0};
-            const Vec base=direction*(r*.16);
-            const Vec tip=direction*r+Vec{0,0,(fern?.43:.63)+.41*noise(h+97)};
-            surface=EcologySurface::Bark;
-            pivot=joint(base,fern?.27:.142,root,a,.12);
-            tube(base,tip,.043,.008,dry?oakBark*1.2:oakBark,tier==0?6:4);
-            const Vec tint=dry?dryTint:shrubGreen;
-            if(fern) {
-                surface=EcologySurface::Leaf;
-                const Vec side=cross(Vec{0,0,1},direction);
-                for(int j=1;j<=(tier==0?7:4);++j) {
-                    const double t=j/(tier==0?8.0:5.0);
-                    const auto pos=base+(tip-base)*t;
-                    for(int sign:{-1,1}) {
-                        const Vec blade=side*(sign*(.06+.19*std::sin(pi*t)))+direction*.075;
-                        const auto color=tint*(.8+.25*noise(h+j));
-                        if (tier==0) {
-                            surface=EcologySurface::Flat;
-                            this->blade(pos,blade*1.65,Vec{0,0,-.065},unit(cross(blade,{0,0,1})),.052,.012,color,1);
-                        } else {
-                            card(pos+blade*.75,unit(cross(blade,{0,0,1}))*.05,blade,color,{0,0,1});
-                        }
-                    }
+        woody(shape,taper,tier==0?4:2,tier==0?8:4,seed,tint*.55);
+        if (tier!=0) {
+            const auto crown=shape(.79);
+            pivot=joint(crown,.19,twig,noise(seed+13)*tau,.58);
+            leafy(crown,along,tint,foliage,leafSize*(tier==1?1.74:2.36),seed,tier==1?3:2);
+            return;
+        }
+        const int leaves=pine?14:18;
+        for (int i=0;i<leaves;++i) {
+            const unsigned k=seed+unsigned(i)*47;
+            const double t=(i+.4+.27*noise(k+3))/leaves;
+            const Vec anchor=shape(.16+.83*t);
+            const Vec side=lateral*(i%2?1:-1);
+            const double up=willow?-.65+.43*noise(k+5):-.35+.76*noise(k+5);
+            const Vec aim=unit(along*(.22+.54*t)+side*(.58+.30*noise(k+7))+Vec{0,0,up});
+            const double size=leafSize*(.62+.74*noise(k+9))*(1-.38*t);
+            const Vec color=tint*(.63+.59*noise(k+11))+Vec{.026,.020,.004}*noise(k+15);
+            pivot=joint(anchor,pine?.13:.25+.11*noise(k+17),twig,noise(k+29)*tau,pine?.40:.76);
+            if (pine || dry) {
+                surface=EcologySurface::Flat;
+                for (int needle=0;needle<(pine?7:3);++needle) {
+                    const double spread=.17*(needle-(pine?3:1));
+                    const Vec s=unit(aim+side*spread+Vec{0,0,.43*(noise(k+needle)-.5)});
+                    blade(anchor,s*size,Vec{0,0,.032},unit(cross(s,{0,0,1}),side),size*(pine?.062:.042),size*.018,color,2);
                 }
             } else {
-                pivot=joint(tip,.066,pivot,a*.9,.32);
-                leafy(tip,unit(tip-base), tint, dry?EcologySurface::Scrub:
-                      berries?EcologySurface::Berries:EcologySurface::Foliage,.46,h,tier==0?5:3);
-                if(tier==0) leafy(tip*.72,unit(tip-base),tint*.83,EcologySurface::Foliage,.32,h+41,3);
-            }
-        }
-    }
-
-    void pineCanopy(double height, double width, unsigned tier) {
-        surface=EcologySurface::Flat;
-        const int layers=tier==0?8:tier==1?7:5;
-        const int sides=tier==0?15:tier==1?12:9;
-        for (int skirt=0;skirt<layers;++skirt) {
-            const double t=double(skirt)/(layers-1);
-            const double z=height*(.235+.629*t);
-            const double w=width*(.92-.81*t)*(.89+.20*noise(unsigned(skirt)+369));
-            const Vec tip{.15*t,.10*std::sin(skirt*2.12),std::min(height,z+height*(.14+.04*(1-t)))};
-            const auto ring=[&](int i) {
-                const auto k=unsigned(skirt*91+i*17);
-                const double angle=tau*i/sides+skirt*.378;
-                const double radius=w*(.71+.43*noise(k+5));
-                return Vec{tip.x+radius*std::cos(angle),tip.y+radius*std::sin(angle),z+w*(noise(k+81)-.54)*.27};
-            };
-            for (int i=0;i<sides;++i) {
-                const Vec a=ring(i), b=ring((i+1)%sides);
-                const Vec n=unit(cross(b-a,tip-a));
-                const Vec tint=pineGreen*(.77+.38*noise(unsigned(skirt*133+i+19)));
-                tri(a,b,tip,tint,n);
-                tri(a,{tip.x,tip.y,z-.13},b,tint*.70,{0,0,-1});
-            }
-        }
-    }
-
-    void tree(PlantKind kind, unsigned tier) {
-        const bool birch=kind==PlantKind::Birch, pine=kind==PlantKind::Pine;
-        const bool maple=kind==PlantKind::Maple, willow=kind==PlantKind::Willow;
-        const double h=pine?10.7:birch?10.2:maple?7.1:willow?7.6:8.4;
-        const double width=pine?1.94:birch?2.28:maple?3.49:willow?4.02:3.01;
-        const Vec bark=pine?pineBark:birch?birchBark:oakBark;
-        const Vec tint=pine?pineGreen:birch?birchGreen:maple?Vec{.485,.216,.055}:willow?Vec{.211,.285,.106}:oakGreen;
-        const auto barkSurface=birch?EcologySurface::BirchBark:EcologySurface::Bark;
-        const auto leafSurface=pine?EcologySurface::Needles:birch?EcologySurface::BirchFoliage:EcologySurface::Foliage;
-        const auto root=joint({},pine?.046:birch?.069:.037,0,.6,.038);
-        const auto trunk=[&](double t) {
-            return Vec{(maple?-1.34:willow?.76:birch?.45:.22)*t*t,
-                       (maple?.44:.17)*std::sin(t*3.1),h*t};
-        };
-        surface=barkSurface; pivot=root;
-        const int sections=tier==0?7:tier==1?4:2;
-        for(int i=0;i<sections;++i) {
-            const auto lo=double(i)/sections,hi=double(i+1)/sections;
-            const double radius=birch?.205:pine?.245:.405;
-            const Vec from=i?trunk(lo):Vec{0,0,-.31};
-            tube(from,trunk(hi),radius*(1-lo)+.024,radius*(1-hi)+.024,bark,tier==0?11:tier==1?7:4);
-        }
-        if (pine) {
-            pineCanopy(h,width,tier);
-            if (tier==2) return;
-        }
-        if(tier==2) {
-            // Several alpha silhouettes keep directional depth at long range.
-            for(int level=0;level<(pine?4:3);++level) {
-                const double t=.46+.15*level;
-                const auto crown=trunk(t);
-                const double size=width*(pine?(1.13-.20*level):(.97-.09*level));
-                leafy(crown,{0,0,1},tint,leafSurface,size,unsigned(level+7),3);
-                if (willow && level<2) {
-                    for (int j=0;j<4;++j) {
-                        const Vec dir{std::cos(j*tau/4),std::sin(j*tau/4),0};
-                        leafy(crown+dir*(size*.70)-Vec{0,0,1.35}, {0,0,-1},tint*.87,leafSurface,1.15,unsigned(j+7*level),2);
+                const double aspect=willow?.106:kind==PlantKind::Birch?.26:.32;
+                lamina(anchor,aim,size,size*aspect,color,k,kind);
+                if (kind==PlantKind::BerryShrub && i%6==1) {
+                    const auto center=anchor+aim*.042-Vec{0,0,.032};
+                    const double r=.019+.009*noise(k+37);
+                    const Vec top=center+Vec{0,0,r},bottom=center-Vec{0,0,r};
+                    for (int j=0;j<6;++j) {
+                        const double a=j*tau/6,b=(j+1)*tau/6;
+                        const Vec q=center+Vec{r*std::cos(a),r*std::sin(a),0};
+                        const Vec p=center+Vec{r*std::cos(b),r*std::sin(b),0};
+                        const Vec pigment{.43,.039,.028};
+                        tri(q,p,top,pigment,unit(cross(p-q,top-q)));
+                        tri(p,q,bottom,pigment*.76,unit(cross(q-p,bottom-p)));
                     }
                 }
             }
-            return;
         }
-        if (tier==0) {
-            for (int i=0;i<6;++i) {
-                const double a=i*tau/6;
-                const auto tip=Vec{std::cos(a),std::sin(a),-.2}*(birch?.65:.83);
-                tube(trunk(.067),tip,birch?.073:.14,.027,bark*.9,6);
-            }
-        }
-        const int branches= tier==0?(pine?29:birch?25:28):(pine?13:10);
-        for(int i=0;i<branches;++i) {
-            const unsigned seed=unsigned(i*89+31);
-            const double f=double(i)/branches, t=pine?.23+.68*f:.32+.60*f;
-            const double a=i*2.39996323+noise(seed+7)*.58;
-            const Vec radial{std::cos(a),std::sin(a),0}, side{-radial.y,radial.x,0};
-            const double spread=width*(.54+.47*noise(seed+47))*(pine?1.24-.85*f:std::sin(pi*(f*.78+.15)));
-            const Vec start=trunk(t), elbow=start+radial*(spread*.51)+Vec{0,0,pine?-.15:spread*.24};
-            const Vec tip=start+radial*spread+side*(.24*(noise(seed+9)-.5))+Vec{0,0,pine?.32:spread*(willow?.32:.51)};
-            surface=barkSurface;
-            const auto branch=joint(start, pine?.099:birch?.146:.102,root,a,.085);
+    }
+
+    void bush(PlantKind kind,unsigned tier) {
+        const bool fern=kind==PlantKind::Fern,dry=kind==PlantKind::DryScrub,berries=kind==PlantKind::BerryShrub;
+        const Vec tint=dry?dryTint:fern?Vec{.105,.205,.047}:shrubGreen;
+        const auto foliage=dry?EcologySurface::Scrub:berries?EcologySurface::Berries:EcologySurface::Foliage;
+        const unsigned root=joint({},.075,0,.3,.08);
+        for (int i=0;i<(fern?12:15);++i) {
+            if (i%(tier==0?1:tier==1?2:4)!=0) continue;
+            const unsigned seed=unsigned(i+83);
+            const double a=i*2.39996323+.49*noise(seed+8), r=.28+.86*noise(seed+7);
+            const Vec direction{std::cos(a),std::sin(a),0},side{-direction.y,direction.x,0};
+            const Vec base=direction*(r*.07)-Vec{0,0,.10};
+            const Vec tip=direction*r+Vec{0,0,(fern?.35:.58)+.60*noise(seed+97)};
+            const auto stem=[&](double t) {
+                return base+(tip-base)*t+Vec{0,0,(fern?.34:.2)*std::sin(pi*t)};
+            };
+            surface=EcologySurface::Bark;
+            const unsigned branch=joint(base,fern?.19:.15,root,a,.12);
             pivot=branch;
-            const auto girth=(birch?.093:.136)*(1-f*.68);
-            tube(start,elbow,girth,girth*.61,bark,tier==0?8:5);
-            tube(elbow,tip,girth*.61,.012,bark,tier==0?7:4);
-            const auto direction=unit(tip-elbow);
-            pivot=joint(tip,pine?.079:.092,branch,a+1.4,pine?.16:.39);
-            const auto crownTint=maple?tint*(.82+.26*noise(seed+8))+Vec{.032,.089,.008}*noise(seed+101):tint;
-            leafy(tip,direction,crownTint,leafSurface,pine?.83:birch?1.02:1.20,seed,tier==0?5:4);
-            if (willow) for (int j=0;j<(tier==0?4:2);++j) {
-                const double stagger=double(j+1)/5;
-                const auto begin=elbow+(tip-elbow)*stagger;
-                const auto end=begin+radial*(.40+.35*stagger)+side*(.26*(noise(seed+j)-.5))-
-                               Vec{0,0,1.3+1.45*noise(seed+unsigned(j)+4)};
-                surface=barkSurface;
-                pivot=joint(begin,.129,branch,a+j*.63,.39);
-                tube(begin,end,.022,.006,bark,4);
-                for (int tuft=0;tuft<(tier==0?4:2);++tuft) {
-                    const auto middle=begin+(end-begin)*(.24+.19*tuft);
-                    leafy(middle,{0,0,-1},tint*(1.04-.08*tuft),leafSurface,.67,seed+unsigned(11*j+3*tuft),3);
-                }
-            }
-            if(tier==0) for(int j=0;j<3;++j) {
-                const double w=.34+.21*j;
-                const auto mid=start+(tip-start)*w;
-                const auto branchTip=mid+radial*.37+side*((j%2?1:-1)*(.41+.25*noise(seed+j)))
-                                     +Vec{0,0,pine?.10:.24};
-                surface=barkSurface;
-                pivot=branch;
-                tube(mid,branchTip,girth*.33,.009,bark*.92,5);
-                pivot=joint(branchTip,pine?.064:.107,branch,a+.73*j,pine?.16:.43);
-                leafy(branchTip,unit(branchTip-mid),crownTint*.92,leafSurface,pine?.62:birch?.78:.86,seed+unsigned(j*31),4);
-                // Some distinct near leaves sit outside the texture-card groups.
-                if(!pine) {
-                    surface=birch?EcologySurface::BirchLeaf:EcologySurface::Leaf;
-                    const auto leafCenter=branchTip+unit(branchTip-mid)*.46;
-                    card(leafCenter,side*.125,unit(Vec{0,0,1}+radial*.51)*.23,crownTint*1.12,unit(Vec{0,0,1}+radial));
-                }
+            woody(stem,[](double t){return .039*(1-.93*t);},tier==0?9:3,tier==0?10:5,seed,oakBark);
+            const int shoots=fern?9:6;
+            for (int j=0;j<shoots;j+=(tier==0?1:tier==1?2:3)) {
+                const double t=(j+1.0)/(shoots+1);
+                const double spread=(fern?.36:.46)*std::sin(pi*(.15+t*.82));
+                const Vec start=stem(t),end=start+side*(j%2?spread:-spread)+direction*(.14+.14*t)+
+                    Vec{0,0,fern?-.06:.20+.15*noise(seed+j)};
+                shoot(start,end,branch,seed+unsigned(j)*61,tier,kind,tint,EcologySurface::Bark,foliage,.011,
+                      fern?.145:dry?.112:.159);
             }
         }
     }
+
+    void tree(PlantKind kind,unsigned tier) {
+        const bool birch=kind==PlantKind::Birch,pine=kind==PlantKind::Pine;
+        const bool maple=kind==PlantKind::Maple,willow=kind==PlantKind::Willow;
+        const double h=pine?10.7:birch?10.2:maple?7.1:willow?7.6:8.4;
+        const double width=pine?2.62:birch?2.37:maple?4.19:willow?3.86:3.58;
+        const Vec bark=pine?pineBark:birch?birchBark:oakBark;
+        const Vec tint=pine?pineGreen:birch?birchGreen:maple?Vec{.268,.114,.031}:willow?Vec{.112,.174,.060}:oakGreen;
+        const auto wood=birch?EcologySurface::BirchBark:EcologySurface::Bark;
+        const auto foliage=pine?EcologySurface::Needles:birch?EcologySurface::BirchFoliage:EcologySurface::Foliage;
+        const unsigned root=joint({},pine?.046:birch?.064:.041,0,.6,.038);
+        const auto trunk=[&](double t) {
+            return Vec{(maple?-1.15:willow?.68:birch?.37:.23)*t*t,
+                       (maple?.43:.21)*std::sin(4*t)*t,(h+.32)*t-.32};
+        };
+        const auto trunkRadius=[&](double t) {
+            const double thick=birch?.22:pine?.26:.4;
+            return .018+thick*std::pow(1-t,.91)*(.91+.31*std::exp(-17*t)+.054*std::sin(t*18));
+        };
+        pivot=root;
+        surface=wood;
+        woody(trunk,trunkRadius,tier==0?46:tier==1?14:6,tier==0?48:tier==1?16:9,17+unsigned(kind),bark);
+        if (tier==0) for (int i=0;i<7;++i) {
+            const unsigned seed=unsigned(i)*49+83;
+            const double a=tau*i/7+.32*noise(seed),r=(birch?.62:.94)*(.78+.52*noise(seed+9));
+            const Vec start=trunk(.069),tip{r*std::cos(a),r*std::sin(a),-.23};
+            const auto curve=[&](double t) {return start+(tip-start)*t+Vec{0,0,.16*std::sin(pi*t)};};
+            woody(curve,[&](double t){return (birch?.08:.15)*(1-.97*t);},8,13,seed,bark*.88);
+        }
+        const int branches=pine?34:birch?30:32;
+        for (int i=0;i<branches;++i) {
+            if (i%(tier==0?1:tier==1?2:3)!=0) continue;
+            const unsigned seed=unsigned(i)*601+7+unsigned(kind)*29;
+            const double f=double(i)/branches;
+            const double t=(pine?.21:.30)+(pine?.75:.65)*f+(noise(seed+5)-.5)*.054;
+            const double a=i*2.39996323+(noise(seed+7)-.5)*1.02;
+            const Vec outward{std::cos(a),std::sin(a),0},side{-outward.y,outward.x,0};
+            const double taper=pine?1.14-1.02*f:std::pow(std::sin(pi*(.19+.77*f)),.83);
+            const double lengthM=width*taper*(.63+.48*noise(seed+23));
+            const Vec start=trunk(t);
+            const double rise=pine?-.29+(noise(seed+28)-.26)*.61:willow?.09+.32*noise(seed+28):.08+.73*noise(seed+28);
+            const auto branchCurve=[&](double b) {
+                return start+outward*(lengthM*b)+side*(lengthM*.35*b*b*(noise(seed+42)-.37))+
+                    Vec{0,0,lengthM*(rise*b+.20*std::sin(pi*b))};
+            };
+            surface=wood;
+            const unsigned branch=joint(start,pine?.11:.12,root,a,.09);
+            pivot=branch;
+            const double girth=(birch?.108:.136)*(1-.71*f)*(.83+.35*noise(seed+11));
+            woody(branchCurve,[&](double b){return .008+girth*std::pow(1-b,1.18);},
+                  tier==0?16:tier==1?6:3,tier==0?18:tier==1?8:5,seed,bark);
+            const Vec color=tint*(.83+.38*noise(seed+53));
+            const int shoots=pine?12:9;
+            for (int j=0;j<shoots;j+=(tier==0?1:tier==1?2:3)) {
+                const unsigned k=seed+unsigned(j)*59;
+                const double b=(j+1.0)/(shoots+1);
+                const Vec base=branchCurve(.28+.69*b);
+                const double extension=std::max(pine?.32:.42,lengthM*(.53-.28*b))*(.77+.55*noise(k+11));
+                const double lift=willow?-.61-.42*noise(k+15):pine?-.12+.34*noise(k+15):.37+.63*noise(k+15);
+                const Vec aim=unit(outward*(.39+.33*b)+side*(j%2?.69:-.69)+Vec{0,0,lift});
+                const double lengthToTip=willow?extension*1.48:extension;
+                const double leafSize=(pine?.265:willow?.33:birch?.253:.35)*(.82+.34*noise(k+19));
+                shoot(base,base+aim*lengthToTip,branch,k,tier,kind,color,wood,foliage,
+                      girth*(.35-.16*b),leafSize);
+            }
+        }
+    }
+
 
     void rock(PlantKind kind, unsigned tier) {
         surface=EcologySurface::Rock;
@@ -441,6 +507,14 @@ struct Builder {
                 if (closeStoneBases) emit(ring(0,j+1),ring(0,j),center-Vec{0,0,.11*height});
             }
         }
+    }
+
+    void species(PlantKind kind, unsigned tier) {
+        if (kind<=PlantKind::Carpet) grass(kind,tier);
+        else if (kind<=PlantKind::BerryShrub) bush(kind,tier);
+        else if (ecologyTree(kind)) tree(kind,tier);
+        else if (ecologyRock(kind)) rock(kind,tier);
+        else flowering(kind,tier);
     }
 };
 
@@ -530,18 +604,22 @@ EcologyMeshes makeEcologyMeshes() {
     for(unsigned tier=0;tier<ecologyTiers;++tier) for(unsigned index=0;index<plantKinds;++index) {
         auto& range=output.ranges[tier*plantKinds+index];
         range.first=std::uint32_t(output.vertices.size());
-        const auto kind=PlantKind(index);
-        if(kind<=PlantKind::Carpet) builder.grass(kind,tier);
-        else if(kind<=PlantKind::BerryShrub) builder.bush(kind,tier);
-        else if(ecologyTree(kind)) builder.tree(kind,tier);
-        else if(kind<=PlantKind::Boulder) builder.rock(kind,tier);
-        else builder.flowering(kind,tier);
+        builder.species(PlantKind(index),tier);
         range.count=std::uint32_t(output.vertices.size())-range.first;
     }
     return output;
 }
 
-std::shared_ptr<const ModelAsset> makeEcologyCollisionAsset(PlantKind kind) {
+EcologyMeshes makeEcologyMesh(PlantKind kind, unsigned tier) {
+    if (unsigned(kind)>=plantKinds || tier>=ecologyTiers) throw std::invalid_argument("Invalid ecology mesh request");
+    EcologyMeshes mesh{};
+    mesh.pivots.emplace_back();
+    Builder{mesh}.species(kind,tier);
+    mesh.ranges[tier*plantKinds+unsigned(kind)].count=std::uint32_t(mesh.vertices.size());
+    return mesh;
+}
+
+std::shared_ptr<const ModelAsset> makeEcologyCollisionAsset(PlantKind kind, double finest, double coarsest) {
     EcologyMeshes mesh{};
     mesh.pivots.emplace_back();
     Builder builder{mesh};
@@ -549,7 +627,13 @@ std::shared_ptr<const ModelAsset> makeEcologyCollisionAsset(PlantKind kind) {
         std::vector<ModelTube> tubes;
         builder.collisionTubes = &tubes;
         builder.tree(kind, 0);
-        return ModelAsset::fromCollisionGeometry(std::move(tubes), {}, .0625, .25);
+        return ModelAsset::fromCollisionGeometry(std::move(tubes),{},finest>0?finest:.0625,coarsest>0?coarsest:.25);
+    }
+    if (kind>=PlantKind::Fern && kind<=PlantKind::BerryShrub) {
+        std::vector<ModelTube> tubes;
+        builder.collisionTubes=&tubes;
+        builder.bush(kind,0);
+        return ModelAsset::fromCollisionGeometry(std::move(tubes),{},finest>0?finest:.015625,coarsest>0?coarsest:.0625);
     }
     if (!ecologyRock(kind)) throw std::invalid_argument("Ecology species has no solid collider");
     builder.closeStoneBases = true;
@@ -563,7 +647,7 @@ std::shared_ptr<const ModelAsset> makeEcologyCollisionAsset(PlantKind kind) {
         }
         triangles.push_back(tri);
     }
-    return ModelAsset::fromCollisionGeometry({}, std::move(triangles), .03125, .125);
+    return ModelAsset::fromCollisionGeometry({},std::move(triangles),finest>0?finest:.03125,coarsest>0?coarsest:.125);
 }
 
 ModelTransform ecologyModelTransform(const EcologyGpuInstance& instance) {

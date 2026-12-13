@@ -275,9 +275,9 @@ PlanetSurfaceSample Planet::sampleSurface(Vec direction, double spacing, bool sa
     return {height, unit(direction - tangent / (planetRadius + height), direction), craterMaterial};
 }
 
-static double rillSampleScale(double spacing) {
-    // At those extremes every rill either survives completely or drops out.
-    return spacing<=2?0:std::min(256.0,spacing);
+static double alpineSampleScale(double spacing) {
+    // At those extremes all spatial relief bands are fully present or filtered.
+    return spacing<=.34?0:std::min(256.0,spacing);
 }
 
 float Planet::sdf(Vec p,double fieldSpacing) const {
@@ -286,7 +286,7 @@ float Planet::sdf(Vec p,double fieldSpacing) const {
     // 2400m band would move roots toward cell midpoints hundreds of km away.
     const Vec direction=unit(p);
     Vec unused;
-    const double scale=preset_==TerrainPreset::Ecology?rillSampleScale(fieldSpacing):0;
+    const double scale=preset_==TerrainPreset::Ecology?alpineSampleScale(fieldSpacing):0;
     const double height=scale>0?sampleGeology<false>(direction,unused,nullptr,0,scale):elevation(direction);
     return float(r-planetRadius-height);
 }
@@ -310,7 +310,7 @@ double Planet::sdfVariation(Vec center,double radius) const {
     const double angularReach=radius*planetRadius/minimumRadius;
     const bool alpine=preset_==TerrainPreset::Ecology &&
         (angularReach>62000 || alpineRegionNear(center/centerRadius,48900+angularReach));
-    return radius*(1+(alpine?31:12)*planetRadius/minimumRadius)+.01;
+    return radius*(1+(alpine?44:12)*planetRadius/minimumRadius)+.01;
 }
 
 Vec Planet::invokerDirection(int index, double frame) const {
@@ -492,7 +492,7 @@ public:
     float raw(Key grid,int level) {
         // Raw procedural samples are distinct from the interpolated seam
         // cache. Only scale-independent fields can share raw samples across LODs.
-        const double spacing=planet_.preset()==TerrainPreset::Ecology?rillSampleScale(std::ldexp(finestSpacing_,level)):0;
+        const double spacing=planet_.preset()==TerrainPreset::Ecology?alpineSampleScale(std::ldexp(finestSpacing_,level)):0;
         const int cacheLevel=spacing==0?0:spacing==256?-1:level+1;
         const auto hash = std::uint32_t(grid.x) * 0x9e3779b9U ^ std::uint32_t(grid.y) * 0x85ebca77U ^
                           std::uint32_t(grid.z) * 0xc2b2ae3dU ^ std::uint32_t(cacheLevel)*0x27d4eb2dU;
@@ -883,7 +883,7 @@ std::size_t deferNonSurfaceDistances(const Chunk& chunk, std::vector<float>& sam
 }
 
 std::size_t reuseInteriorDagSamples(const TerrainDag& dag, const Chunk& chunk, std::vector<float>& samples,
-                                   std::size_t& deferred, bool deferInactive,bool filterRills) {
+                                   std::size_t& deferred, bool deferInactive,bool filterAlpineRelief) {
     const int count = chunk.cells + 1;
     const int stride = 1 << chunk.lod;
     const Vec center = chunk.box.center();
@@ -893,7 +893,7 @@ std::size_t reuseInteriorDagSamples(const TerrainDag& dag, const Chunk& chunk, s
         // Uniform leaves may contain a conservative distance. Only use exact
         // samples, and stay inside both bricks to exclude interpolated seams.
         if (!isSampledDagField(field)) return;
-        if (filterRills && rillSampleScale(std::ldexp(gridSpacing(prior.densityShift),prior.level))!=rillSampleScale(chunk.spacing))
+        if (filterAlpineRelief && alpineSampleScale(std::ldexp(gridSpacing(prior.densityShift),prior.level))!=alpineSampleScale(chunk.spacing))
             return;
         const Key priorOrigin{prior.x * fineCells, prior.y * fineCells, prior.z * fineCells};
         const int priorStride = 1 << prior.level;
@@ -934,8 +934,8 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     const auto box = bounds(key);
     const bool shell = intersectsPlanetShell(key, planet.elevationRange());
     auto chunk = std::make_unique<Chunk>(Chunk{key, lod, cells, box, (box.hi.x - box.lo.x) / cells, {}, {}, {}, {}, {}});
-    const bool filterRills=planet.preset()==TerrainPreset::Ecology;
-    const bool sameFieldScale=!filterRills || (previous && rillSampleScale(previous->spacing)==rillSampleScale(chunk->spacing));
+    const bool filterAlpineRelief=planet.preset()==TerrainPreset::Ecology;
+    const bool sameFieldScale=!filterAlpineRelief || (previous && alpineSampleScale(previous->spacing)==alpineSampleScale(chunk->spacing));
     auto start = Clock::now();
     const auto storeUniform = [&](float value, const Planet* deferred = nullptr) {
         if (method != Method::Mesh) {
@@ -1004,7 +1004,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     static thread_local std::vector<float> samples;
     samples.assign(sampleCount, tryLodReuse || narrowBand ? std::numeric_limits<float>::quiet_NaN() : 0);
     std::size_t deferred = 0;
-    const auto reusedLodSamples=tryLodReuse?reuseInteriorDagSamples(*previousDag,*chunk,samples,deferred,narrowBand,filterRills):0;
+    const auto reusedLodSamples=tryLodReuse?reuseInteriorDagSamples(*previousDag,*chunk,samples,deferred,narrowBand,filterAlpineRelief):0;
     stats.reusedLodSamples += reusedLodSamples;
     const bool reuseCertifiedInterior = narrowBand && priorStride == stride;
     if (narrowBand && !reuseCertifiedInterior)

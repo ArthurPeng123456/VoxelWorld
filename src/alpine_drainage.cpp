@@ -22,6 +22,12 @@ double jitter(std::uint32_t seed) {
     return ((seed ^ (seed >> 16)) & 65535u) / 65535.0 - .5;
 }
 
+struct JointBand { double pitch, relief, axisX, axisY, aspect; };
+constexpr std::array jointBands{
+    JointBand{385,49,.8,.6,.76}, JointBand{89,14,-.28,.96,.68},
+    JointBand{17,3.4,.96,.28,.82}, JointBand{3.4,.67,.6,-.8,.72}
+};
+
 struct Wave { double value, derivative; };
 Wave channelNoise(double phase,std::uint32_t seed) {
     const double cell=std::floor(phase), t=phase-cell;
@@ -49,7 +55,7 @@ Vec AlpineRegion::drainagePoint(int x, int y) const {
     return {(x+ox)*pitch-reach, (y+oy)*pitch-reach, 0};
 }
 
-void AlpineRegion::routeDrainage(const std::array<double, row*row>& heights) {
+void AlpineRegion::routeDrainage(const std::array<double, row*row>& heights,const ReliefSamples* subcellRelief) {
     struct Node { Vec position; int receiver{-1}; double slope{}, area{1}; };
     std::vector<Node> graph(heights.size());
     std::vector<int> order(heights.size());
@@ -114,6 +120,7 @@ void AlpineRegion::routeDrainage(const std::array<double, row*row>& heights) {
     for (int y=0;y<cells;++y) for (int x=0;x<cells;++x) {
         const int i=y*row+x;
         double residual = std::abs(heights[i]+heights[i+row+1]-heights[i+1]-heights[i+row])*.5;
+        if (subcellRelief) residual=std::max(residual,double((*subcellRelief)[y*cells+x]));
         for (int corner : {i,i+1,i+row,i+row+1}) {
             if (corner%row>0 && corner%row<cells)
                 residual=std::max(residual,std::abs(heights[corner]-.5*(heights[corner-1]+heights[corner+1])));
@@ -158,6 +165,74 @@ AlpineRegion::Incision AlpineRegion::sampleIncision(double x,double y,double spa
         const double filter=depthUnit/fieldPitch*(1-smooth(.55*fieldPitch,2*fieldPitch,spacing/span));
         result.dx*=filter;
         result.dy*=filter;
+    }
+    return result;
+}
+
+AlpineRegion::RockRelief AlpineRegion::sampleJointedRock(double x,double y,double spacing,bool gradient,double fieldSpacing) const {
+    struct Fault { double u,v,along,across,length,width,throwHeight,bend; };
+    struct Neighborhood {
+        std::array<Fault,9> faults;
+        int x{},y{};
+        std::uint32_t seed{};
+        bool valid{};
+    };
+    thread_local std::array<Neighborhood,jointBands.size()> neighborhoods{};
+    RockRelief result;
+    const auto regionSeed=std::uint32_t(phase*100000);
+    for (unsigned i=0;i<jointBands.size();++i) {
+        const auto& band=jointBands[i];
+        const double width=band.pitch*band.aspect*span;
+        const double resolved=1-smooth(.17*width,.50*width,fieldSpacing);
+        if (resolved<=0) continue;
+        const double u=(x*band.axisX+y*band.axisY)/band.pitch;
+        const double v=(y*band.axisX-x*band.axisY)/(band.pitch*band.aspect);
+        const int column=int(std::floor(u)),rowIndex=int(std::floor(v));
+        const auto seed=regionSeed^(0x85ebca77U*(i+1));
+        auto& neighborhood=neighborhoods[i];
+        if (!neighborhood.valid || neighborhood.x!=column || neighborhood.y!=rowIndex || neighborhood.seed!=seed) {
+            neighborhood.valid=true;
+            neighborhood.x=column;
+            neighborhood.y=rowIndex;
+            neighborhood.seed=seed;
+            unsigned slot=0;
+            // Faults have finite support, shorter than the gap to any cell outside this neighborhood.
+            for (int sy=-1;sy<=1;++sy) for (int sx=-1;sx<=1;++sx) {
+                const auto key=seed^(std::uint32_t(column+sx)*0x9e3779b9U)^(std::uint32_t(rowIndex+sy)*0xc2b2ae3dU);
+                const double turn=1.5*jitter(key^0x94d049bbU);
+                const double axisU=1/std::sqrt(1+turn*turn);
+                const double strength=.52+jitter(key^0x165667b1U);
+                neighborhood.faults[slot++]={sx+.5+.62*jitter(key),sy+.5+.62*jitter(key^0x27d4eb2fU),
+                    axisU,axisU*turn,.65+.30*jitter(key^0xd3a2646cU),.27+.17*jitter(key^0xfd7046c5U),
+                    strength*strength,1.10*jitter(key^0xb55a4f09U)};
+            }
+        }
+        const double normalWeight=gradient?1-smooth(.12*width,.45*width,spacing):0;
+        const double localU=u-column,localV=v-rowIndex;
+        for (const auto& fault:neighborhood.faults) {
+            const double uDelta=localU-fault.u,vDelta=localV-fault.v;
+            const double a=(uDelta*fault.along+vDelta*fault.across)/fault.length;
+            if (std::abs(a)>=1) continue;
+            const double b=(vDelta*fault.along-uDelta*fault.across)/fault.width+fault.bend*(a*a-.32);
+            if (std::abs(b)>=1) continue;
+            // A curved, finite offset has a chipped lip on one side and a
+            // narrow cut in the middle. Both ends dissolve into intact rock.
+            const double tip=1-a*a,edge=1-b*b;
+            const double cut=std::max(0.0,1-4*b*b);
+            const double lip=1.28*b-.16;
+            const double profile=lip*edge*edge-.65*cut*cut;
+            const double amplitude=band.relief*resolved*fault.throwHeight;
+            result.height+=amplitude*tip*tip*profile;
+            if (normalWeight<=0) continue;
+            const double crossSlope=1.28*edge*edge-4*b*edge*lip+10.4*b*cut;
+            const double weight=amplitude*normalWeight/band.pitch;
+            const double da=(-4*a*tip*profile+tip*tip*crossSlope*2*fault.bend*a)/fault.length;
+            const double db=tip*tip*crossSlope/fault.width;
+            const double du=da*fault.along-db*fault.across;
+            const double dv=(da*fault.across+db*fault.along)/band.aspect;
+            result.dx+=weight*(du*band.axisX-dv*band.axisY);
+            result.dy+=weight*(du*band.axisY+dv*band.axisX);
+        }
     }
     return result;
 }

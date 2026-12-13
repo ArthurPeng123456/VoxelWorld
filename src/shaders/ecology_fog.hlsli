@@ -33,10 +33,41 @@ float3 blendCanyonFog(float3 background,float3 ray,float limit) {
         density+=canyonExtinction(p)*(t1-t0)*span;
         if (density>5.5) break;
     }
-    const float3 ambient=float3(.39,.49,.61);
-    const float3 solar=float3(.47,.43,.34)*pow(saturate(.5+.5*dot(ray,sunlight.xyz)),5);
+    const float3 ambient=float3(.245,.326,.435);
+    const float3 solar=float3(.41,.40,.37)*pow(saturate(.5+.5*dot(ray,sunlight.xyz)),6);
     const float daylight=smoothstep(-.12,.21,dot(sunlight.xyz,alpineRows[2].xyz));
     return lerp((ambient+solar)*lerp(.17,1,daylight),background,exp(-density));
+}
+
+float3 blendAlpineVeil(float3 background,float3 ray,float limit) {
+    const float3 origin=float3(alpineRows[0].w,alpineRows[1].w,alpineRows[2].w);
+    const float3 v=float3(dot(ray,alpineRows[0].xyz),dot(ray,alpineRows[1].xyz),dot(ray,alpineRows[2].xyz));
+    const float3 inverse=lerp(-1,1,step(0,v))/max(abs(v),1e-6);
+    const float lower=alpineProfile.y+760,upper=alpineProfile.y+2090;
+    const float3 a=(float3(-18800,-14500,lower)-origin)*inverse;
+    const float3 b=(float3(18800,21600,upper)-origin)*inverse;
+    const float3 lo=min(a,b),hi=max(a,b);
+    const float start=max(0,max(lo.x,max(lo.y,lo.z)));
+    const float end=min(limit,min(hi.x,min(hi.y,hi.z)));
+    if (end<=start) return background;
+    const float stepLength=(end-start)/8;
+    const float phase=alpineFog.y,time=alpineFog.z;
+    float column=0;
+    [loop] for (int i=0;i<8;++i) {
+        const float3 p=origin+v*(start+(i+.5)*stepLength);
+        const float envelope=(1-smoothstep(9400,18700,abs(p.x)))*
+                             smoothstep(-14500,-5100,p.y)*(1-smoothstep(13100,21500,p.y));
+        const float h=p.z+alpineProfile.x*dot(p.xy,p.xy)/(2*atmosphere.x)-alpineProfile.y;
+        const float ripple=175*sin(p.x*.00034+p.y*.00043+phase-time*.23)+
+                           73*sin(p.y*.0018-p.x*.00093+phase+time*.37);
+        const float shelf=1-smoothstep(65,335,abs(h-1390-ripple));
+        const float wisp=.24+.76*smoothstep(-.66,.75,sin(p.x*.00052-p.y*.00027+phase-time*.16));
+        column+=envelope*shelf*wisp;
+    }
+    const float facing=saturate(.52+.48*dot(ray,sunlight.xyz));
+    const float daylight=smoothstep(-.14,.28,dot(sunlight.xyz,alpineRows[2].xyz));
+    const float3 air=lerp(float3(.136,.203,.30),float3(.52,.59,.66),facing*facing*facing)*lerp(.18,1,daylight);
+    return lerp(air,background,exp(-.00012*alpineFog.x*column*stepLength));
 }
 
 float3 compositeLandscapeAir(float3 base,float2 uv,float3 ray,float distance) {
@@ -44,6 +75,6 @@ float3 compositeLandscapeAir(float3 base,float2 uv,float3 ray,float distance) {
     // Fog is below the cloud layer. From above that layer, integrate it
     // against the opaque slope before compositing the nearer clouds.
     if (terrainParams.w>cloudLayer.x-atmosphere.x)
-        return compositeClouds(blendCanyonFog(base,ray,distance),uv,distance);
-    return blendCanyonFog(compositeClouds(base,uv,distance),ray,distance);
+        return compositeClouds(blendAlpineVeil(blendCanyonFog(base,ray,distance),ray,distance),uv,distance);
+    return blendCanyonFog(blendAlpineVeil(compositeClouds(base,uv,distance),ray,distance),ray,distance);
 }

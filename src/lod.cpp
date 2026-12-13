@@ -379,7 +379,7 @@ AdaptiveLayout::AdaptiveLayout(const Planet& planet, const std::vector<LodSource
                 if (!requested && terrainError && !source.centerOnly && spacing>=1 && spacing<=512 &&
                     (source.lookDetail || spacing>=16)) {
                     const bool closeDetail=spacing<4;
-                    const double distantBonus=spacing>=16?20:0;
+                    const double distantBonus=spacing>=16?60:0;
                     const double viewReach=closeDetail?114:236+distantBonus;
                     const double maxReach=source.lookDetail?std::min(36000.0,spacing*viewReach):std::min(16000.0,spacing*154);
                     const auto& focus=footprints[i][target];
@@ -387,7 +387,7 @@ AdaptiveLayout::AdaptiveLayout(const Planet& planet, const std::vector<LodSource
                         if (terrainRelief<0) terrainRelief=planet.alpineDetail(box.center(),length(box.hi-box.lo)*.5);
                         const double relief=terrainRelief;
                         const double ridge=std::clamp((relief-.72)/.28,0.0,1.0);
-                        const double viewScale=closeDetail?86+28*relief:152+84*relief+distantBonus*ridge;
+                    const double viewScale=closeDetail?86+28*relief:152+84*relief+distantBonus*ridge;
                         const double reach=std::min(maxReach,spacing*(source.lookDetail?viewScale:104+50*relief));
                         const double minimumRelief=source.lookDetail?(spacing<16?.48:.13):.72;
                         requested=relief>minimumRelief && overlaps(box.expanded(splat(reach)),focus);
