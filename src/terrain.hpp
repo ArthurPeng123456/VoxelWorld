@@ -334,7 +334,7 @@ private:
 
 // The numeric order is serialized by --sweep-backend and the viewer, so new
 // backends are appended rather than inserted.
-enum class Method { Mesh, Grid, Dag, Vdb, Brick, Quant };
+enum class Method { Mesh, Grid, Dag, Vdb, Brick, Quant, TileQuant };
 const char* name(Method method);
 
 // Shared int16 payload palette for Quant backends.
@@ -354,17 +354,23 @@ const char* name(Method method);
 // a slot id keeps its address for the palette's whole life even while other
 // chunks append payloads. That is what lets resident chunks keep answering
 // fieldRay/fieldSweep while a background build is interning new bricks.
-class QuantPalette {
+// Side is the edge of one palette payload, so a palette can intern 8^3 bricks
+// (Quant, 1 KiB each) or 2^3 tiles (TileQuant, 16 B each) with the same lock
+// free read path and the same append-only slot arena.
+template <int Side>
+class Palette {
 public:
     using Slot = std::uint32_t;
-    static constexpr int side = 8;
+    static constexpr int side = Side;
     static constexpr std::size_t volume = std::size_t(side) * side * side;
     static constexpr std::size_t brickBytes = volume * sizeof(std::int16_t);
     using Payload = std::array<std::int16_t, volume>;
 
 private:
-    static constexpr std::size_t slabBricks = 32;
-    static constexpr int slabShift = 5;
+    // ~32 KiB per slab for bricks, 8 KiB for tiles: the tile palette sees far
+    // more interned payloads, so a 32-entry slab would thrash its slot table.
+    static constexpr std::size_t slabBricks = (side >= 8 ? 32 : 512);
+    static constexpr int slabShift = (side >= 8 ? 5 : 9);
     static_assert((std::size_t(1) << slabShift) == slabBricks);
     struct Slab { std::array<std::int16_t, slabBricks * volume> values; };
 
@@ -385,23 +391,23 @@ public:
             for (std::size_t i = 0; i < out.size(); ++i) out[i] = base[offsets[i]];
         }
     private:
-        friend class QuantPalette;
+        friend class Palette;
         explicit View(const Slab* const* slabs) : slabs_(slabs) {}
         const Slab* const* slabs_{};
     };
 
     // The first slot table exists from construction, so a chunk can capture its
     // View before any brick has been interned.
-    QuantPalette() { grow(); }
+    Palette() { grow(); }
 
     // Build-time entry point: returns the slot that already holds this payload,
     // or appends it and returns the new slot.
     Slot intern(const Payload& payload) {
-        const std::uint64_t signature = digest(payload);
+        const std::uint32_t signature = digest(payload);
         std::lock_guard<std::mutex> lock(build_);
         if (index_.empty()) index_.assign(minTable, Entry{});
         const std::size_t mask = index_.size() - 1;
-        for (std::size_t i = std::size_t(signature >> 32) & mask;; i = (i + 1) & mask) {
+        for (std::size_t i = std::size_t(signature) & mask;; i = (i + 1) & mask) {
             const Entry& entry = index_[i];
             if (!entry.slotPlusOne) break;
             if (entry.signature == signature && equal(entry.slotPlusOne - 1, payload)) {
@@ -438,11 +444,14 @@ public:
     }
 
 private:
-    struct Entry { std::uint64_t signature{}; Slot slotPlusOne{}; };
+    // One entry per interned payload: a 32-bit digest for the first probe test
+    // plus the slot. The digest is only a filter, equality still falls through to
+    // a byte compare, so 4 bytes of signature are enough and halve the index.
+    struct Entry { std::uint32_t signature{}; Slot slotPlusOne{}; };
     static constexpr std::size_t minTable = 256;
     static constexpr std::size_t firstCapacity = 64;
 
-    static std::uint64_t digest(const Payload& payload) {
+    static std::uint32_t digest(const Payload& payload) {
         constexpr std::size_t words = brickBytes / sizeof(std::uint64_t);
         static_assert(brickBytes % sizeof(std::uint64_t) == 0);
         const auto* bytes = reinterpret_cast<const unsigned char*>(payload.data());
@@ -452,7 +461,7 @@ private:
             std::memcpy(&word, bytes + i * sizeof(word), sizeof(word));
             hash = (hash ^ word) * 0xff51afd7ed558ccdULL;
         }
-        return hash ^ (hash >> 29);
+        return std::uint32_t(hash ^ (hash >> 29));
     }
     const std::int16_t* slotData(Slot slot) const {
         const Slab* const* table = table_.load(std::memory_order_relaxed);
@@ -485,9 +494,9 @@ private:
         tables_.push_back(std::move(next));
         capacity_ = capacity;
     }
-    void insert(std::uint64_t signature, Slot slot) {
+    void insert(std::uint32_t signature, Slot slot) {
         const std::size_t mask = index_.size() - 1;
-        for (std::size_t i = std::size_t(signature >> 32) & mask;; i = (i + 1) & mask) {
+        for (std::size_t i = std::size_t(signature) & mask;; i = (i + 1) & mask) {
             if (!index_[i].slotPlusOne) {
                 index_[i] = Entry{signature, slot + 1};
                 return;
@@ -499,7 +508,7 @@ private:
         const std::size_t mask = capacity - 1;
         for (const Entry& entry : index_) {
             if (!entry.slotPlusOne) continue;
-            std::size_t i = std::size_t(entry.signature >> 32) & mask;
+            std::size_t i = std::size_t(entry.signature) & mask;
             while (next[i].slotPlusOne) i = (i + 1) & mask;
             next[i] = entry;
         }
@@ -519,6 +528,11 @@ private:
     mutable std::mutex build_;
 };
 
+// 8^3 brick payloads: the Quant backend.
+using QuantPalette = Palette<8>;
+// 2^3 tile payloads: the TileQuant backend interns each eight-sample cell.
+using TilePalette = Palette<2>;
+
 class Storage {
 public:
     virtual ~Storage() = default;
@@ -526,11 +540,12 @@ public:
     virtual std::array<float, 8> corners(Key index) const;
     virtual std::size_t bytes() const = 0;
 };
-// Quant backends resolve their band bricks through this palette. A null palette
-// makes the backend allocate a private one (standalone builds and tests).
+// Quant/TileQuant backends resolve their payloads through these palettes. A null
+// palette makes the backend allocate a private one (standalone builds and tests).
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
                                      bool morton, double spacing, Vec origin,
-                                     const std::shared_ptr<QuantPalette>& palette = {});
+                                     const std::shared_ptr<QuantPalette>& palette = {},
+                                     const std::shared_ptr<TilePalette>& tiles = {});
 
 struct Cell {
     Vec origin;
@@ -625,7 +640,8 @@ std::uint64_t newTerrainSamplingEpoch();
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
                                   Method method, bool morton, BuildStats& stats, const Chunk* previous = nullptr,
                                   std::uint64_t samplingEpoch = 0,
-                                  const std::shared_ptr<QuantPalette>& palette = {});
+                                  const std::shared_ptr<QuantPalette>& palette = {},
+                                  const std::shared_ptr<TilePalette>& tiles = {});
 void meshChunk(Chunk& chunk, bool indexField = true, const Chunk* previous = nullptr);
 
 }  // namespace voxel

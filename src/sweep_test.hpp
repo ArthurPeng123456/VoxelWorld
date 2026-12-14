@@ -117,6 +117,9 @@ struct SweepProfile {
     // same chunks would cost as plain int16 samples without band storage.
     std::size_t quantBricks{}, quantReferences{}, denseInt16Bytes{};
     std::size_t triangleBytes{};  // mesh backend: triangle soup + BVH; 0 for field backends
+    // Terrain mesh the chunks generated for rendering, independent of backend:
+    // the triangle soup (or vertices plus indices) is what a renderer would hold.
+    std::size_t meshGeometryBytes{}, meshTriangles{};
     double buildMs{};
     double microseconds{};  // total time of the measured sweeps
     int contact{}, miss{}, unresolved{};

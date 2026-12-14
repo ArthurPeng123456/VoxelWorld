@@ -334,6 +334,7 @@ std::size_t Clipmap::bytes() const {
 World::World(const Planet& planet, Method method, bool morton, double density, TerrainPreparation prepareTerrain)
     : physics(method, chunks), planet_(planet), method_(method), morton_(morton),
       quantPalette_(std::make_shared<QuantPalette>()),
+      tilePalette_(std::make_shared<TilePalette>()),
       densityShift_(voxelDensityShift(density)), publishedDensityShift_(densityShift_),
       clipmap_(densityShift_, planet.elevationRange(), &planet), prepareTerrain_(std::move(prepareTerrain)) {
     publishedClipmapBytes_ = clipmap_.bytes();
@@ -495,7 +496,7 @@ void World::build(Batch& batch, const Layout& layout) {
                 const bool forced = batch.forced.count(key) != 0;
                 built[i].chunk = buildChunk(planet_, layout, key, method_, morton_, built[i].stats,
                                             forced || previous == chunks.end() ? nullptr : previous->second.get(),
-                                            samplingEpoch, quantPalette_);
+                                            samplingEpoch, quantPalette_, tilePalette_);
             }
         });
     });
@@ -625,15 +626,21 @@ TerrainMemory World::terrainMemory() const {
 }
 
 std::size_t World::sharedFieldBytes() const {
-    return method_ == Method::Quant ? quantPalette_->bytes() : 0;
+    if (method_ == Method::Quant) return quantPalette_->bytes();
+    if (method_ == Method::TileQuant) return tilePalette_->bytes();
+    return 0;
 }
 
 std::size_t World::sharedFieldBricks() const {
-    return method_ == Method::Quant ? quantPalette_->blockCount() : 0;
+    if (method_ == Method::Quant) return quantPalette_->blockCount();
+    if (method_ == Method::TileQuant) return tilePalette_->blockCount();
+    return 0;
 }
 
 std::size_t World::sharedFieldReferences() const {
-    return method_ == Method::Quant ? quantPalette_->blockCount() + quantPalette_->dedupHits() : 0;
+    if (method_ == Method::Quant) return quantPalette_->blockCount() + quantPalette_->dedupHits();
+    if (method_ == Method::TileQuant) return tilePalette_->blockCount() + tilePalette_->dedupHits();
+    return 0;
 }
 
 std::size_t World::meshBytes() const {

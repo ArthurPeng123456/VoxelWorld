@@ -54,7 +54,7 @@ struct Options {
 };
 
 void help() {
-    std::cout << "voxel_world [--scheme all|mesh|grid|dag|vdb|brick|quant] [--seed N] [--frames N]\n"
+    std::cout << "voxel_world [--scheme all|mesh|grid|dag|vdb|brick|quant|tilequant] [--seed N] [--frames N]\n"
               << "  [--invokers N] [--queries N] [--bodies N] [--warmup N] [--stream-every N]\n"
               << "  [--morton] [--global] [--obj] [--out DIRECTORY] [--capsule-stress]\n"
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
@@ -63,7 +63,7 @@ void help() {
               << "                    invokers orbit a great circle at 1.5 m/frame;\n"
               << "                    defaults: --terrain volcanic --voxel-density 0.5 --invokers 500\n"
               << "                              --shapes-per-invoker 2 --frames 1)\n"
-              << "  [--sweep-backend mesh|grid|dag|vdb|brick|quant] (with --sweep-test: measure that backend alone)\n"
+              << "  [--sweep-backend mesh|grid|dag|vdb|brick|quant|tilequant] (with --sweep-test: measure that backend alone)\n"
               << "  [--sweep-stress] (with --sweep-test: big tilted capsules over tilted/grazing/cross-chunk/\n"
               << "                    clear-miss/initial-overlap scenarios)\n"
               << "  [--collision-test] (drop 21 shapes around each invoker and compare terrain manifolds,\n"
@@ -71,7 +71,7 @@ void help() {
               << "                    writes collision-<backend>.csv; default 6 invokers x 21 shapes)\n"
               << "  [--collision-trajectory] (with --collision-test: stream terrain and keep spawning,\n"
               << "                    writes trajectory-*.csv instead of comparing against mesh)\n"
-              << "  [--collision-backend mesh|grid|dag|vdb|brick|quant] (with --collision-test: that backend alone)\n"
+              << "  [--collision-backend mesh|grid|dag|vdb|brick|quant|tilequant] (with --collision-test: that backend alone)\n"
               << "  [--shapes-per-invoker N] (bodies per invoker in the collision drop; default 21)\n"
               << "  [--settle N] (free-fall steps before collision measurement; default 180)\n"
               << "  [--collision-spacing M] (spawn grid spacing; 0 = fit inside the loaded LOD0 half extent)\n"
@@ -113,13 +113,14 @@ Options options(int argc, char** argv) {
         };
         if (arg == "--scheme") {
             const auto method = next();
-            if (method == "all") opts.methods = {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb, Method::Brick, Method::Quant};
+            if (method == "all") opts.methods = {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb, Method::Brick, Method::Quant, Method::TileQuant};
             else if (method == "mesh" || method == "1") opts.methods = {Method::Mesh};
             else if (method == "grid" || method == "2") opts.methods = {Method::Grid};
             else if (method == "dag" || method == "3") opts.methods = {Method::Dag};
             else if (method == "vdb" || method == "4") opts.methods = {Method::Vdb};
             else if (method == "brick" || method == "5") opts.methods = {Method::Brick};
             else if (method == "quant" || method == "6") opts.methods = {Method::Quant};
+            else if (method == "tilequant" || method == "7") opts.methods = {Method::TileQuant};
             else throw std::invalid_argument("Invalid scheme: " + method);
         } else if (arg == "--seed") opts.seed = number();
         else if (arg == "--terrain") { opts.terrain = parseTerrainPreset(next()); opts.terrainGiven = true; }
@@ -157,7 +158,8 @@ Options options(int argc, char** argv) {
             else if (value == "vdb" || value == "4") opts.collisionBackend = 3;
             else if (value == "brick" || value == "5") opts.collisionBackend = 4;
             else if (value == "quant" || value == "6") opts.collisionBackend = 5;
-            else throw std::invalid_argument("--collision-backend requires mesh, grid, dag, vdb, brick or quant");
+            else if (value == "tilequant" || value == "7") opts.collisionBackend = 6;
+            else throw std::invalid_argument("--collision-backend requires mesh, grid, dag, vdb, brick, quant or tilequant");
             opts.collisionTest = true;
         }
         else if (arg == "--sweep-stress") { opts.sweepStress = true; opts.sweepTest = true; }
@@ -169,7 +171,8 @@ Options options(int argc, char** argv) {
             else if (value == "vdb" || value == "4") opts.sweepBackend = 3;
             else if (value == "brick" || value == "5") opts.sweepBackend = 4;
             else if (value == "quant" || value == "6") opts.sweepBackend = 5;
-            else throw std::invalid_argument("--sweep-backend requires mesh, grid, dag, vdb, brick or quant");
+            else if (value == "tilequant" || value == "7") opts.sweepBackend = 6;
+            else throw std::invalid_argument("--sweep-backend requires mesh, grid, dag, vdb, brick, quant or tilequant");
             opts.sweepTest = true;
         }
         else if (arg == "--help" || arg == "-h") opts.help = true;
@@ -960,7 +963,7 @@ void sweepTest(const Options& opts, bool stress, int backend, const fs::path& ou
               << opts.streamEvery << " frames):\n";
     // A single requested backend runs alone through measureSweep: one world is built,
     // no mesh reference and no pairing, so only that scheme's sweeps are timed.
-    if (backend >= 0 && backend < 6) {
+    if (backend >= 0 && backend < 7) {
         const auto profile = measureSweep(settings, static_cast<Method>(backend), true, placement);
         printSweepProfile(profile, std::cout);
         const fs::path csvPath = outputDir / (prefix + std::string(name(profile.backend)) + ".csv");
@@ -972,7 +975,7 @@ void sweepTest(const Options& opts, bool stress, int backend, const fs::path& ou
         std::cout << "Sweep measurement finished.\n";
         return;
     }
-    for (Method method : {Method::Grid, Method::Dag, Method::Vdb, Method::Brick, Method::Quant}) {
+    for (Method method : {Method::Grid, Method::Dag, Method::Vdb, Method::Brick, Method::Quant, Method::TileQuant}) {
         const auto comparison = compareSweepToMesh(settings, method, true, placement);
         printSweepComparison(comparison, std::cout);
         const fs::path csvPath = outputDir / (prefix + std::string(name(method)) + ".csv");
@@ -1119,6 +1122,62 @@ void verifyQuantStorage() {
     check(pointMismatches == 0, "quant storage corner reads match point reads");
     check(crossingCells > 100 && surfaceMismatches == 0,
           "quant storage keeps surface cells inside one quantization step");
+}
+// TileQuant keeps the same band and quantization as Quant; only the interning
+// unit changes from one 8^3 brick to a 2^3 tile plus inline uniform folding. So
+// every query-visible guarantee of Quant must still hold, and repeated chunks
+// must resolve to existing tile slots instead of growing the palette.
+void verifyTileQuantStorage() {
+    constexpr int side = 33;
+    std::vector<float> values(std::size_t(side) * side * side);
+    for (int z = 0; z < side; ++z) for (int y = 0; y < side; ++y) for (int x = 0; x < side; ++x) {
+        const double sx = x - 16.0, sy = y - 16.0, sz = z - 16.0;
+        values[(std::size_t(z) * side + y) * side + x] =
+            float(sz * 0.55 + 0.7 * std::sin(sx * 0.21) * std::cos(sy * 0.17) + 0.2 * std::sin(sy + sz * 0.3));
+    }
+    const auto dense = makeStorage(Method::Grid, side, values, false, 1.0, {});
+    auto tiles = std::make_shared<TilePalette>();
+    const auto dag = makeStorage(Method::TileQuant, side, values, false, 1.0, {}, {}, tiles);
+    const auto quant = makeStorage(Method::Quant, side, values, false, 1.0, {});
+    const std::size_t tilequantBytes = dag->bytes() + tiles->bytes();
+    std::cout << "tilequant storage " << tilequantBytes << " bytes (" << dag->bytes() << " chunk + "
+              << tiles->bytes() << " shared) vs quant " << quant->bytes()
+              << " bytes vs dense " << dense->bytes() << " bytes, " << tiles->blockCount()
+              << " unique tiles for " << tiles->blockCount() + tiles->dedupHits() << " tile references\n";
+    check(tilequantBytes < dense->bytes(), "tilequant storage is smaller than the dense grid");
+    const auto slotCount = tiles->blockCount();
+    const auto paletteBytes = tiles->bytes();
+    const auto second = makeStorage(Method::TileQuant, side, values, false, 1.0, {}, {}, tiles);
+    check(second && tiles->blockCount() == slotCount, "identical tilequant chunks add no duplicate tile slots");
+    check(tiles->bytes() == paletteBytes, "identical tilequant chunks reuse shared tile payloads");
+    // Brick tables live in the chunk here; there is no shared pattern level.
+    // Unit spacing puts the band at 2 m, so one int16 step is 2 / 32767.
+    constexpr double step = 2.0 / 32767.0;
+    std::size_t signMismatches = 0, pointMismatches = 0, surfaceMismatches = 0, crossingCells = 0;
+    double worst = 0;
+    for (int z = 0; z < side; ++z) for (int y = 0; y < side; ++y) for (int x = 0; x < side; ++x) {
+        const float a = dense->get(x, y, z), b = dag->get(x, y, z);
+        if ((a < 0 && b >= 0) || (a > 0 && b <= 0)) ++signMismatches;
+        if (std::abs(a) <= 2.0f) worst = std::max(worst, double(std::abs(a - b)));
+    }
+    for (int z = 0; z + 1 < side; ++z) for (int y = 0; y + 1 < side; ++y) for (int x = 0; x + 1 < side; ++x) {
+        const auto a = dense->corners({x, y, z}), b = dag->corners({x, y, z});
+        // Corner reads must agree with point reads even when a cell straddles
+        // four tiles or the brick boundary.
+        for (int i = 0; i < 8; ++i) {
+            const float point = dag->get(x + (i & 1), y + ((i >> 1) & 1), z + (i >> 2));
+            if (b[i] != point) ++pointMismatches;
+        }
+        const auto range = std::minmax_element(a.begin(), a.end());
+        if (*range.first > 0 || *range.second < 0) continue;
+        ++crossingCells;
+        for (int i = 0; i < 8; ++i) if (std::abs(a[i] - b[i]) > step) { ++surfaceMismatches; break; }
+    }
+    check(signMismatches == 0, "tilequant storage preserves every sample sign");
+    check(worst <= step, "tilequant storage keeps in-band samples within one quantization step");
+    check(pointMismatches == 0, "tilequant corner reads match point reads");
+    check(crossingCells > 100 && surfaceMismatches == 0,
+          "tilequant storage keeps surface cells inside one quantization step");
 }
 
 // Stage 1: the analytic edit layer has to change the surface only inside a
@@ -1363,8 +1422,8 @@ void collisionTest(const Options& opts, int backend, bool trajectory, const fs::
     fs::create_directories(output);
     const CollisionRunSettings settings = collisionSettings(opts);
     std::vector<Method> backends;
-    if (backend >= 1 && backend <= 5) backends.push_back(static_cast<Method>(backend));
-    else backends = {Method::Grid, Method::Dag, Method::Vdb, Method::Brick, Method::Quant};
+    if (backend >= 1 && backend <= 6) backends.push_back(static_cast<Method>(backend));
+    else backends = {Method::Grid, Method::Dag, Method::Vdb, Method::Brick, Method::Quant, Method::TileQuant};
     if (trajectory) {
         for (Method method : backends) {
             const auto profile = measureTrajectory(settings, method, true);
@@ -1387,6 +1446,7 @@ void collisionTest(const Options& opts, int backend, bool trajectory, const fs::
 void selfTest() {
     verifyBrickStorage();
     verifyQuantStorage();
+    verifyTileQuantStorage();
     verifyVoxelVolume();
     verifyEditLayer();
     verifyBrickCollision();

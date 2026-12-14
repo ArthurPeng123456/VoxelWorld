@@ -314,7 +314,12 @@ SweepProfile measureSweep(const SweepRunSettings& settings, Method backend, bool
     }
     profile.voxelStorageBytes = voxelStorageBytes(world);
     profile.triangleBytes = world.physics.meshTriangleBytes();
-    if (backend == Method::Quant) {
+    for (const auto& entry : world.chunks) {
+        if (!entry.second) continue;
+        profile.meshGeometryBytes += entry.second->meshMemoryBytes();
+        profile.meshTriangles += entry.second->triangleCount();
+    }
+    if (backend == Method::Quant || backend == Method::TileQuant) {
         profile.quantBricks = world.sharedFieldBricks();
         profile.quantReferences = world.sharedFieldReferences();
         // Baseline for "just store int16": every sample of every chunk, no band
@@ -493,7 +498,11 @@ void printSweepProfile(const SweepProfile& profile, std::ostream& out) {
          << (profile.buildPrepareCalls > 0 ? double(profile.lod0Built) / profile.buildPrepareCalls : 0.0)
          << " per call\n"
         << "    voxel-value storage " << double(profile.voxelStorageBytes) / 1048576.0 << " MiB, mesh triangles "
-        << double(profile.triangleBytes) / 1048576.0 << " MiB (" << profile.triangleBytes << " bytes)\n";
+        << double(profile.triangleBytes) / 1048576.0 << " MiB (" << profile.triangleBytes << " bytes)\n"
+        << "    terrain mesh " << double(profile.meshGeometryBytes) / 1048576.0 << " MiB ("
+        << profile.meshGeometryBytes << " bytes), " << profile.meshTriangles << " triangles, "
+        << (profile.meshTriangles ? double(profile.meshGeometryBytes) / double(profile.meshTriangles) : 0.0)
+        << " B per triangle\n";
     if (profile.quantBricks) {
         const double merged = profile.quantReferences
             ? 100.0 * double(profile.quantReferences - profile.quantBricks) / double(profile.quantReferences) : 0.0;

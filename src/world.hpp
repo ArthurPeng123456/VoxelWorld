@@ -135,6 +135,7 @@ private:
     Method method_;
     bool morton_;
     std::shared_ptr<QuantPalette> quantPalette_;
+    std::shared_ptr<TilePalette> tilePalette_;
     int densityShift_{};
     std::uint32_t lod0Cells_{defaultLod0Cells};
     int publishedDensityShift_{};

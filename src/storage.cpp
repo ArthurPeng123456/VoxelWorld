@@ -407,6 +407,208 @@ private:
     QuantPalette::View view_;
 };
 
+// Tile-granular variant of Quant, ported from the 2^3 node interning of the
+// reference HashDag (D:\codes\VoxelWorld): the byte-exact 1 KiB brick identity
+// that QuantPalette tests almost never hits on a continuous distance field also
+// throws away the structure inside a brick. Here the band is cut into 64 tiles
+// of 2^3 samples (16 B each), and every tile is interned independently, so the
+// plateau regions of a brick are shared with the plateaus of every other brick
+// in the world.
+//
+// Three encodings keep the per-brick bookkeeping small:
+//
+//   * a tile whose eight samples quantise to one value is stored inline in its
+//     entry (high bit set, int16 in the low half);
+//   * a brick whose 64 tiles are all that same value is stored inline in the
+//     chunk tag, so it costs four bytes and no table at all;
+//   * the chunk keeps one flat list of the distinct entries it references and
+//     every brick table holds 16-bit indices into that list (128 B, not 256 B),
+//     in the spirit of the scomdag local dictionary. A brick that would need
+//     more than 65535 local entries falls back to a 32-bit table, which never
+//     happens for the chunk sizes used here but keeps the encoding total.
+//
+// Cost per band brick is 128 B of indices plus 4 B per distinct local entry
+// plus 16 B per unique tile, so this backend pays off above roughly 25%
+// tile-level reuse; the palette hit counters report the real number.
+class TileQuant final : public Storage {
+public:
+    static constexpr int side = QuantPalette::side;
+    static constexpr int tileSide = TilePalette::side;
+    static constexpr std::size_t tileVolume = TilePalette::volume;
+    static constexpr std::size_t tilesPerAxis = std::size_t(side) / tileSide;
+    static constexpr std::size_t tilesPerBlock = tilesPerAxis * tilesPerAxis * tilesPerAxis;
+    static_assert(tilesPerAxis * tileSide == side, "tile grid must divide the brick");
+
+    TileQuant(int count, const std::vector<float>& values, double spacing,
+              const std::shared_ptr<TilePalette>& tiles)
+        : count_(count), blocks_((count + side - 1) / side),
+          band_(std::max(2.0 * spacing, std::sqrt(3.0) * spacing + 0.04)),
+          scale_(float(band_ / 32767.0)),
+          tiles_(tiles ? tiles : std::make_shared<TilePalette>()) {
+        const std::size_t blockSlots = std::size_t(blocks_) * blocks_ * blocks_;
+        tags_.assign(blockSlots, tagOutside);
+        for (int z = 0; z < count_; ++z) for (int y = 0; y < count_; ++y) {
+            for (int x = 0; x < count_; ++x) {
+                if (std::abs(values[linear(count_, x, y, z)]) <= float(band_)) tags_[block(x, y, z)] = pending;
+            }
+        }
+        // Local dictionary: entry (uniform inline value or palette slot) -> the
+        // 16-bit index this chunk's brick tables store.
+        std::unordered_map<std::uint32_t, std::uint16_t> local;
+        local.reserve(std::size_t(blocks_) * blocks_ * blocks_ * tilesPerBlock / 2 + 64);
+        std::array<std::uint32_t, tilesPerBlock> entries{};
+        std::array<std::uint16_t, tilesPerBlock> indices{};
+        for (int bz = 0; bz < blocks_; ++bz) for (int by = 0; by < blocks_; ++by) {
+            for (int bx = 0; bx < blocks_; ++bx) {
+                const std::size_t index = block(bx * side, by * side, bz * side);
+                if (tags_[index] != pending) {
+                    tags_[index] = values[linear(count_, bx * side, by * side, bz * side)] > 0 ? tagOutside : tagInside;
+                    continue;
+                }
+                std::int16_t brickValue = 0;
+                bool brickUniform = true, any = false, narrow = true;
+                for (std::size_t t = 0; t < tilesPerBlock; ++t) {
+                    const std::size_t tx = t % tilesPerAxis;
+                    const std::size_t ty = (t / tilesPerAxis) % tilesPerAxis;
+                    const std::size_t tz = t / (tilesPerAxis * tilesPerAxis);
+                    TilePalette::Payload payload{};
+                    bool uniform = true, inside = true;
+                    std::int16_t value = 0;
+                    for (std::size_t c = 0; c < tileVolume; ++c) {
+                        const int x = int(bx * side + tx * tileSide + (c & 1));
+                        const int y = int(by * side + ty * tileSide + ((c >> 1) & 1));
+                        const int z = int(bz * side + tz * tileSide + (c >> 2));
+                        // Padding samples beyond the chunk edge carry no value
+                        // but still hold their slot in the tile, so they are
+                        // zeroed instead of stopping the fill: the samples that
+                        // do exist keep their position.
+                        if (x >= count_ || y >= count_ || z >= count_) { inside = false; payload[c] = 0; uniform = false; continue; }
+                        const std::int16_t q = quantize(values[linear(count_, x, y, z)]);
+                        payload[c] = q;
+                        if (c == 0) value = q;
+                        else if (q != value) uniform = false;
+                    }
+                    if (!inside) uniform = false;
+                    std::uint32_t entry = 0;
+                    if (uniform) {
+                        ++uniformTiles_;
+                        entry = tagUniform | std::uint32_t(std::uint16_t(value));
+                        if (any && value != brickValue) brickUniform = false;
+                        if (!any) brickValue = value;
+                    } else {
+                        entry = tiles_->intern(payload);
+                        brickUniform = false;
+                    }
+                    any = true;
+                    entries[t] = entry;
+                    const auto found = local.find(entry);
+                    if (found != local.end()) {
+                        indices[t] = found->second;
+                    } else if (slots_.size() < narrowLimit) {
+                        indices[t] = std::uint16_t(slots_.size());
+                        local.emplace(entry, indices[t]);
+                        slots_.push_back(entry);
+                    } else {
+                        // More than 65534 distinct entries in one chunk: this and
+                        // any following brick keeps 32-bit entries instead.
+                        narrow = false;
+                        indices[t] = 0;
+                    }
+                }
+                if (brickUniform) {
+                    // Whole brick is one value: fold to the tag, no table.
+                    ++uniformBricks_;
+                    tags_[index] = tagUniform | std::uint32_t(std::uint16_t(brickValue));
+                    continue;
+                }
+                if (narrow) {
+                    tags_[index] = tagData + std::uint32_t(tables_.size());
+                    tables_.push_back(indices);
+                } else {
+                    ++wideBricks_;
+                    tags_[index] = tagWide + std::uint32_t(wideTables_.size());
+                    wideTables_.push_back(entries);
+                }
+            }
+        }
+        tags_.shrink_to_fit();
+        tables_.shrink_to_fit();
+        slots_.shrink_to_fit();
+        wideTables_.shrink_to_fit();
+        view_ = tiles_->view();
+    }
+    float get(int x, int y, int z) const override {
+        const std::uint32_t tag = tags_[block(x, y, z)];
+        if ((tag & tagUniform) != 0) return decode(std::int16_t(tag & 0xffff));
+        if (tag < tagData) return (tag == tagOutside ? 1.0f : -1.0f) * float(band_);
+        const std::size_t cell = tileOf(x, y, z);
+        const std::uint32_t entry = (tag & tagWide) != 0
+            ? wideTables_[tag & tagWideMask][cell]
+            : slots_[tables_[tag - tagData][cell]];
+        if ((entry & tagUniform) != 0) return decode(std::int16_t(entry & 0xffff));
+        return decode(view_.at(entry, tileLocal(x, y, z)));
+    }
+    std::array<float, 8> corners(Key p) const override {
+        // A corner cell can straddle four tiles and two bricks, so the generic
+        // per-corner path is both the simplest and the correct one here.
+        return Storage::corners(p);
+    }
+    std::size_t bytes() const override {
+        const std::size_t local = sizeof(*this) + tags_.capacity() * sizeof(std::uint32_t)
+                                + tables_.capacity() * sizeof(Table)
+                                + wideTables_.capacity() * sizeof(WideTable)
+                                + slots_.capacity() * sizeof(std::uint32_t);
+        // Shared palettes are accounted once by World; a private one is charged
+        // to its sole owner so standalone Storage::bytes() stays representative.
+        return local + (tiles_.use_count() == 1 ? tiles_->bytes() : 0);
+    }
+    double band() const { return band_; }
+    std::size_t uniformBrickCount() const { return uniformBricks_; }
+    std::size_t uniformTileCount() const { return uniformTiles_; }
+    std::size_t localEntryCount() const { return slots_.size(); }
+    std::size_t wideBrickCount() const { return wideBricks_; }
+private:
+    using Table = std::array<std::uint16_t, tilesPerBlock>;
+    using WideTable = std::array<std::uint32_t, tilesPerBlock>;
+    static constexpr std::uint32_t tagOutside = 0, tagInside = 1, tagData = 2;
+    static constexpr std::uint32_t tagWide = 0x40000000u;
+    static constexpr std::uint32_t tagUniform = 0x80000000u;
+    static constexpr std::uint32_t tagWideMask = 0x3fffffffu;
+    static constexpr std::uint32_t pending = ~std::uint32_t(0);
+    static constexpr std::size_t narrowLimit = 0xfffeu;
+
+    std::int16_t quantize(float value) const {
+        if (value == 0) return 0;
+        const double scaled = std::round(double(value) / band_ * 32767.0);
+        if (scaled >= 32767.0) return 32767;
+        if (scaled <= -32767.0) return -32767;
+        if (scaled == 0) return value > 0 ? 1 : -1;
+        return std::int16_t(scaled);
+    }
+    float decode(std::int16_t value) const { return float(value) * scale_; }
+    std::size_t block(int x, int y, int z) const {
+        return (std::size_t(z) / side * blocks_ + std::size_t(y) / side) * blocks_ + std::size_t(x) / side;
+    }
+    // Same tile order at build and read time: z-major, then y, then x.
+    static std::size_t tileOf(int x, int y, int z) {
+        const std::size_t lx = std::size_t(x) % side, ly = std::size_t(y) % side, lz = std::size_t(z) % side;
+        return (lz / tileSide) * (tilesPerAxis * tilesPerAxis) + (ly / tileSide) * tilesPerAxis + lx / tileSide;
+    }
+    static std::size_t tileLocal(int x, int y, int z) {
+        return std::size_t(x % tileSide) | (std::size_t(y % tileSide) << 1) | (std::size_t(z % tileSide) << 2);
+    }
+    int count_, blocks_;
+    double band_;
+    float scale_;
+    std::vector<std::uint32_t> tags_;
+    std::vector<Table> tables_;
+    std::vector<WideTable> wideTables_;
+    std::vector<std::uint32_t> slots_;
+    std::shared_ptr<TilePalette> tiles_;
+    TilePalette::View view_;
+    std::size_t uniformTiles_{0}, uniformBricks_{0}, wideBricks_{0};
+};
+
 using ChunkGrid = openvdb::Grid<openvdb::tree::Tree4<float, 3, 2, 2>::Type>;
 
 class Vdb final : public Storage {
@@ -456,7 +658,8 @@ private:
 
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
                                      bool morton, double spacing, Vec origin,
-                                     const std::shared_ptr<QuantPalette>& palette) {
+                                     const std::shared_ptr<QuantPalette>& palette,
+                                     const std::shared_ptr<TilePalette>& tiles) {
     if (!values.empty() && std::all_of(values.begin(), values.end(), [&](float v) { return v == values.front(); }))
         return std::make_unique<Constant>(values.front());
     switch (method) {
@@ -469,6 +672,12 @@ std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector
         // block is larger than the whole field they hold.
         case Method::Quant: {
             if (count > 9) return std::make_unique<Quant>(count, values, spacing, palette);
+            return std::make_unique<Dense>(count, values, false);
+        }
+        // Tile-granular Quant: same band and quantization, but 2^3 payloads are
+        // interned individually and single-value tiles/bricks fold away.
+        case Method::TileQuant: {
+            if (count > 9) return std::make_unique<TileQuant>(count, values, spacing, tiles);
             return std::make_unique<Dense>(count, values, false);
         }
         case Method::Vdb: {
