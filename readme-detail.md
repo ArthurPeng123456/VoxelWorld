@@ -18,7 +18,7 @@
 
 VoxelWorld 是一个 **C++17 + Bullet3（双精度）的行星尺度体素地形实验**。最初计划是读取第三方 UE 体素插件的字段做对照（`PLAN.md`），插件源码不可得后，改为独立工程：用同一套程序化星球字段，复现“网格碰撞基线”和“字段直接碰撞”两条链路。
 
-四种方案共享同一个程序化星球、同一套 SDF 采样与同一套 MC 网格提取流程，差别只在**字段存储方式**和**碰撞查询入口**：
+七种方案共享同一个程序化星球、同一套 SDF 采样与同一套 MC 网格提取流程，差别只在**字段存储方式**和**碰撞查询入口**：
 
 | 方案 | `--scheme` | 字段存储 | 渲染几何 | 碰撞路径 |
 | --- | --- | --- | --- | --- |
@@ -26,13 +26,16 @@ VoxelWorld 是一个 **C++17 + Bullet3（双精度）的行星尺度体素地形
 | 2 Grid | `grid` | `Dense`（线性 / Morton） | 读均匀体素块 → MC 三角形 | 直接访问均匀体素块 |
 | 3 HashDAG | `dag` | 块内哈希 DAG 去重 | 读 HashDAG → MC 三角形 | 遍历块内 DAG |
 | 4 OpenVDB | `vdb` | 每块独立 OpenVDB 树 | 读 VDB → MC 三角形 | OpenVDB accessor 直接取值 |
+| 5 Brick | `brick` | 8³ 砖标签表 + band 内 float | 读砖 → MC 三角形 | 查标签表；band 外只给 `±band` |
+| 6 Quant | `quant` | band 内 int16 量化 + 共享调色板槽 | 读量化槽 → MC 三角形 | 同上，量化误差 ≤ `band/32767` |
+| 7 TileQuant | `tilequant` | 2³ 瓦片去重 + 4/8/16/16 位窄表 | 读瓦片表 → MC 三角形 | 同上，先查瓦片再用整砖折叠 |
 
 ```
 程序化星球 Planet（seed + preset）
         │  SDF(radial) + 梯度 + 材质权重
         ▼
-Storage 抽象（Constant / Dense / HashDag / Vdb）
-   ├── 三线性采样 ──► fieldRay / fieldSweep ──► Bullet 接触（方案 2/3/4）
+Storage 抽象（Constant / Dense / HashDag / Vdb / Brick / Quant / TileQuant）
+   ├── 三线性采样 ──► fieldRay / fieldSweep ──► Bullet 接触（方案 2–7）
    └── Marching Cubes ──► Chunk.mesh ──► Mesh BVH（方案 1）/ DX12 渲染
 ```
 
@@ -180,9 +183,11 @@ variation = radius·(1 + 12·R/minRadius) + 0.01
 
 ---
 
-## 4. 四种存储后端内部结构（`storage.cpp`）
+## 4. 七种存储后端内部结构（`storage.cpp`）
 
 ![图 5 四种存储后端](ref/diagrams/05-storage.svg)
+
+上图仍只画了最早的 Constant/Dense/HashDag/Vdb 四个；Brick、Quant、TileQuant 是 2026-12-14 从 UE 版移植进来的窄带后端，结构见 4.5–4.7。
 
 统一接口：
 
@@ -230,7 +235,40 @@ class Storage {
 - 持 `ConstAccessor` 供主线程碰撞查询；`corners` 在叶子节点内直接按 `coordToOffset` 取八角，跨叶子边界退回逐角。
 - **现状边界**：每块单独建树、写完整采样数组，尚未窄带化；活 accessor 带遍历缓存，因此重发复用时不复用其旧采样（`buildChunk` 注释）。
 
-### 4.5 后端内存实测（2026-11-27）
+### 4.5 `Brick`（窄带砖表）
+
+![图 5 四种存储后端](ref/diagrams/05-storage.svg)
+
+把 `(cells+1)³` 的采样格点切成 8³ 砖，用一张 4 字节标签表寻址：
+
+- 砖内只要有任一采样落在 `±band` 内，就把该砖 512 个采样全部按 float 存下；整块落在 band 外则折成一个符号标签，查询直接返回 `±band`，不占 payload。
+- band 取值保证**所有零交叉单元 bit-exact**：含零交叉的单元，八个角都在表面 `√3·spacing` 以内；band 同时覆盖 `collision.cpp` 的 0.04 m 接触余量，因为接触探针会读到离表面这么远的角。
+- 远处采样只丢幅值、保符号——网格、射线步进和接触判定消费的正是符号。
+- **现状边界**：band 外是常量 `±band`，因此不能把它的旧采样复制进更细的 LOD 格点（`terrain.cpp` 的 `priorStride` 只对 `Grid`/`Dag` 打开）；砖标签表按 `count > 9` 才启用，很小的块直接回落 `Dense`。
+
+### 4.6 `Quant`（int16 量化 + 调色板）
+
+![图 5 四种存储后端](ref/diagrams/05-storage.svg)
+
+在 Brick 的窄带与符号标签之上，换成**内容寻址的调色板槽**：
+
+- payload 放在 append-only 的 `QuantPalette` 里，砖本身只记槽号。身份在构建期一次性解析（32 位签名 + `memcmp`），所以块和查询路径都不带哈希表，读走无锁 `View` 直接取。
+- 幅值在 band 上做 int16 量化，最坏误差 `band/32767`；量化后强制保符号，所以没有采样换边，MC 看到的表面不变。
+- 构建期 `reserveForReferences(blocks³)` 按引用上界预开表（装载率 50%），不是实际发生次数。
+- 调色板是**世界级共享**的：一个 `World` 内所有块共用一个 `QuantPalette`，`terrainMemory()` 只计一次。append-only 意味着跨帧、跨 LOD 代重建会继续追加 payload，长时运行的内存高于首次构建。
+- **现状边界**：1 KiB 整砖身份的字节级去重在连续距离场上几乎不命中，砖内结构被整体丢弃——这是 4.7 的动机。
+
+### 4.7 `TileQuant`（瓦片粒度去重 + 四档窄表）
+
+把 band 切成 64 个 2³ 瓦片（16 B），每片独立 intern，于是不同砖之间的平台区可以共用：
+
+- 每砖挑**最窄的四种布局**之一，用块标签里的两位 class 选择：≤4 种不同瓦片时 8 B 调色板 + 16 B 2 位索引（24 B）；≤8 时 3 位索引（40 B）；≤16 时 4 位索引（64 B）；超过 16 则退回 64 项 16 位 id（128 B）。band 砖平均只引用约 17 种不同瓦片，所以窄档实际命中率很高。
+- 标签打包为 `tagData | class << 26 | index << 2`，让 `outside / inside / data` 三个低位值与任何表索引互不重叠。
+- 两种进一步折叠：八个采样量化后同值的瓦片直接内联进表项（置高位、低位存 int16），不占调色板槽；64 片都同值的砖整体折进块标签，只花 4 字节、连表都不要。
+- 读路径是一次调色板查槽 + 一次槽查找，所有表都是定长、无指针、trivially copyable。
+- 实测（17³ 球面、单块）：1728 个瓦片位置里只有 8 块砖进入 band 遍历（512 个位置真正走循环），每砖平均约 21 种不同 id；重复瓦片先被块内 `unordered_map` 字典拦下，跨块复用才落到调色板。
+
+### 4.8 后端内存实测（2026-11-27）
 
 Mars / 种子 42 / 2 Invoker + 1 相机 / 1 m / range=256 / 无刚体；CPU 地形驻留估算（不含 GPU 顶点、后台峰值、分配器开销）：
 
@@ -241,6 +279,8 @@ Mars / 种子 42 / 2 Invoker + 1 相机 / 1 m / range=256 / 无刚体；CPU 地�
 | OpenVDB | 1846.7 | 995.5 | 2866.2 |
 
 同场景网格释放向量空余容量后从 1242.3 → 995.5 MiB（三角形与采样值不变）；尚未合并重复顶点。
+
+三种窄带后端的字段成本要在**另一个小场景**（17³ 球面 SDF、单块地形）里看：同一台机器 `voxel_world --scheme all --frames 20 --warmup 2 --queries 4 --bodies 1 --invokers 1` 的 peak collision 为 brick 2.17、quant 3.43、tilequant 2.39 MiB，对照 grid 4.48、dag 5.95、vdb 8.69 MiB；band 内最大误差 3.0e-5（Quant／TileQuant）、Brick 为 0，符号翻转与零值翻转均为 0。这组数字不含 range=256 的多区域驻留，不能直接与上表相减。
 
 ---
 
@@ -669,7 +709,7 @@ N 个 Invoker 各请求一套完整 LOD 层级，相机另加一个源；所有�
 | `terrain.hpp/.cpp` | 基础类型/常量、`Planet/Storage/Chunk/Layout`、采样、MC、邻接、边界缝合、常量认证 |
 | `planet_geology.cpp` | 分形噪声、多级撞击坑、火星/火山地质、梯度与材质权重 |
 | `lod.cpp` | 八叉树理想布局、递归选择、2:1 平衡松弛、补丁更新 |
-| `storage.cpp` | Constant/Dense(Morton)/HashDag/Vdb 四后端 |
+| `storage.cpp` | Constant/Dense(Morton)/HashDag/Vdb 四后端 + Brick/Quant/TileQuant 三个窄带后端 |
 | `collision.hpp/.cpp` | 形状/命中、RayCast/ShapeCast、Bullet 封装与自定义算法 |
 | `world.hpp/.cpp` | 世界聚合、流式状态机、计划/后台构建/原子发布、内存统计 |
 | `main.cpp` | 无窗口 CLI 基准：参数、回放、查询统计、CSV/OBJ、自检 |
@@ -766,7 +806,7 @@ cmake --build build --parallel
 
 | 参数 | 说明 |
 | --- | --- |
-| `--scheme all\|mesh\|grid\|dag\|vdb` | 后端 |
+| `--scheme all\|mesh\|grid\|dag\|vdb\|brick\|quant\|tilequant` | 后端 |
 | `--seed N` | 种子 |
 | `--terrain classic\|mars\|volcanic` | 预设 |
 | `--frames N` / `--warmup N` | 测量帧 / 预热帧 |
@@ -802,7 +842,7 @@ cmake --build build --parallel
 
 | 操作 | 按键 |
 | --- | --- |
-| 切后端 Mesh/Grid/DAG/VDB | `1` `2` `3` `4` |
+| 切后端 Mesh/Grid/DAG/VDB/Brick/Quant/TileQuant | `1` `2` `3` `4` `5` `6` `7` |
 | 全星球/地表视角 | `F` |
 | 进入/退出自由相机 | `C` |
 | 自由相机前后左右/升降 | `W` `S` `A` `D` / `Q` `E` |
@@ -857,7 +897,7 @@ python scripts/validate-lod-mesh.py results-preview/mesh.obj
 6. 图集逐帧重建；无跨帧缓存/稀疏页表/反馈流送；投影数减少不保证帧率提升。
 7. 材质梯度/方差为实时近似，非完整 LEAN BRDF；实体纹理程序生成，非样例驱动合成。
 8. 云/大气单次散射 + 经验多次散射补光；低分辨率深度过滤与有限步数在复杂遮挡/掠射角有误差。
-9. HashDAG 仅块内去重；VDB 未窄带化；网格未合并重复顶点；多 CPU 驻留与新旧并存峰值仍是主要内存风险。
+9. HashDAG 仅块内去重；VDB 未窄带化；网格未合并重复顶点；多 CPU 驻留与新旧并存峰值仍是主要内存风险。窄带后端（Brick/Quant/TileQuant）只保符号与 `±band`，跨 LOD 不复用旧采样；它们共享的调色板是 append-only，长时间运行会持续追加 payload。
 10. 当前为独立 C++/DX12 实验，未接 UE；原生 LineTrace/Sweep/CharacterMovement 直接感知字段需额外适配层。
 
 ## 21. 参考资料

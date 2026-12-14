@@ -35,6 +35,11 @@ GPU 测试包含 166 组数据，覆盖 df64 运算、毫米高度、地平线�
 | 2 | `--scheme grid` | 读取均匀体素块后生成 Marching Cubes 三角形 | 直接访问均匀体素块，可用 `--morton` 切换 4×4×4 块内 Morton 排布 |
 | 3 | `--scheme dag` | 读取 HashDAG 后生成 Marching Cubes 三角形 | 直接遍历块内 HashDAG，精确去重相同值及八叉子树 |
 | 4 | `--scheme vdb` | 读取 OpenVDB 后生成 Marching Cubes 三角形 | 通过 OpenVDB accessor 直接访问值。使用每块独立的 float 树，节点布局为 `Tree4<float, 3, 2, 2>` |
+| 5 | `--scheme brick` | 读取 8³ 砖块后生成 Marching Cubes 三角形 | 直接查 4 字节砖标签表。砖内 band 保存 float 采样，band 外只保存符号，查询返回 `±band` |
+| 6 | `--scheme quant` | 读取窄带量化块后生成 Marching Cubes 三角形 | 访问 int16 Morton 量化值与共享调色板槽。量化误差上限 `band/32767`，band 外返回 `±band` |
+| 7 | `--scheme tilequant` | 读取瓦片量化块后生成 Marching Cubes 三角形 | 先按 2³ 瓦片去重，再用 4／8／16／16 位四档窄表取整砖或瓦片内联值；整砖均匀时折叠为单标签 |
+
+5–7 三种是窄带后端：只在表面两侧 `±band` 内保存有意义的距离，band 外统一返回 `±band`，所以同一场景的字段内存明显低于 `grid`／`dag`／`vdb`。它们因此不吃跨 LOD 的旧采样复用（旧块 band 外的 `±band` 被复制进更细的格点会把误差固化），`terrain.cpp` 里那条 `priorStride` 复用条件只对 `grid`／`dag` 开着，窄带后端每次按自己的采样重建。`quant`／`tilequant` 的调色板是**世界级共享**的：一个 `World` 内所有块共用一个 `Palette`，`terrainMemory()` 只计一次，跨块相同内容靠构建期 32 位签名加 `memcmp` 去重，块内则先由局部字典拦下重复瓦片。
 
 场查询与刚体接触共用三线性场。RayCast 按 DDA 遍历单元并求第一个零点。ShapeCast 对平移的球、胶囊和定向盒做时间与空间细分，记录细分后仍不确定的结果。字段刚体碰撞通过自定义 Bullet dispatcher 算法生成持久接触，多点约束、刚体间碰撞和求解交给 Bullet。模拟使用 60 Hz 固定步长和独立施加给每个刚体的径向重力。
 
@@ -203,7 +208,7 @@ TAA 使用 `--taa` / `--no-taa`、`--taa-samples 8|16|32`、`--taa-history`、`-
 
 | 操作 | 快捷键 |
 | --- | --- |
-| 切换 Mesh BVH、VoxelField、HashDAG、OpenVDB | `1`、`2`、`3`、`4` |
+| 切换 Mesh BVH、VoxelField、HashDAG、OpenVDB、Brick、Quant、TileQuant | `1`、`2`、`3`、`4`、`5`、`6`、`7` |
 | 切换全星球和地表视角 | `F` |
 | 进入／退出自由摄像机（从当前视角接管） | `C` 或 `Free [C]` |
 | 自由摄像机前后左右移动 | `W` / `S` / `A` / `D` |
@@ -548,7 +553,7 @@ Ecology 的 CSM 默认为每级 4096 × 4096。草地近处用沿阳光方向的
 
 一个砖块的位置、采样间隔和内部 SDF 不变，仅邻居 LOD 改变时，需要重新插值的是边界采样与接缝。原流程仍对全部单元执行 Marching Cubes。现在为内部每行保存稀疏的 `InteriorMeshSpan`：行号、三角形起点和数量。重建时复用距六个面至少一层单元的内部三角形及单元分类，只重新计算一层单元厚度的外壳，再执行接缝贴合。内部无三角形的行无需保存空记录。
 
-复用要求旧块与新块的 key、LOD、单元数及字段条件匹配，旧块还必须有有效的内部范围。旧块只读，新块复制数据；表面边界仍由新的单元分类生成。接缝清理退化三角形时，通过压缩前后的偏移表同步修正所有内部范围，防止下一轮从错误位置读取。VoxelField/HashDAG 可使用此路径；OpenVDB 的实时访问器有可变遍历状态，也被主线程碰撞查询使用，因此不跨线程读取该旧访问器。Mesh 后端没有可供这条路径复用的旧字段。
+复用要求旧块与新块的 key、LOD、单元数及字段条件匹配，旧块还必须有有效的内部范围。旧块只读，新块复制数据；表面边界仍由新的单元分类生成。接缝清理退化三角形时，通过压缩前后的偏移表同步修正所有内部范围，防止下一轮从错误位置读取。VoxelField/HashDAG 可使用此路径；OpenVDB 的实时访问器有可变遍历状态，也被主线程碰撞查询使用，因此不跨线程读取该旧访问器。Mesh 后端没有可供这条路径复用的旧字段。Brick／Quant／TileQuant 也不走这条路径：它们 band 外只返回 `±band`，把旧采样复制进新块等于把带宽损失固化，因此 `priorStride` 只对 Grid 与 HashDAG 打开，三种窄带后端逐次按自己的采样重建。
 
 另外做了三项不改变算法输出的接缝优化：
 
@@ -596,11 +601,13 @@ CPU 继续保留所有已加载区域的字段、网格和碰撞。GPU 准备阶
 
 当前 `HashDag` 只在单个块内部按 float 的完整位模式去重，连续距离值重复较少时节点索引会增加开销；OpenVDB 也是每块单独建树并写入完整采样数组，尚未做窄带存储。整块均匀区域已经由所有后端共用的 `Constant` 表示，因此单纯切换到 DAG/VDB 不会再次省掉这些块。CPU 三角形数组、GPU 顶点和上传准备数据不受存储后端切换影响。这个对照不能作为 256 个区域完整驻留的性能结论。
 
+2026-12-14 新增的三种窄带后端走的是另一条路线：只在 band 内留值。同一台机器上 `voxel_world --scheme all --frames 20 --warmup 2 --queries 4 --bodies 1 --invokers 1`（17³ 球面 SDF、单块地形）的 peak collision 分别为 brick 2.17、quant 3.43、tilequant 2.39 MiB，对照 grid 4.48、dag 5.95、vdb 8.69 MiB；七种后端的射线与形状查询 `mismatches` 都是 0，与 Grid 的 paired 误差一致（ray 0.001 m、sphere／capsule 0.041 m、box 0.037 m）。band 内实测最大误差 3.0e-5（Quant／TileQuant），Brick 为 0，符号翻转与零值翻转均为 0。注意这是单块小场景，不是 range=256 的大场景对照；调色板 append-only，跨帧和跨 LOD 代重建会继续追加 payload，所以长时运行的 `quant`／`tilequant` 内存高于首次构建（同一命令只跑 4 帧时为 1.46／1.22 MiB）。
+
 历史版本先在网格和接缝生成结束后释放三角形数组扩容时保留的空余容量，同场景 CPU 网格从 1242.3 MiB 降到 995.5 MiB。当时只减少了未使用容量；2026-11-30 又增加了上述无损顶点索引，当前结果见后面的加载优化实测。
 
 在同一历史 Grid 小场景中，range=32/128/256 的 CPU 地形合计分别约为 444.5/985.1/2169.3 MiB；默认从 256 改成 128 能减轻负载，但当时 range=32 的 256 点测试仍超过 24 GiB。当前已减少 CPU 重复顶点并按遮挡控制 GPU 驻留，仍需控制构建与旧新数据并存的峰值，再评估表面活跃单元及邻域的稀疏存储。窄带化需保留表面插值、接缝和碰撞所需的距离值，不能简单截断远层 SDF。
 
-可用 `voxel_world --scheme grid --global --terrain mars --invokers 2 --lod0-range 256 --frames 1 --warmup 0 --bodies 0 --queries 1 --out results-backend-grid` 重放；将 `--scheme` 改为 `dag` 或 `vdb` 并使用独立输出目录，读取 `streaming.csv` 中的 `peak_field_bytes`、`peak_mesh_bytes` 与 `peak_resident_bytes`。
+可用 `voxel_world --scheme grid --global --terrain mars --invokers 2 --lod0-range 256 --frames 1 --warmup 0 --bodies 0 --queries 1 --out results-backend-grid` 重放；将 `--scheme` 改为 `dag`、`vdb` 或新增的 `brick`／`quant`／`tilequant` 并使用独立输出目录，读取 `streaming.csv` 中的 `peak_field_bytes`、`peak_mesh_bytes` 与 `peak_resident_bytes`。`--scheme all` 会依次跑完七个后端并打印逐项对照。
 
 ### LOD 滚动实测
 
