@@ -340,6 +340,9 @@ const char* name(Method method) {
         case Method::Grid: return "grid";
         case Method::Dag: return "dag";
         case Method::Vdb: return "vdb";
+        case Method::Brick: return "brick";
+        case Method::Quant: return "quant";
+        case Method::TileQuant: return "tilequant";
     }
     return "unknown";
 }
@@ -927,7 +930,8 @@ std::size_t reuseInteriorDagSamples(const TerrainDag& dag, const Chunk& chunk, s
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
                                   Method method, bool morton, BuildStats& stats, const Chunk* previous,
                                   std::uint64_t samplingEpoch, const AdaptiveLayout* adaptive, const TerrainDag* previousDag,
-                                  DagEncoding encoding) {
+                                  DagEncoding encoding, const std::shared_ptr<QuantPalette>& palette,
+                                  const std::shared_ptr<TilePalette>& tiles) {
     const int lod = layout.at(key);
     const int cells = chunkCells(key, lod);
     const int count = cells + 1;
@@ -939,7 +943,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     auto start = Clock::now();
     const auto storeUniform = [&](float value, const Planet* deferred = nullptr) {
         if (method != Method::Mesh) {
-            chunk->field = makeStorage(method, count, {value}, morton, chunk->spacing, box.lo, deferred, encoding);
+            chunk->field = makeStorage(method, count, {value}, morton, chunk->spacing, box.lo, deferred, encoding, palette, tiles);
             const auto solidMask = value < 0 ? std::uint32_t((std::uint64_t(1) << cells) - 1) : 0;
             chunk->rows.assign(1, CellRow{0, solidMask});
         }
@@ -996,7 +1000,11 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     const bool scom = method == Method::Dag && encoding == DagEncoding::Scomdag;
     const bool hasPriorField = previous && previous->key == key && previous->field &&
         (previous->surfaceBounds || (narrowBand && isSampledDagField(*previous->field)));
-    const int priorStride=hasPriorField && method!=Method::Vdb && sameFieldScale?1<<previous->lod:0;
+    // Only exact backends may hand old samples to a rebuilt chunk: Brick, Quant
+    // and TileQuant answer +/-band outside their narrow band, so copying their
+    // samples into a finer lattice would bake that loss into the new field.
+    const int priorStride = hasPriorField && (method == Method::Grid || method == Method::Dag) && sameFieldScale
+                          ? 1 << previous->lod : 0;
     const auto sampleCount = std::size_t(count) * count * count;
     const bool tryLodReuse=previousDag && !previous;
     // Worker-local scratch is consumed before the chunk is returned. Reuse
@@ -1069,7 +1077,8 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
             return chunk;
         }
     }
-    if (method != Method::Dag) chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo);
+    if (method != Method::Dag) chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, nullptr,
+                                                          encoding, palette, tiles);
     stats.storageMs += milliseconds(start);
     start = Clock::now();
     const bool reuseInterior = priorStride == stride && previous->cells == cells && previous->rows.size() > 1 && previous->interiorMeshValid;
@@ -1114,7 +1123,8 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
                 deferred = sampleCount;
             } else deferred += deferNonSurfaceDistances(*chunk, samples, hasCoarserEdge);
         }
-        chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, deferred ? &planet : nullptr, encoding);
+        chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, deferred ? &planet : nullptr,
+                                   encoding, palette, tiles);
         stats.storageMs += milliseconds(start);
     }
     stats.deferredSamples += deferred;

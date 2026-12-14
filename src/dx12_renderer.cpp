@@ -13,10 +13,12 @@
 #include <d3dcompiler.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_5.h>
+#include <shlobj.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <limits>
@@ -114,8 +116,49 @@ void require(HRESULT result, const char* operation) {
     throw std::runtime_error(error.str());
 }
 
+// Disk cache for the runtime HLSL build. The volumetric-cloud and atlas pixel
+// shaders take tens of seconds each to compile at O3, which dominates startup,
+// so the compiled blobs are stored next to the user profile and reused while the
+// source, entry point, profile and flags are unchanged.
+std::filesystem::path shaderCachePath(const char* entry, const char* profile) {
+    // FNV-1a over everything that can change the compiled blob.
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    const auto mix = [&hash](const void* data, std::size_t size) {
+        const auto* bytes = static_cast<const unsigned char*>(data);
+        for (std::size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 0x100000001b3ull;
+    };
+    mix(shaderSource, sizeof(shaderSource) - 1);
+    mix(entry, std::strlen(entry));
+    mix(profile, std::strlen(profile));
+    static constexpr char flags[] = "strict+ieee+O3+v1";
+    mix(flags, sizeof(flags) - 1);
+    PWSTR base = nullptr;
+    std::filesystem::path directory = std::filesystem::temp_directory_path();
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base))) {
+        directory = std::filesystem::path(base) / L"VoxelWorld" / L"shader-cache";
+        CoTaskMemFree(base);
+    }
+    std::ostringstream name;
+    name << std::hex << hash << '_' << entry << ".cso";
+    return directory / name.str();
+}
+
 ComPtr<ID3DBlob> compile(const char* entry, const char* profile) {
     ComPtr<ID3DBlob> shader, message;
+    const auto cachePath = shaderCachePath(entry, profile);
+    std::error_code ignored;
+    if (std::filesystem::exists(cachePath, ignored)) {
+        std::ifstream cache(cachePath, std::ios::binary | std::ios::ate);
+        if (cache) {
+            const auto size = cache.tellg();
+            if (size > 0 && SUCCEEDED(D3DCreateBlob(std::size_t(size), shader.GetAddressOf()))) {
+                cache.seekg(0);
+                cache.read(static_cast<char*>(shader->GetBufferPointer()), size);
+                if (cache) return shader;
+                shader.Reset();
+            }
+        }
+    }
     const HRESULT result = D3DCompile(shaderSource, sizeof(shaderSource) - 1, "VoxelWorld", nullptr, nullptr,
                                       entry, profile, D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
                                       0, shader.GetAddressOf(), message.GetAddressOf());
@@ -123,6 +166,10 @@ ComPtr<ID3DBlob> compile(const char* entry, const char* profile) {
         throw std::runtime_error(std::string(static_cast<const char*>(message->GetBufferPointer()), message->GetBufferSize()));
     }
     require(result, entry);
+    if (shader) {
+        std::filesystem::create_directories(cachePath.parent_path(), ignored);
+        D3DWriteBlobToFile(shader.Get(), cachePath.c_str(), FALSE);
+    }
     return shader;
 }
 

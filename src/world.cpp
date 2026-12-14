@@ -360,6 +360,8 @@ std::size_t Clipmap::bytes() const {
 World::World(const Planet& planet, Method method, bool morton, double density, TerrainPreparation prepareTerrain,
              DagEncoding dagEncoding, int sdfThreads, bool ecologyCollision)
     : physics(method, chunks), planet_(planet), method_(method), dagEncoding_(dagEncoding), morton_(morton),
+      quantPalette_(std::make_shared<QuantPalette>()),
+      tilePalette_(std::make_shared<TilePalette>()),
       densityShift_(voxelDensityShift(density)), publishedDensityShift_(densityShift_),
       ecologyCollision_(ecologyCollision && planet.preset() == TerrainPreset::Ecology),
       prepareTerrain_(std::move(prepareTerrain)), sdfThreads_(resolveSdfThreads(sdfThreads)) {}
@@ -681,7 +683,7 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
                 const auto previous = chunks.find(key);
                 built[i].chunk = buildChunk(planet_, layout, key, batch.method, morton_, built[i].stats,
                                             previous == chunks.end() || previousMethod != batch.method ? nullptr : previous->second.get(),
-                                            samplingEpoch, adaptive, previousDag, dagEncoding_);
+                                            samplingEpoch, adaptive, previousDag, dagEncoding_, quantPalette_, tilePalette_);
                 built[i].chunk->indexMesh(adaptive != nullptr);
                 built[i].collider = Physics::prepareTerrain(*built[i].chunk, batch.method);
             }
@@ -945,9 +947,30 @@ std::array<int, lodCount> World::lodCounts() const {
 }
 
 TerrainMemory World::terrainMemory() const {
-    return {fieldBytes_ + (dag_ ? dag_->fieldBytes() + dag_->indexBytes() : 0), physics.terrainBytes(), meshBytes_,
+    // Quant payloads live in one palette for the whole world; charging them once
+    // here keeps every chunk's own bytes() free of double counting.
+    const std::size_t sharedQuantBytes = sharedFieldBytes();
+    return {fieldBytes_ + (dag_ ? dag_->fieldBytes() + dag_->indexBytes() : 0) + sharedQuantBytes, physics.terrainBytes(), meshBytes_,
             publishedPlannerBytes_ + chunks.size() * chunkMetadata + publishedWindows_.capacity() * sizeof(ClipmapWindow),
             physics.meshAabbBytes()};
+}
+
+std::size_t World::sharedFieldBytes() const {
+    if (method_ == Method::Quant) return quantPalette_->bytes();
+    if (method_ == Method::TileQuant) return tilePalette_->bytes();
+    return 0;
+}
+
+std::size_t World::sharedFieldBricks() const {
+    if (method_ == Method::Quant) return quantPalette_->blockCount();
+    if (method_ == Method::TileQuant) return tilePalette_->blockCount();
+    return 0;
+}
+
+std::size_t World::sharedFieldReferences() const {
+    if (method_ == Method::Quant) return quantPalette_->blockCount() + quantPalette_->dedupHits();
+    if (method_ == Method::TileQuant) return tilePalette_->blockCount() + tilePalette_->dedupHits();
+    return 0;
 }
 
 std::size_t World::meshBytes() const {

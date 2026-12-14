@@ -23,7 +23,8 @@ namespace {
 namespace fs = std::filesystem;
 
 struct Options {
-    std::vector<Method> methods{Method::Mesh, Method::Grid, Method::Dag, Method::Vdb};
+    std::vector<Method> methods{Method::Mesh, Method::Grid, Method::Dag, Method::Vdb,
+                                Method::Brick, Method::Quant, Method::TileQuant};
     std::uint64_t seed{42};
     int frames{90};
     int warmup{6};
@@ -48,7 +49,7 @@ struct Options {
 };
 
 void help() {
-    std::cout << "voxel_world [--scheme all|mesh|grid|dag|vdb] [--seed N] [--frames N]\n"
+    std::cout << "voxel_world [--scheme all|mesh|grid|dag|vdb|brick|quant|tilequant] [--seed N] [--frames N]\n"
               << "  [--invokers N] [--queries N] [--bodies N] [--warmup N] [--stream-every N]\n"
               << "  [--morton] [--global] [--obj] [--out DIRECTORY] [--capsule-stress]\n"
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
@@ -95,11 +96,15 @@ Options options(int argc, char** argv) {
         };
         if (arg == "--scheme") {
             const auto method = next();
-            if (method == "all") opts.methods = {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb};
+            if (method == "all") opts.methods = {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb,
+                                                 Method::Brick, Method::Quant, Method::TileQuant};
             else if (method == "mesh" || method == "1") opts.methods = {Method::Mesh};
             else if (method == "grid" || method == "2") opts.methods = {Method::Grid};
             else if (method == "dag" || method == "3") opts.methods = {Method::Dag};
             else if (method == "vdb" || method == "4") opts.methods = {Method::Vdb};
+            else if (method == "brick" || method == "5") opts.methods = {Method::Brick};
+            else if (method == "quant" || method == "6") opts.methods = {Method::Quant};
+            else if (method == "tilequant" || method == "7") opts.methods = {Method::TileQuant};
             else throw std::invalid_argument("Invalid scheme: " + method);
         } else if (arg == "--seed") opts.seed = number();
         else if (arg == "--terrain") opts.terrain = parseTerrainPreset(next());

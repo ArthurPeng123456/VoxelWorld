@@ -108,6 +108,14 @@ public:
     std::optional<WorldStats> pollUpdate(const std::function<bool()>& uploadReady = {});
     std::array<int, lodCount> lodCounts() const;
     TerrainMemory terrainMemory() const;
+    // Field payload that lives outside any single chunk: the world-wide Quant
+    // palette. Chunk bytes() deliberately skip it, so any total that walks the
+    // chunk map has to add this exactly once.
+    std::size_t sharedFieldBytes() const;
+    // Quant sharing diagnostics: unique bricks vs. build-time references. Equal
+    // values mean content dedup merged nothing for this scene.
+    std::size_t sharedFieldBricks() const;
+    std::size_t sharedFieldReferences() const;
     std::size_t meshBytes() const;
     const std::vector<ClipmapWindow>& clipmapWindows() const { return publishedWindows_; }
     const TerrainDag* terrainDag() const { return dag_.get(); }
@@ -160,6 +168,8 @@ private:
     Method method_;
     DagEncoding dagEncoding_;
     bool morton_;
+    std::shared_ptr<QuantPalette> quantPalette_;
+    std::shared_ptr<TilePalette> tilePalette_;
     int densityShift_{};
     std::uint32_t lod0Cells_{defaultLod0Cells};
     int publishedDensityShift_{};

@@ -4,12 +4,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -224,8 +227,278 @@ private:
 };
 
 
-enum class Method { Mesh, Grid, Dag, Vdb };
+// The numeric order is serialized by --scheme and the viewer, so new backends
+// are appended rather than inserted.
+enum class Method { Mesh, Grid, Dag, Vdb, Brick, Quant, TileQuant };
 const char* name(Method method);
+
+// Shared int16 payload palette for Quant backends.
+//
+// A brick that carries the narrow band is quantised to 8^3 int16 and resolved
+// to a palette slot; the chunk keeps only that slot number per brick, so blocks
+// that are byte-identical but built in different chunks share one payload. The
+// palette is also the read interface: View is a pointer snapshot into an
+// append-only slab arena, so sampling, fieldSweep and raycast resolve a slot
+// with two loads, and never take a lock, probe a table or hash a payload while
+// querying. Equality is decided once, at build time, by a 128-word signature
+// plus a memcmp on signature match; no content hash survives into the query
+// path or into the chunk itself.
+//
+// Granularity: slabs are append-only and addressed by an immutable pointer
+// array that doubles when it fills, so a slot id keeps its address for the
+// palette's whole life even while other chunks append payloads. That is what
+// lets resident chunks keep answering fieldRay/fieldSweep while a background
+// build is interning new bricks. Side is the edge of one palette payload, so a
+// palette can intern 8^3 bricks (Quant, 1 KiB each) or 2^3 tiles (TileQuant,
+// 16 B each) with the same lock free read path and the same slot arena.
+template <int Side>
+class Palette {
+public:
+    using Slot = std::uint32_t;
+    static constexpr int side = Side;
+    static constexpr std::size_t volume = std::size_t(side) * side * side;
+    static constexpr std::size_t brickBytes = volume * sizeof(std::int16_t);
+    using Payload = std::array<std::int16_t, volume>;
+
+private:
+    // ~32 KiB per slab for bricks, 8 KiB for tiles: the tile palette sees far
+    // more interned payloads, so a 32-entry slab would thrash its slot table.
+    static constexpr std::size_t slabBricks = (side >= 8 ? 32 : 512);
+    static constexpr int slabShift = (side >= 8 ? 5 : 9);
+    static_assert((std::size_t(1) << slabShift) == slabBricks);
+    struct Slab { std::array<std::int16_t, slabBricks * volume> values; };
+
+public:
+    // Lock-free read handle: one array load plus the brick offset. Trivially
+    // copyable, and every slot it can name stays valid across palette growth.
+    class View {
+    public:
+        View() = default;
+        const std::int16_t* block(Slot slot) const {
+            return slabs_[std::size_t(slot) >> slabShift]->values.data()
+                 + std::size_t(slot & (slabBricks - 1)) * volume;
+        }
+        std::int16_t at(Slot slot, std::size_t offset) const { return block(slot)[offset]; }
+        void gather(Slot slot, const std::array<std::uint32_t, 8>& offsets,
+                    std::array<std::int16_t, 8>& out) const {
+            const std::int16_t* base = block(slot);
+            for (std::size_t i = 0; i < out.size(); ++i) out[i] = base[offsets[i]];
+        }
+    private:
+        friend class Palette;
+        explicit View(const Slab* const* slabs) : slabs_(slabs) {}
+        const Slab* const* slabs_{};
+    };
+
+    // The first slot table exists from construction, so a chunk can capture its
+    // View before any brick has been interned.
+    Palette() { grow(); }
+
+    // Build-time entry point: returns the slot that already holds this payload,
+    // or appends it and returns the new slot.
+    Slot intern(const Payload& payload) {
+        const std::uint32_t signature = digest(payload);
+        std::lock_guard<std::mutex> lock(build_);
+        if (index_.empty()) index_.assign(minTable, Entry{});
+        const std::size_t mask = index_.size() - 1;
+        for (std::size_t i = std::size_t(signature) & mask;; i = (i + 1) & mask) {
+            const Entry& entry = index_[i];
+            if (!entry.slotPlusOne) break;
+            if (entry.signature == signature && equal(entry.slotPlusOne - 1, payload)) {
+                ++hits_;
+                return entry.slotPlusOne - 1;
+            }
+        }
+        if ((std::size_t(blocks_) + 1) * 2 > index_.size()) rehash(index_.size() * 2);
+        const Slot slot = Slot(blocks_);
+        append(payload);
+        ++blocks_;
+        insert(signature, slot);
+        return slot;
+    }
+    View view() const { return View(table_.load(std::memory_order_acquire)); }
+    // Planning entry points: size the probe table (and the append-only slot
+    // tables) for an expected number of distinct payloads before a build starts.
+    // Growing on demand costs one rehash per doubling, and a rehash keeps the old
+    // and the new table alive at the same time, so a chunk that interns thousands
+    // of payloads pays a set of those double-resident peaks back to back. Called
+    // up front, the same growth becomes a single planned allocation.
+    //
+    // Both are forecasts, never promises: intern() still grows on demand if the
+    // build beats the estimate, and a small estimate is not an error.
+    void reserve(std::size_t uniquePayloads) {
+        std::lock_guard<std::mutex> lock(build_);
+        reserveLocked(uniquePayloads);
+    }
+    // The same request in the metric the caller actually knows: how many payload
+    // references the coming build will hand to intern(). The palette supplies the
+    // other half from its own feedback loop: between two calls it knows how many
+    // slots it actually grew by, and the caller told it how many references were
+    // behind that growth, so the miss rate follows the build stream instead of the
+    // run's whole history. Counting palette-level hits would not work here,
+    // because a chunk dedupes locally first and only forwards the misses.
+    // A dedup-heavy stream therefore reserves little, and rebuilding an identical
+    // chunk reserves at most the slots that build really added (none). Before any
+    // history exists the granularity's typical rate is used (8^3 bricks ~70%,
+    // 2^3 tiles ~30%).
+    void reserveForReferences(std::size_t references) {
+        std::lock_guard<std::mutex> lock(build_);
+        if (plannedRefs_) {
+            const double measured = double(std::size_t(blocks_) - plannedBlocks_) / double(plannedRefs_);
+            missRate_ = measured > 1.0 ? 1.0 : measured;
+        }
+        plannedRefs_ = references;
+        plannedBlocks_ = std::size_t(blocks_);
+        reserveLocked(std::size_t(blocks_) + std::size_t(double(references) * missRate_));
+    }
+    // Probe table footprint, for the memory reports: this is the part of the
+    // palette whose capacity is chosen by growth policy rather than by payloads.
+    std::size_t indexBytes() const {
+        std::lock_guard<std::mutex> lock(build_);
+        return index_.capacity() * sizeof(Entry);
+    }
+    // Unique payloads; identical bricks never occupy two slots.
+    std::size_t blockCount() const {
+        std::lock_guard<std::mutex> lock(build_);
+        return std::size_t(blocks_);
+    }
+    std::size_t dedupHits() const {
+        std::lock_guard<std::mutex> lock(build_);
+        return hits_;
+    }
+    std::size_t bytes() const {
+        std::lock_guard<std::mutex> lock(build_);
+        const std::size_t slabs = (std::size_t(blocks_) + slabBricks - 1) / slabBricks;
+        std::size_t tableBytes = 0;
+        for (std::size_t i = 0, capacity = firstCapacity; i < tables_.size(); ++i, capacity *= 2) {
+            tableBytes += capacity * sizeof(Slab*);
+        }
+        return sizeof(*this) + slabs * sizeof(Slab) + tableBytes
+             + index_.capacity() * sizeof(Entry);
+    }
+
+private:
+    // One entry per interned payload: a 32-bit digest for the first probe test
+    // plus the slot. The digest is only a filter, equality still falls through to
+    // a byte compare, so 4 bytes of signature are enough and halve the index.
+    struct Entry { std::uint32_t signature{}; Slot slotPlusOne{}; };
+    static constexpr std::size_t minTable = 256;
+    static constexpr std::size_t firstCapacity = 64;
+
+    static std::uint32_t digest(const Payload& payload) {
+        constexpr std::size_t words = brickBytes / sizeof(std::uint64_t);
+        static_assert(brickBytes % sizeof(std::uint64_t) == 0);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(payload.data());
+        std::uint64_t hash = 0x9e3779b97f4a7c15ULL;
+        for (std::size_t i = 0; i < words; ++i) {
+            std::uint64_t word;
+            std::memcpy(&word, bytes + i * sizeof(word), sizeof(word));
+            hash = (hash ^ word) * 0xff51afd7ed558ccdULL;
+        }
+        return std::uint32_t(hash ^ (hash >> 29));
+    }
+    const std::int16_t* slotData(Slot slot) const {
+        const Slab* const* table = table_.load(std::memory_order_relaxed);
+        return table[std::size_t(slot) >> slabShift]->values.data()
+             + std::size_t(slot & (slabBricks - 1)) * volume;
+    }
+    bool equal(Slot slot, const Payload& payload) const {
+        return std::memcmp(slotData(slot), payload.data(), brickBytes) == 0;
+    }
+    void append(const Payload& payload) {
+        const std::size_t index = std::size_t(blocks_) >> slabShift;
+        if (index >= capacity_) grow();
+        Slab*& slab = writable_[index];
+        if (!slab) {
+            arena_.push_back(std::make_unique<Slab>());
+            slab = arena_.back().get();
+        }
+        std::memcpy(slab->values.data() + std::size_t(blocks_ & (slabBricks - 1)) * volume,
+                    payload.data(), brickBytes);
+    }
+    // A full pointer array is replaced by a wider copy; the old array is kept
+    // because live Views may still point into it, and it is never written again.
+    void grow() {
+        const std::size_t capacity = capacity_ ? capacity_ * 2 : firstCapacity;
+        std::unique_ptr<const Slab*[]> next(new const Slab*[capacity]());
+        const Slab* const* previous = table_.load(std::memory_order_relaxed);
+        for (std::size_t i = 0; i < capacity_; ++i) next[i] = previous[i];
+        writable_ = const_cast<Slab**>(next.get());
+        table_.store(next.get(), std::memory_order_release);
+        tables_.push_back(std::move(next));
+        capacity_ = capacity;
+    }
+    void insert(std::uint32_t signature, Slot slot) {
+        const std::size_t mask = index_.size() - 1;
+        for (std::size_t i = std::size_t(signature) & mask;; i = (i + 1) & mask) {
+            if (!index_[i].slotPlusOne) {
+                index_[i] = Entry{signature, slot + 1};
+                return;
+            }
+        }
+    }
+    void rehash(std::size_t capacity) {
+        std::vector<Entry> next(capacity, Entry{});
+        const std::size_t mask = capacity - 1;
+        for (const Entry& entry : index_) {
+            if (!entry.slotPlusOne) continue;
+            std::size_t i = std::size_t(entry.signature) & mask;
+            while (next[i].slotPlusOne) i = (i + 1) & mask;
+            next[i] = entry;
+        }
+        index_.swap(next);
+        index_.shrink_to_fit();
+    }
+    // Target probe table for n payloads: the intern loop grows at 50% load, so
+    // the table is the smallest power of two that keeps it above 2n. Rounding to
+    // a power of two keeps the mask arithmetic and lets a later, better estimate
+    // still land in the same table instead of rehashing again.
+    static std::size_t tableFor(std::size_t payloads) {
+        std::size_t capacity = minTable;
+        while (capacity < payloads * 2) capacity *= 2;
+        return capacity;
+    }
+    void reserveLocked(std::size_t payloads) {
+        const std::size_t capacity = tableFor(payloads);
+        if (capacity > index_.size()) rehash(capacity);
+        // The slot pointer array grows the same append-only way, and every
+        // superseded array is kept alive for live Views, so reserving it up front
+        // leaves one array instead of one per doubling.
+        const std::size_t slabs = (payloads + slabBricks - 1) / slabBricks;
+        while (capacity_ < slabs) grow();
+    }
+
+    // Immutable-once-superseded slot tables; the last one is active.
+    std::vector<std::unique_ptr<Slab>> arena_;
+    std::vector<std::unique_ptr<const Slab*[]>> tables_;
+    std::atomic<const Slab* const*> table_{nullptr};
+    Slab** writable_{};
+    std::size_t capacity_{};
+    std::vector<Entry> index_;
+    std::uint32_t blocks_{};
+    std::size_t hits_{};
+    // Feedback for reserveForReferences: the reference count the last caller
+    // declared and the slot count at that moment, so the next call can read the
+    // miss rate straight out of the palette's own growth.
+    std::size_t plannedRefs_{0}, plannedBlocks_{0};
+    double missRate_{side >= 8 ? 0.70 : 0.30};
+    mutable std::mutex build_;
+};
+
+// 8^3 brick payloads: the Quant backend.
+using QuantPalette = Palette<8>;
+// 2^3 tile payloads: the TileQuant backend interns each eight-sample cell.
+using TilePalette = Palette<2>;
+
+// Diagnostics for the tile-granular backend: how many distinct chunk-local
+// entries one brick table actually references, and what a per-brick palette with
+// the minimum index width would cost for the same bricks.
+struct TileBrickReport {
+    std::size_t bricks{}, distinctSum{}, packedBytes{};
+    std::size_t bucket4{}, bucket8{}, bucket16{}, bucket32{}, bucketMore{};
+};
+TileBrickReport tileBrickReport();
+void resetTileBrickReport();
 enum class DagEncoding { Svdag, Ssvdag, Scomdag };
 inline const char* name(DagEncoding encoding) {
     switch (encoding) {
@@ -254,9 +527,13 @@ public:
     virtual std::size_t bytes() const = 0;
     virtual std::size_t relativeTileCount() const { return 0; }
 };
+// Quant/TileQuant backends resolve their payloads through these palettes. A null
+// palette makes the backend allocate a private one (standalone builds and tests).
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
                                      bool morton, double spacing, Vec origin, const Planet* deferred = nullptr,
-                                     DagEncoding encoding = DagEncoding::Svdag);
+                                     DagEncoding encoding = DagEncoding::Svdag,
+                                     const std::shared_ptr<QuantPalette>& palette = {},
+                                     const std::shared_ptr<TilePalette>& tiles = {});
 std::size_t dagFieldHash(const Storage& field);
 bool sameDagField(const Storage& a, const Storage& b);
 bool isSampledDagField(const Storage& field);
@@ -407,7 +684,9 @@ class TerrainDag;
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
                                   Method method, bool morton, BuildStats& stats, const Chunk* previous = nullptr,
                                   std::uint64_t samplingEpoch = 0, const AdaptiveLayout* adaptive = nullptr,
-                                  const TerrainDag* previousDag = nullptr, DagEncoding encoding = DagEncoding::Svdag);
+                                  const TerrainDag* previousDag = nullptr, DagEncoding encoding = DagEncoding::Svdag,
+                                  const std::shared_ptr<QuantPalette>& palette = {},
+                                  const std::shared_ptr<TilePalette>& tiles = {});
 void meshChunk(Chunk& chunk, bool indexField = true, const Chunk* previous = nullptr);
 void indexCollisionCells(Chunk& chunk);
 
