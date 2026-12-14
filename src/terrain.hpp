@@ -423,6 +423,46 @@ public:
         return slot;
     }
     View view() const { return View(table_.load(std::memory_order_acquire)); }
+    // Planning entry points: size the probe table (and the append-only slot
+    // tables) for an expected number of distinct payloads before a build starts.
+    // Growing on demand costs one rehash per doubling, and a rehash keeps the old
+    // and the new table alive at the same time, so a chunk that interns thousands
+    // of payloads pays a set of those double-resident peaks back to back. Called
+    // up front, the same growth becomes a single planned allocation.
+    //
+    // Both are forecasts, never promises: intern() still grows on demand if the
+    // build beats the estimate, and a small estimate is not an error.
+    void reserve(std::size_t uniquePayloads) {
+        std::lock_guard<std::mutex> lock(build_);
+        reserveLocked(uniquePayloads);
+    }
+    // The same request in the metric the caller actually knows: how many payload
+    // references the coming build will hand to intern(). The palette supplies the
+    // other half from its own feedback loop: between two calls it knows how many
+    // slots it actually grew by, and the caller told it how many references were
+    // behind that growth, so the miss rate follows the build stream instead of the
+    // run's whole history. Counting palette-level hits would not work here,
+    // because a chunk dedupes locally first and only forwards the misses.
+    // A dedup-heavy stream therefore reserves little, and rebuilding an identical
+    // chunk reserves at most the slots that build really added (none). Before any
+    // history exists the granularity's typical rate is used (8^3 bricks ~70%,
+    // 2^3 tiles ~30%).
+    void reserveForReferences(std::size_t references) {
+        std::lock_guard<std::mutex> lock(build_);
+        if (plannedRefs_) {
+            const double measured = double(std::size_t(blocks_) - plannedBlocks_) / double(plannedRefs_);
+            missRate_ = measured > 1.0 ? 1.0 : measured;
+        }
+        plannedRefs_ = references;
+        plannedBlocks_ = std::size_t(blocks_);
+        reserveLocked(std::size_t(blocks_) + std::size_t(double(references) * missRate_));
+    }
+    // Probe table footprint, for the memory reports: this is the part of the
+    // palette whose capacity is chosen by growth policy rather than by payloads.
+    std::size_t indexBytes() const {
+        std::lock_guard<std::mutex> lock(build_);
+        return index_.capacity() * sizeof(Entry);
+    }
     // Unique payloads; identical bricks never occupy two slots.
     std::size_t blockCount() const {
         std::lock_guard<std::mutex> lock(build_);
@@ -515,6 +555,24 @@ private:
         index_.swap(next);
         index_.shrink_to_fit();
     }
+    // Target probe table for n payloads: the intern loop grows at 50% load, so
+    // the table is the smallest power of two that keeps it above 2n. Rounding to
+    // a power of two keeps the mask arithmetic and lets a later, better estimate
+    // still land in the same table instead of rehashing again.
+    static std::size_t tableFor(std::size_t payloads) {
+        std::size_t capacity = minTable;
+        while (capacity < payloads * 2) capacity *= 2;
+        return capacity;
+    }
+    void reserveLocked(std::size_t payloads) {
+        const std::size_t capacity = tableFor(payloads);
+        if (capacity > index_.size()) rehash(capacity);
+        // The slot pointer array grows the same append-only way, and every
+        // superseded array is kept alive for live Views, so reserving it up front
+        // leaves one array instead of one per doubling.
+        const std::size_t slabs = (payloads + slabBricks - 1) / slabBricks;
+        while (capacity_ < slabs) grow();
+    }
 
     // Immutable-once-superseded slot tables; the last one is active.
     std::vector<std::unique_ptr<Slab>> arena_;
@@ -525,6 +583,11 @@ private:
     std::vector<Entry> index_;
     std::uint32_t blocks_{};
     std::size_t hits_{};
+    // Feedback for reserveForReferences: the reference count the last caller
+    // declared and the slot count at that moment, so the next call can read the
+    // miss rate straight out of the palette's own growth.
+    std::size_t plannedRefs_{0}, plannedBlocks_{0};
+    double missRate_{side >= 8 ? 0.70 : 0.30};
     mutable std::mutex build_;
 };
 
@@ -532,6 +595,16 @@ private:
 using QuantPalette = Palette<8>;
 // 2^3 tile payloads: the TileQuant backend interns each eight-sample cell.
 using TilePalette = Palette<2>;
+
+// Diagnostics for the tile-granular backend: how many distinct chunk-local
+// entries one brick table actually references, and what a per-brick palette with
+// the minimum index width would cost for the same bricks.
+struct TileBrickReport {
+    std::size_t bricks{}, distinctSum{}, packedBytes{};
+    std::size_t bucket4{}, bucket8{}, bucket16{}, bucket32{}, bucketMore{};
+};
+TileBrickReport tileBrickReport();
+void resetTileBrickReport();
 
 class Storage {
 public:

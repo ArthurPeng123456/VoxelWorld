@@ -510,6 +510,21 @@ void printSweepProfile(const SweepProfile& profile, std::ostream& out) {
             << " references (" << std::fixed << std::setprecision(2) << merged << "% merged), dense int16 would be "
             << std::setprecision(3) << double(profile.denseInt16Bytes) / 1048576.0 << " MiB\n";
     }
+    if (profile.backend == Method::TileQuant) {
+        const TileBrickReport report = tileBrickReport();
+        if (report.bricks) {
+            const double average = double(report.distinctSum) / double(report.bricks);
+            // report.packedBytes holds the bytes the tables actually occupy, i.e.
+            // the per-class layout choice, so the mean is the real cost per brick.
+            const double perBrick = double(report.packedBytes) / double(report.bricks);
+            const double vsNow = 100.0 * (perBrick / (64.0 * 2.0) - 1.0);
+            out << "    brick tables " << report.bricks << " bricks, " << std::setprecision(1) << average
+                << " distinct tiles each; class1(24B):" << report.bucket4 << " class2(40B):" << report.bucket8
+                << " class3(64B):" << report.bucket16 << " class0(128B):" << report.bucketMore
+                << ", layout mean " << std::setprecision(2) << perBrick << " B/brick (" << std::setprecision(1)
+                << vsNow << "% vs the 128 B 16-bit table)\n";
+        }
+    }
     out << "    total " << profile.microseconds / 1000 << " ms, mean "
         << (sweeps > 0 ? profile.microseconds / sweeps : 0.0) << " us per sweep\n"
         << "    states " << profile.contact << '/' << profile.miss << '/' << profile.unresolved

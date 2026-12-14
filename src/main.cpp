@@ -18,6 +18,20 @@
 #include <string>
 #include <thread>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+// windows.h still ships the legacy min/max and near/far macros; the benchmark
+// code uses those as ordinary identifiers.
+#undef near
+#undef far
+#undef small
+#undef IN
+#undef OUT
+#endif
+
 namespace voxel {
 namespace {
 
@@ -1026,6 +1040,23 @@ void sweepTest(const Options& opts, bool stress, int backend, const fs::path& ou
 //          (indexed vertices + indices), with triangle and vertex counts so the
 //          bytes per triangle can be checked. Backend independent by
 //          construction, so a mesh run only needs one backend.
+// What the OS says the process holds, next to what the terrain accounts for. The
+// gap is transient build memory (per-chunk float volumes, Marching Cubes scratch,
+// worker threads) plus allocator retention, and it is the number a task manager
+// shows, so both belong in the report.
+struct ProcessMemory { std::size_t workingSet{}, peakWorkingSet{}, privateBytes{}; };
+
+ProcessMemory processMemory() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(),
+                                reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+        return {std::size_t(counters.WorkingSetSize), std::size_t(counters.PeakWorkingSetSize),
+                std::size_t(counters.PrivateUsage)};
+#endif
+    return {};
+}
+
 struct MemoryRow {
     Method method{};
     int invokers{};
@@ -1034,6 +1065,7 @@ struct MemoryRow {
     std::size_t meshBytes{}, triangles{}, vertices{};
     std::size_t sharedBricks{}, sharedReferences{};
     double buildMs{};
+    ProcessMemory process;
 
     std::size_t voxelBytes() const { return chunkFieldBytes + sharedFieldBytes; }
 };
@@ -1064,6 +1096,7 @@ MemoryRow measureMemory(const Options& opts, Method method, int invokers) {
     row.sharedFieldBytes = world.sharedFieldBytes();
     row.sharedBricks = world.sharedFieldBricks();
     row.sharedReferences = world.sharedFieldReferences();
+    row.process = processMemory();
     return row;
 }
 
@@ -1082,7 +1115,8 @@ void memoryTest(const Options& opts, const fs::path& outputDir, int kind) {
     csv << "scheme,invokers,terrain,seed,global,voxel_density,lod0_cells,chunks,lod0_chunks,"
            "voxel_chunk_bytes,voxel_shared_bytes,voxel_bytes,voxel_bytes_per_chunk,"
            "shared_bricks,shared_references,"
-           "mesh_bytes,triangles,vertices,mesh_bytes_per_triangle,build_ms\n";
+           "mesh_bytes,triangles,vertices,mesh_bytes_per_triangle,build_ms,"
+           "process_working_set_bytes,process_peak_working_set_bytes,process_private_bytes\n";
 
     std::cout << "Memory per backend (terrain " << name(opts.terrain) << ", LOD0 spacing " << opts.voxelDensity
               << " m, range " << opts.lod0Cells << " cells/edge, " << invokers << " invokers, seed " << opts.seed
@@ -1107,7 +1141,8 @@ void memoryTest(const Options& opts, const fs::path& outputDir, int kind) {
             << row.chunkFieldBytes << ',' << row.sharedFieldBytes << ',' << row.voxelBytes() << ',' << perChunk << ','
             << row.sharedBricks << ',' << row.sharedReferences << ','
             << row.meshBytes << ',' << row.triangles << ',' << row.vertices << ',' << perTriangle << ','
-            << row.buildMs << '\n';
+            << row.buildMs << ',' << row.process.workingSet << ',' << row.process.peakWorkingSet << ','
+            << row.process.privateBytes << '\n';
 
         std::cout << std::left << std::setw(10) << name(method) << std::right << std::setw(9) << invokers
                   << std::setw(8) << row.chunks << std::setw(6) << row.lod0Chunks << std::fixed;
@@ -1126,6 +1161,11 @@ void memoryTest(const Options& opts, const fs::path& outputDir, int kind) {
                       << row.sharedReferences << " build references, "
                       << std::setprecision(2) << double(row.sharedReferences) / double(std::max<std::size_t>(1, row.sharedBricks))
                       << "x reuse\n";
+        std::cout << "           process working set " << std::setprecision(1)
+                  << double(row.process.workingSet) / 1048576.0 << " MiB (peak "
+                  << double(row.process.peakWorkingSet) / 1048576.0 << " MiB, private "
+                  << double(row.process.privateBytes) / 1048576.0 << " MiB); terrain accounts for "
+                  << std::setprecision(2) << double(row.voxelBytes() + row.meshBytes) / 1048576.0 << " MiB\n";
         std::cout.flush();
     }
     csv.close();
