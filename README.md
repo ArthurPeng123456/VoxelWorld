@@ -662,6 +662,48 @@ cmake --build build --parallel
 
 Windows 下把上面的 `./build/voxel_world` 换成 `build-windows-native\dist\voxel_world.exe`（Release）或 `build-windows-native\dist-debug\voxel_world.exe`（Debug），参数名不变；直接用 CMake 构建时则是 `out\build\x64-Release\voxel_world.exe`。
 
+### 内存测试（命令行）
+
+`--memory-test` 从零构建一次 clipmap，只报**单个后端、单个 invoker 数**下的占用，并且只统计体素存储或三角网格之一，不再把物理碰撞、CPU 网格和调度元数据混成一个总数。
+
+```powershell
+# 只测体素存储
+.\build-windows-native\dist\voxel_world.exe --memory-test --memory-kind voxel --scheme quant --memory-invokers 800 --out out\mem-quant-800
+
+# 只测三角网格
+.\build-windows-native\dist\voxel_world.exe --memory-test --memory-kind mesh --scheme mesh --memory-invokers 800 --out out\mem-mesh-800
+
+# 体素与网格一起测
+.\build-windows-native\dist\voxel_world.exe --memory-test --scheme tilequant --memory-invokers 800 --out out\mem-tilequant-800
+```
+
+- `--memory-invokers N` 是唯一的 invoker 数来源，所有请求的后端共用同一个 N；不写时回退 `--invokers`，再回退 32。**不接受列表**，一次只测一个数量。
+- `--scheme mesh|grid|dag|vdb|brick|quant|tilequant` 指定后端。不指定则测 grid / dag / vdb / brick / quant / tilequant 六个字段后端（`mesh` 后端不建字段，体素恒为 0，所以不在默认列表里）。
+- `--memory-kind voxel|mesh|both`，默认 `both`。
+- 默认 `--terrain volcanic --voxel-density 0.5 --seed 42`；`--lod0-range`、`--global`、`--morton` 照旧生效。
+- 结果写入 `--out` 目录下的 `memory-test.csv`（`trunc` 覆盖），列名与下表一一对应。
+- `--memory-test` 在 `main()` 里最先分派，不会被 `--sweep-test` 的默认 terrain / density / invokers 覆盖，也不会顺带跑一遍 sweep。
+
+直接用 CMake 构建时，把上面的 `.\build-windows-native\dist\voxel_world.exe` 换成 `out\build\x64-Release\voxel_world.exe`，参数不变。
+
+| 列 | 含义 |
+| --- | --- |
+| `voxel_chunk_bytes` | Σ 每块 `field->bytes()`。Quant / TileQuant 这里只有 tag 表，不含共享载荷 |
+| `voxel_shared_bytes` | 全世界的 Quant / TileQuant palette，只算一次；其他后端为 0 |
+| `voxel_bytes` | 上面两者之和，即"纯体素"；`voxel_bytes_per_chunk` 是它除以块数 |
+| `shared_bricks` / `shared_references` | 唯一载荷数与建块引用数；两者接近说明这份场景基本没合并出重复砖块 |
+| `mesh_bytes` | Σ `Chunk::meshMemoryBytes()`（索引网格的顶点池 + 索引数组） |
+| `triangles` / `vertices` / `mesh_bytes_per_triangle` | 三角形、顶点数，以及每三角形字节数（约 26–27 B） |
+
+口径与实测精度：
+
+- 体素列的统计口径就是"块内 `bytes()` 之和 + palette 一次"。用 `tests\mem_account.cpp`（独立编译，不进 CMake）重载 `operator new` 对照六个后端各 200 个 33³ 块，`bytes()` 与真实堆申请量偏差 **不超过 0.3%**，dense / dag / brick / quant / tilequant 都在 0.25% 以内；共享池与私有池两种情形都不重复计、也不漏计。零头是每个块的 `shared_ptr` 控制块和对象头。
+- **OpenVDB 每块少 304 B**：`Grid::memUsage()` 只返回 `tree().memUsage()`，头文件里 `transform().memUsage()` 仍是 `@todo`，grid 对象、metadata、transform 和 accessor 缓存都没算。32 invoker 时只差 7 MiB，489k 块的大规模场景就是约 140 MiB 的系统性低估，按 chunk 数乘 304 B 即可修正。
+- `capacity()` 计的是真实分配量，所以数字包含 vector 扩容留下的空余容量，属于实际占用而非"有效长度"。
+- 三角网格与后端无关（每个块都会跑 Marching Cubes），只有 `Method::Mesh` 会丢掉字段，所以测网格用 `--scheme mesh` 最省时间；不同后端之间的三角形数差 1–17 个来自窄带裁剪和退化三角形清理，不是算错。
+- 小块的兜底会抬高 quant / tilequant 的读数：`count ≤ 9` 的块仍走 Dense，全相同值的块走 `Constant`（只占 `sizeof`）。这些是真实内存，但不是量化格式本身的代价，LOD 深处块多时尤其明显。
+- 该列**不含**物理碰撞、chunk 表与窗口元数据、GPU 资源。进程的 `Private Bytes` 因为堆按页提交，还会比这些字节和大 10–30%，不要拿任务管理器读数直接核对。
+
 ## 实时地表编辑（Stage 1）
 
 地形几何只有 `Planet::sdf` 一个入口：块内采样、边界缝合、chunk 中心符号、`mayContainSurface` 剪枝、Bullet 形状都从这里取值。所以编辑层不新增第二条数据通路，而是在 `sdf` 末尾把笔刷以硬 CSG 合成到径向解析场上。一次编辑不会让渲染、碰撞和 sweep 出现三套不同的地表。

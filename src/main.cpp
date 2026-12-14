@@ -39,7 +39,12 @@ struct Options {
     TerrainPreset terrain{TerrainPreset::Classic};
     bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, help{}, capsuleStress{}, sweepTest{}, sweepStress{};
     bool collisionTest{}, collisionTrajectory{};
-    bool invokersGiven{}, shapesGiven{};
+    // --memory-test: measure one backend at one invoker count, voxel storage or
+    // triangle meshes.
+    bool memoryTest{};
+    int memoryInvokers{};   // 0 = fall back to --invokers, then to 32
+    int memoryKind{2};      // 0 voxel, 1 mesh, 2 both
+    bool invokersGiven{}, shapesGiven{}, schemeGiven{};
     bool terrainGiven{}, densityGiven{}, framesGiven{};
     double collisionSpacing{0};  // 0 = fit the spawn grid inside the loaded area
     double collisionSpeed{0.2};  // trajectory invoker orbit speed, meters per frame
@@ -66,6 +71,12 @@ void help() {
               << "  [--sweep-backend mesh|grid|dag|vdb|brick|quant|tilequant] (with --sweep-test: measure that backend alone)\n"
               << "  [--sweep-stress] (with --sweep-test: big tilted capsules over tilted/grazing/cross-chunk/\n"
               << "                    clear-miss/initial-overlap scenarios)\n"
+              << "  [--memory-test] (build one clipmap for one backend at one invoker count and report\n"
+              << "                    only its memory: voxel sample storage or Marching Cubes meshes;\n"
+              << "                    writes memory-test.csv; use --scheme to pick the backend,\n"
+              << "                    defaults: --terrain volcanic --voxel-density 0.5, all field backends, 32 invokers)\n"
+              << "  [--memory-kind voxel|mesh|both] (with --memory-test: what to measure; default both)\n"
+              << "  [--memory-invokers N] (with --memory-test: invoker count for every requested backend)\n"
               << "  [--collision-test] (drop 21 shapes around each invoker and compare terrain manifolds,\n"
               << "                    buried bodies and surface error of every field backend against mesh;\n"
               << "                    writes collision-<backend>.csv; default 6 invokers x 21 shapes)\n"
@@ -113,6 +124,7 @@ Options options(int argc, char** argv) {
         };
         if (arg == "--scheme") {
             const auto method = next();
+            opts.schemeGiven = true;
             if (method == "all") opts.methods = {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb, Method::Brick, Method::Quant, Method::TileQuant};
             else if (method == "mesh" || method == "1") opts.methods = {Method::Mesh};
             else if (method == "grid" || method == "2") opts.methods = {Method::Grid};
@@ -163,6 +175,20 @@ Options options(int argc, char** argv) {
             opts.collisionTest = true;
         }
         else if (arg == "--sweep-stress") { opts.sweepStress = true; opts.sweepTest = true; }
+        else if (arg == "--memory-test") opts.memoryTest = true;
+        else if (arg == "--memory-kind") {
+            const std::string value = next();
+            if (value == "voxel" || value == "field") opts.memoryKind = 0;
+            else if (value == "mesh" || value == "triangle" || value == "triangles") opts.memoryKind = 1;
+            else if (value == "both" || value == "all") opts.memoryKind = 2;
+            else throw std::invalid_argument("--memory-kind requires voxel, mesh or both");
+            opts.memoryTest = true;
+        }
+        else if (arg == "--memory-invokers") {
+            // One count, shared by every requested backend; naming it implies the test.
+            opts.memoryInvokers = parseInvokerCount(next());
+            opts.memoryTest = true;
+        }
         else if (arg == "--sweep-backend") {
             const std::string value = next();
             if (value == "mesh" || value == "1") opts.sweepBackend = 0;
@@ -986,6 +1012,125 @@ void sweepTest(const Options& opts, bool stress, int backend, const fs::path& ou
         std::cout.flush();
     }
     std::cout << "Sweep comparison finished.\n";
+}
+
+// Memory benchmark entry (--memory-test), a sibling of --sweep-test.
+//
+// One backend, one invoker count: build the clipmap once from a fresh planet and
+// report what the terrain occupies. Two independent quantities, selected with
+// --memory-kind:
+//   voxel  the sample storage only: sum of every chunk's field->bytes(), plus the
+//          world-wide Quant/TileQuant palette exactly once. No colliders, no
+//          meshes, no chunk table. This is the number that compares backends.
+//   mesh   the Marching Cubes output only: sum of every chunk's meshMemoryBytes()
+//          (indexed vertices + indices), with triangle and vertex counts so the
+//          bytes per triangle can be checked. Backend independent by
+//          construction, so a mesh run only needs one backend.
+struct MemoryRow {
+    Method method{};
+    int invokers{};
+    std::size_t chunks{}, lod0Chunks{};
+    std::size_t chunkFieldBytes{}, sharedFieldBytes{};
+    std::size_t meshBytes{}, triangles{}, vertices{};
+    std::size_t sharedBricks{}, sharedReferences{};
+    double buildMs{};
+
+    std::size_t voxelBytes() const { return chunkFieldBytes + sharedFieldBytes; }
+};
+
+MemoryRow measureMemory(const Options& opts, Method method, int invokers) {
+    Planet planet(opts.seed, opts.terrain);
+    World world(planet, method, opts.morton, opts.voxelDensity);
+    world.setLod0Cells(opts.lod0Cells);
+    const auto sources = invokerPositions(planet, invokers, 0);
+    const Vec camera = replayCamera(sources.front(), 0);
+
+    MemoryRow row;
+    row.method = method;
+    row.invokers = invokers;
+    const auto timer = Clock::now();
+    world.update(sources, opts.global, camera);
+    row.buildMs = milliseconds(timer);
+
+    for (const auto& entry : world.chunks) {
+        const Chunk& chunk = *entry.second;
+        if (chunk.field) row.chunkFieldBytes += chunk.field->bytes();
+        row.meshBytes += chunk.meshMemoryBytes();
+        row.triangles += chunk.triangleCount();
+        row.vertices += chunk.meshVertices.empty() ? chunk.triangleCount() * 3 : chunk.meshVertices.size();
+        if (chunk.lod == 0) ++row.lod0Chunks;
+    }
+    row.chunks = world.chunks.size();
+    row.sharedFieldBytes = world.sharedFieldBytes();
+    row.sharedBricks = world.sharedFieldBricks();
+    row.sharedReferences = world.sharedFieldReferences();
+    return row;
+}
+
+void memoryTest(const Options& opts, const fs::path& outputDir, int kind) {
+    // One invoker count for every requested backend: --memory-invokers, else
+    // --invokers, else the count the benchmark scenes use.
+    const int invokers = opts.memoryInvokers > 0
+        ? opts.memoryInvokers
+        : (opts.invokersGiven ? opts.invokers : 32);
+    const bool wantVoxel = kind != 1, wantMesh = kind != 0;
+
+    fs::create_directories(outputDir);
+    const fs::path csvPath = outputDir / "memory-test.csv";
+    std::ofstream csv(csvPath, std::ios::trunc);
+    if (!csv) throw std::runtime_error("Unable to write memory CSV: " + csvPath.string());
+    csv << "scheme,invokers,terrain,seed,global,voxel_density,lod0_cells,chunks,lod0_chunks,"
+           "voxel_chunk_bytes,voxel_shared_bytes,voxel_bytes,voxel_bytes_per_chunk,"
+           "shared_bricks,shared_references,"
+           "mesh_bytes,triangles,vertices,mesh_bytes_per_triangle,build_ms\n";
+
+    std::cout << "Memory per backend (terrain " << name(opts.terrain) << ", LOD0 spacing " << opts.voxelDensity
+              << " m, range " << opts.lod0Cells << " cells/edge, " << invokers << " invokers, seed " << opts.seed
+              << (opts.global ? ", global clipmaps" : "") << ", measuring "
+              << (wantVoxel && wantMesh ? "voxel + mesh" : wantVoxel ? "voxel only" : "mesh only") << "):\n";
+    std::cout << std::left << std::setw(10) << "scheme" << std::right << std::setw(9) << "invokers"
+              << std::setw(8) << "chunks" << std::setw(6) << "lod0";
+    if (wantVoxel) std::cout << std::setw(11) << "voxel_MiB" << std::setw(12) << "chunk_MiB" << std::setw(10) << "shared";
+    if (wantMesh) std::cout << std::setw(11) << "mesh_MiB" << std::setw(11) << "triangles" << std::setw(10) << "B/tri";
+    std::cout << std::setw(10) << "build_ms" << '\n';
+
+    for (Method method : opts.methods) {
+        const MemoryRow row = measureMemory(opts, method, invokers);
+        const double voxelMib = double(row.voxelBytes()) / 1048576.0;
+        const double meshMib = double(row.meshBytes) / 1048576.0;
+        const double perChunk = row.chunks ? double(row.voxelBytes()) / 1024.0 / double(row.chunks) : 0.0;
+        const double perTriangle = row.triangles ? double(row.meshBytes) / double(row.triangles) : 0.0;
+
+        csv << name(method) << ',' << invokers << ',' << name(opts.terrain) << ',' << opts.seed << ','
+            << (opts.global ? 1 : 0) << ',' << opts.voxelDensity << ',' << opts.lod0Cells << ','
+            << row.chunks << ',' << row.lod0Chunks << ','
+            << row.chunkFieldBytes << ',' << row.sharedFieldBytes << ',' << row.voxelBytes() << ',' << perChunk << ','
+            << row.sharedBricks << ',' << row.sharedReferences << ','
+            << row.meshBytes << ',' << row.triangles << ',' << row.vertices << ',' << perTriangle << ','
+            << row.buildMs << '\n';
+
+        std::cout << std::left << std::setw(10) << name(method) << std::right << std::setw(9) << invokers
+                  << std::setw(8) << row.chunks << std::setw(6) << row.lod0Chunks << std::fixed;
+        if (wantVoxel) {
+            std::cout << std::setw(11) << std::setprecision(2) << voxelMib
+                      << std::setw(12) << double(row.chunkFieldBytes) / 1048576.0
+                      << std::setw(10) << double(row.sharedFieldBytes) / 1048576.0;
+        }
+        if (wantMesh) {
+            std::cout << std::setw(11) << std::setprecision(2) << meshMib << std::setw(11) << row.triangles
+                      << std::setw(10) << std::setprecision(1) << perTriangle;
+        }
+        std::cout << std::setw(10) << std::setprecision(1) << row.buildMs << '\n';
+        if (wantVoxel && row.sharedReferences > 0)
+            std::cout << "           shared palette: " << row.sharedBricks << " bricks from "
+                      << row.sharedReferences << " build references, "
+                      << std::setprecision(2) << double(row.sharedReferences) / double(std::max<std::size_t>(1, row.sharedBricks))
+                      << "x reuse\n";
+        std::cout.flush();
+    }
+    csv.close();
+    std::cout << "voxel = chunk field bytes + palette once.  mesh = indexed Marching Cubes output, backend independent.\n"
+              << "CSV: " << csvPath.string() << '\n' << "Memory measurement finished.\n";
 }
 
 // Brick storage must agree with the dense grid on everything a query can see:
@@ -1957,6 +2102,17 @@ int main(int argc, char** argv) {
     installCrashTrace();
     try {
         auto opts = options(argc, argv);
+        // Memory-test is dispatched first so it never drags a sweep run with it.
+        // Its own defaults: volcanic terrain, 0.5 m spacing, and every field
+        // backend unless --scheme named one.
+        if (opts.memoryTest && !opts.help) {
+            if (!opts.schemeGiven)
+                opts.methods = {Method::Grid, Method::Dag, Method::Vdb, Method::Brick, Method::Quant, Method::TileQuant};
+            if (!opts.terrainGiven) opts.terrain = TerrainPreset::Volcanic;
+            if (!opts.densityGiven) opts.voxelDensity = 0.5;
+            memoryTest(opts, opts.output, opts.memoryKind);
+            return 0;
+        }
         // Sweep-test defaults, selected only where the command line stayed silent:
         //   --terrain volcanic --voxel-density 0.5 --invokers 500
         //   --shapes-per-invoker 2 --frames 1
