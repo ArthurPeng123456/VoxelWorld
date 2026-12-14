@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
 project(VoxelWorld LANGUAGES CXX)
 
+# OPENVDB_ROOT / TBB_ROOT 这类大写 <PKG>_ROOT 变量由下面显式指定，
+# 新版 CMake 需要打开 CMP0144 才会把它们当搜索根使用。
+if(POLICY CMP0144)
+    cmake_policy(SET CMP0144 NEW)
+endif()
+
 # Bullet's ABI and every translation unit must agree on btScalar precision.
 add_compile_definitions(BT_USE_DOUBLE_PRECISION)
 
@@ -38,45 +44,82 @@ else()
     set(BULLET_INCLUDE_DIRS "${bullet_SOURCE_DIR}/src")
     set(BULLET_LIBRARIES BulletDynamics BulletCollision LinearMath)
 endif()
+# ========== oneTBB：自动定位本机 oneAPI 安装 ==========
+# 本机实际位于 C:/Program Files (x86)/Intel/oneAPI/tbb/2023.2。
+# 只有当前 TBB_ROOT 里找不到 TBBConfig.cmake 时，才去候选目录里挑一个可用的。
+set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ON)
+set(TBB_ROOT "C:/Program Files (x86)/Intel/oneAPI/tbb/2023.2" CACHE PATH "oneTBB 安装根目录")
+if(NOT EXISTS "${TBB_ROOT}/lib/cmake/tbb/TBBConfig.cmake")
+    foreach(_tbb_candidate
+            "C:/Program Files (x86)/Intel/oneAPI/tbb/2023.2"
+            "C:/Program Files (x86)/Intel/oneAPI/tbb/latest"
+            "D:/software/tbb/tbb/2023.2"
+            "$ENV{TBB_ROOT}")
+        if(_tbb_candidate AND EXISTS "${_tbb_candidate}/lib/cmake/tbb/TBBConfig.cmake")
+            set(TBB_ROOT "${_tbb_candidate}" CACHE PATH "oneTBB 安装根目录" FORCE)
+            break()
+        endif()
+    endforeach()
+endif()
+if(NOT EXISTS "${TBB_ROOT}/lib/cmake/tbb/TBBConfig.cmake")
+    message(FATAL_ERROR
+        "找不到 oneTBB 的 CMake 包：${TBB_ROOT}/lib/cmake/tbb/TBBConfig.cmake\n"
+        "请用 -DTBB_ROOT=<oneTBB 安装根目录> 指定（目录下应有 lib/cmake/tbb 与 bin/tbb12.dll）。")
+endif()
+if(NOT TBB_DIR OR NOT EXISTS "${TBB_DIR}/TBBConfig.cmake")
+    set(TBB_DIR "${TBB_ROOT}/lib/cmake/tbb" CACHE PATH "TBB CMake package directory" FORCE)
+endif()
+message(STATUS "oneTBB root: ${TBB_ROOT}")
 find_package(TBB REQUIRED)
 find_package(Threads REQUIRED)
-set(VOXEL_OPENVDB_DEBUG_LIBRARY "" CACHE FILEPATH "Matching MSVC Debug library for the bundled OpenVDB")
-if(NOT (MSVC AND VOXEL_OPENVDB_DEBUG_LIBRARY))
-    find_package(OpenVDB CONFIG QUIET)
+
+# ========== OpenVDB：按配置选择 x64-Debug / x64-Release 两套安装 ==========
+# 安装根下是两套独立安装，各自带 lib/cmake/OpenVDB：Debug 安装导出 DEBUG 配置，
+# Release 安装导出 RELWITHDEBINFO 配置，正好和 Ninja 单配置生成器的 CMAKE_BUILD_TYPE 对应。
+set(VCPKG_HOOK_OPENPACKAGE_OpenVDB OFF CACHE INTERNAL "禁止 vcpkg 接管 OpenVDB 的依赖查找")
+set(VOXEL_OPENVDB_INSTALL_ROOT "D:/UE/openvdb-14.0.0/out/install" CACHE PATH "OpenVDB installation root containing x64-Debug and x64-Release")
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(_voxel_openvdb_config "x64-Debug")
+else()
+    set(_voxel_openvdb_config "x64-Release")
 endif()
-if(NOT TARGET OpenVDB::openvdb)
-    find_path(OPENVDB_MODULE_DIR FindOpenVDB.cmake PATH_SUFFIXES share/openvdb lib/cmake/OpenVDB)
-    if(OPENVDB_MODULE_DIR)
-        list(APPEND CMAKE_MODULE_PATH "${OPENVDB_MODULE_DIR}")
-        find_package(OpenVDB MODULE REQUIRED)
-    endif()
+if(NOT CMAKE_BUILD_TYPE AND CMAKE_CONFIGURATION_TYPES)
+    message(STATUS
+        "多配置生成器：OpenVDB 统一使用 ${_voxel_openvdb_config} 安装，"
+        "需要区分 Debug/Release 请改用 Ninja 单配置生成器或 -DVOXEL_OPENVDB_INSTALL_ROOT=<只含一套安装的根>。")
 endif()
-if(NOT TARGET OpenVDB::openvdb)
-    find_path(OPENVDB_INCLUDE_DIR openvdb/openvdb.h REQUIRED)
-    find_library(OPENVDB_LIBRARY openvdb REQUIRED)
-    find_package(Imath CONFIG QUIET)
-    add_library(OpenVDB::openvdb UNKNOWN IMPORTED)
-    set_target_properties(OpenVDB::openvdb PROPERTIES
-        IMPORTED_LOCATION "${OPENVDB_LIBRARY}"
-        INTERFACE_INCLUDE_DIRECTORIES "${OPENVDB_INCLUDE_DIR}")
-    if(TARGET Imath::Imath)
-        target_link_libraries(OpenVDB::openvdb INTERFACE Imath::Imath)
+set(_voxel_openvdb_default_root "${VOXEL_OPENVDB_INSTALL_ROOT}/${_voxel_openvdb_config}")
+if(NOT EXISTS "${_voxel_openvdb_default_root}/lib/cmake/OpenVDB/OpenVDBConfig.cmake")
+    # 只装了另一套配置时回退，避免因为选错目录直接 FATAL_ERROR
+    if(_voxel_openvdb_config STREQUAL "x64-Debug")
+        set(_voxel_openvdb_alt "${VOXEL_OPENVDB_INSTALL_ROOT}/x64-Release")
     else()
-        find_library(ILMBASE_HALF_LIBRARY Half)
-        if(ILMBASE_HALF_LIBRARY)
-            target_link_libraries(OpenVDB::openvdb INTERFACE "${ILMBASE_HALF_LIBRARY}")
-        endif()
+        set(_voxel_openvdb_alt "${VOXEL_OPENVDB_INSTALL_ROOT}/x64-Debug")
     endif()
+    if(EXISTS "${_voxel_openvdb_alt}/lib/cmake/OpenVDB/OpenVDBConfig.cmake")
+        message(STATUS "OpenVDB ${_voxel_openvdb_config} 未安装，回退使用 ${_voxel_openvdb_alt}")
+        set(_voxel_openvdb_default_root "${_voxel_openvdb_alt}")
+    endif()
+endif()
+set(VOXEL_OPENVDB_ROOT "${_voxel_openvdb_default_root}" CACHE PATH "OpenVDB installation prefix")
+if(NOT EXISTS "${VOXEL_OPENVDB_ROOT}/lib/cmake/OpenVDB/OpenVDBConfig.cmake")
+    set(VOXEL_OPENVDB_ROOT "${_voxel_openvdb_default_root}" CACHE PATH "OpenVDB installation prefix" FORCE)
+endif()
+set(OPENVDB_ROOT "${VOXEL_OPENVDB_ROOT}")
+
+if(NOT EXISTS "${OPENVDB_ROOT}/lib/cmake/OpenVDB/OpenVDBConfig.cmake")
+    message(FATAL_ERROR
+        "OpenVDB CMake package not found: ${OPENVDB_ROOT}/lib/cmake/OpenVDB/OpenVDBConfig.cmake\n"
+        "Build and install OpenVDB, or set -DOPENVDB_ROOT=<install-prefix> / -DVOXEL_OPENVDB_INSTALL_ROOT=<root>.")
 endif()
 
-if(MSVC AND VOXEL_OPENVDB_DEBUG_LIBRARY)
-    # OpenVDB's Find module exposes only one library location on Windows.
-    get_target_property(openvdb_release OpenVDB::openvdb IMPORTED_LOCATION)
-    set_target_properties(OpenVDB::openvdb PROPERTIES
-        IMPORTED_CONFIGURATIONS "DEBUG;RELEASE"
-        IMPORTED_LOCATION_DEBUG "${VOXEL_OPENVDB_DEBUG_LIBRARY}"
-        IMPORTED_LOCATION_RELEASE "${openvdb_release}")
-endif()
+message(STATUS "OpenVDB root: ${OPENVDB_ROOT}")
+list(PREPEND CMAKE_PREFIX_PATH "${OPENVDB_ROOT}")
+find_package(OpenVDB CONFIG REQUIRED)
+
+# 注意：OpenVDB::openvdb 是 INTERFACE 目标（内部转发到 openvdb_shared/openvdb_static），
+# 安装包已按配置分别导出 Debug / RelWithDebInfo 的 IMPORTED_LOCATION，
+# 因此不要在这里用 set_target_properties 覆盖 IMPORTED_LOCATION（对 INTERFACE 目标是非法操作）。
 
 function(voxel_warnings target)
     if(MSVC)
@@ -251,8 +294,88 @@ endif()
 if(MSVC AND NOT VOXEL_ENABLE_ASAN)
     # Terrain workers allocate field and mesh buffers concurrently. The
     # segment heap avoids long waits in the legacy heap at high residency.
+    # 说明：把 .manifest 作为目标源文件交给 CMake，由它的 mt 步骤合并嵌入；
+    # 直接写 /MANIFEST:EMBED + /MANIFESTINPUT 会和 vs_link_exe 的 mt 调用冲突
+    # （mt.exe c10100a7: No manifest inputs were specified）。
     foreach(target voxel_world voxel_invoker_streaming VoxelWorldViewer)
-        target_link_options(${target} PRIVATE /MANIFEST:EMBED
-            "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/src/windows_heap.manifest")
+        target_sources(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/windows_heap.manifest")
     endforeach()
+endif()
+
+# ========== 复制当前配置对应的 OpenVDB dll ==========
+set(OPENVDB_BIN "${OPENVDB_ROOT}/bin")
+file(GLOB OPENVDB_DLLS "${OPENVDB_BIN}/*.dll")
+
+add_custom_command(TARGET voxel_world POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    ${OPENVDB_DLLS}
+    $<TARGET_FILE_DIR:voxel_world>
+)
+if(WIN32)
+    add_custom_command(TARGET VoxelWorldViewer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${OPENVDB_DLLS}
+        $<TARGET_FILE_DIR:VoxelWorldViewer>
+    )
+    add_custom_command(TARGET VoxelModelViewer POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${OPENVDB_DLLS}
+        $<TARGET_FILE_DIR:VoxelModelViewer>
+    )
+endif()
+
+# ========== oneTBB DLL 自动拷贝 ==========
+# TBB_ROOT 已在上面校验过（必须含 lib/cmake/tbb），默认就从它拷 dll；
+# 仅在需要改用另一份 runtime 时才传 -DTBB_OFFLINE_ROOT=<oneTBB 根目录>。
+set(TBB_OFFLINE_ROOT "" CACHE PATH "oneTBB DLL 来源根目录（留空则用 TBB_ROOT）")
+
+set(_tbb_dll_root "")
+if(TBB_OFFLINE_ROOT AND IS_DIRECTORY "${TBB_OFFLINE_ROOT}")
+    set(_tbb_dll_root "${TBB_OFFLINE_ROOT}")
+elseif(IS_DIRECTORY "${TBB_ROOT}")
+    set(_tbb_dll_root "${TBB_ROOT}")
+endif()
+
+set(TBB_DLL_DEBUG "")
+set(TBB_DLL_RELEASE "")
+if(_tbb_dll_root)
+    # oneAPI 布局是 bin/，旧离线包可能放在 redist/intel64/vc14/
+    foreach(_sub "bin" "redist/intel64/vc14" "bin/intel64/vc14")
+        if(NOT TBB_DLL_DEBUG AND EXISTS "${_tbb_dll_root}/${_sub}/tbb12_debug.dll")
+            set(TBB_DLL_DEBUG "${_tbb_dll_root}/${_sub}/tbb12_debug.dll")
+        endif()
+        if(NOT TBB_DLL_RELEASE AND EXISTS "${_tbb_dll_root}/${_sub}/tbb12.dll")
+            set(TBB_DLL_RELEASE "${_tbb_dll_root}/${_sub}/tbb12.dll")
+        endif()
+    endforeach()
+endif()
+
+if(NOT TBB_DLL_DEBUG AND NOT TBB_DLL_RELEASE)
+    message(WARNING
+        "未找到 oneTBB 的 tbb12.dll / tbb12_debug.dll（查找根目录：${_tbb_dll_root}），跳过 DLL 拷贝。"
+        "若运行时报缺少 tbb12*.dll，请用 -DTBB_ROOT=<oneTBB 安装根目录> 指定。")
+else()
+    if(NOT TBB_DLL_DEBUG)
+        set(TBB_DLL_DEBUG "${TBB_DLL_RELEASE}")
+    endif()
+    if(NOT TBB_DLL_RELEASE)
+        set(TBB_DLL_RELEASE "${TBB_DLL_DEBUG}")
+    endif()
+    message(STATUS "oneTBB DLL: ${TBB_DLL_DEBUG} / ${TBB_DLL_RELEASE}")
+    set(TBB_DLL "$<IF:$<CONFIG:Debug>,${TBB_DLL_DEBUG},${TBB_DLL_RELEASE}>")
+
+    add_custom_command(TARGET voxel_world POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TBB_DLL}" "$<TARGET_FILE_DIR:voxel_world>/"
+        COMMENT "Copy oneTBB dll..."
+    )
+    if(WIN32)
+        add_custom_command(TARGET VoxelWorldViewer POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TBB_DLL}" "$<TARGET_FILE_DIR:VoxelWorldViewer>/"
+            COMMENT "Copy oneTBB dll for viewer..."
+        )
+        add_custom_command(TARGET VoxelModelViewer POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${TBB_DLL}" "$<TARGET_FILE_DIR:VoxelModelViewer>/"
+            COMMENT "Copy oneTBB dll for model viewer..."
+        )
+    endif()
 endif()
