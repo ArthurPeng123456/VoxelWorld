@@ -91,6 +91,11 @@ public:
           DagEncoding dagEncoding = DagEncoding::Svdag, int sdfThreads = 0, bool ecologyCollision = true);
     SdfThreadStatus sdfThreadStatus() const;
     void setClipmapEnabled(bool enabled) { clipmapEnabled_ = enabled; }
+    // Memory benchmark only: build sample storage and skip Marching Cubes plus
+    // colliders, so a large invoker count measures the backend instead of
+    // tripping over geometry that every backend would pay for identically.
+    void setStorageOnly(bool enabled) { storageOnly_ = enabled; }
+    bool storageOnly() const { return storageOnly_; }
     bool clipmapEnabled() const { return publishedClipmapEnabled_; }
     void setVoxelDensity(double density) { densityShift_ = voxelDensityShift(density); }
     double voxelDensity() const { return std::ldexp(1.0, publishedDensityShift_); }
@@ -184,6 +189,7 @@ private:
     double dagMoveCostMs_{};
     StreamingState streaming_;
     bool clipmapEnabled_{true}, publishedClipmapEnabled_{true};
+    bool storageOnly_{};
     std::optional<Clipmap> clipmap_;
     std::vector<LodSource> dagSources_;
     bool dagRolling_{};

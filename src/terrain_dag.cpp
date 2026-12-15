@@ -38,6 +38,7 @@ TerrainDag::TerrainDag(const AdaptiveLayout& layout, const Chunks& live, Chunks&
     branchIds.reserve((layout.firstChild_.size() - roots_.size()) / roots_.size());
     std::vector<NodeId> packed(layout.firstChild_.size());
     const auto internField = [&](const std::shared_ptr<const Storage>& field) {
+        ++fieldReferences_;
         const auto [it, inserted] = fieldIds.try_emplace(field.get(), NodeId(fields_.size()));
         if (inserted) {
             if (fields_.size() > (cube_ ? dag::cubeIndexBits : dag::indexBits))
@@ -93,6 +94,7 @@ TerrainDag::TerrainDag(const AdaptiveLayout& layout, const Chunks& live, Chunks&
     for (std::size_t index = packed.size(); index-- > 0;) {
         const auto first = layout.firstChild_[index];
         if (!first) continue;
+        ++branchReferences_;
         Children children{};
         std::copy_n(packed.begin() + first, children.size(), children.begin());
         if (cube_) {

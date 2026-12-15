@@ -682,11 +682,22 @@ class TerrainDag;
 // A nonzero epoch may only be shared with the same immutable planet, layout
 // and density. Zero gives an isolated cache generation for standalone builds.
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
-                                  Method method, bool morton, BuildStats& stats, const Chunk* previous = nullptr,
-                                  std::uint64_t samplingEpoch = 0, const AdaptiveLayout* adaptive = nullptr,
-                                  const TerrainDag* previousDag = nullptr, DagEncoding encoding = DagEncoding::Svdag,
-                                  const std::shared_ptr<QuantPalette>& palette = {},
-                                  const std::shared_ptr<TilePalette>& tiles = {});
+                                  Method method, bool morton, BuildStats& stats, const Chunk* previous,
+                                  std::uint64_t samplingEpoch, const AdaptiveLayout* adaptive,
+                                  const TerrainDag* previousDag, DagEncoding encoding,
+                                  const std::shared_ptr<QuantPalette>& palette,
+                                  const std::shared_ptr<TilePalette>& tiles, bool buildMesh);
+// Sample storage without Marching Cubes: memory benchmarks use this overload so a
+// large invoker count measures the backend instead of geometry every backend pays.
+inline std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
+                                         Method method, bool morton, BuildStats& stats, const Chunk* previous = nullptr,
+                                         std::uint64_t samplingEpoch = 0, const AdaptiveLayout* adaptive = nullptr,
+                                         const TerrainDag* previousDag = nullptr, DagEncoding encoding = DagEncoding::Svdag,
+                                         const std::shared_ptr<QuantPalette>& palette = {},
+                                         const std::shared_ptr<TilePalette>& tiles = {}) {
+    return buildChunk(planet, layout, key, method, morton, stats, previous, samplingEpoch, adaptive, previousDag,
+                      encoding, palette, tiles, true);
+}
 void meshChunk(Chunk& chunk, bool indexField = true, const Chunk* previous = nullptr);
 void indexCollisionCells(Chunk& chunk);
 

@@ -609,6 +609,56 @@ CPU 继续保留所有已加载区域的字段、网格和碰撞。GPU 准备阶
 
 可用 `voxel_world --scheme grid --global --terrain mars --invokers 2 --lod0-range 256 --frames 1 --warmup 0 --bodies 0 --queries 1 --out results-backend-grid` 重放；将 `--scheme` 改为 `dag`、`vdb` 或新增的 `brick`／`quant`／`tilequant` 并使用独立输出目录，读取 `streaming.csv` 中的 `peak_field_bytes`、`peak_mesh_bytes` 与 `peak_resident_bytes`。`--scheme all` 会依次跑完七个后端并打印逐项对照。
 
+#### 后端内存基准（--memory-test）
+
+`--memory-test` 只做一件事：在一个全新的星球上按指定 Invoker 数构一次地形，报出存储占了多少、内容去重省了多少。它和 `--resident-casts` 的区别是不跑帧、不查询、不建刚体。
+
+- `--memory-kind voxel` 只构采样存储：跳过 Marching Cubes 和碰撞代理，因此大 Invoker 数量能塞进内存，量到的也正是各后端的差异所在。`mesh` 只统计网格，`both`（默认）两者都算。
+- `--memory-kind mesh` 只统计 Marching Cubes 输出（顶点索引 + 三角形），与后端无关，用来核对每三角形字节数。
+- `--memory-invokers N` 指定 Invoker 数，位置与查看器出生点一致（`initialInvokerDirection`），不是随机撒点。
+- 去重率 = `1 - 唯一 payload / 引用次数`。HashDAG 统计唯一字段与分支（`fieldCount` / `branchCount` 对 `fieldReferences` / `branchReferences`，索引按内容哈希合并），TileQuant／Quant 统计调色板里唯一瓦片砖对构建引用次数。
+
+```powershell
+# 唯一能在 32 GB 机器上真跑完的 1000 个 Invoker：TileQuant、0.25 m
+voxel_world --memory-test --scheme tilequant --memory-kind voxel --memory-invokers 1000 `
+  --voxel-density 0.25 --lod0-range 32 --terrain mars --out out\cast-bench\memtest-0.25-tq-n1000
+
+# 0.0625 m 的 TileQuant 1000 个要约 36 GiB，实测到 256 个再线性外推
+voxel_world --memory-test --scheme tilequant --memory-kind voxel --memory-invokers 256 `
+  --voxel-density 0.0625 --lod0-range 128 --terrain mars --out out\cast-bench\memtest-0.0625-tq-n256
+
+# HashDAG 1000 个在 0.0625 m 要约 66 GiB、在 0.25 m 要约 37 GiB，同样阶梯测再外推
+voxel_world --memory-test --scheme dag --memory-kind voxel --memory-invokers 320 `
+  --voxel-density 0.0625 --lod0-range 128 --terrain mars --out out\cast-bench\memtest-0.0625-dag-n320
+voxel_world --memory-test --scheme dag --memory-kind voxel --memory-invokers 448 `
+  --voxel-density 0.25 --lod0-range 32 --terrain mars --out out\cast-bench\memtest-0.25-dag-n448
+
+# 只看体素 + 网格的完整口径（Invoker 数要小，否则网格会先顶满）
+voxel_world --memory-test --scheme dag,tilequant --memory-kind both --memory-invokers 32 `
+  --voxel-density 0.25 --lod0-range 32 --terrain mars --out out\cast-bench\memtest-both-n32
+```
+
+`memory-test.csv` 每行一个后端：`chunks`／`lod0_chunks`、`voxel_chunk_bytes`（各块字段合计，HashDAG 已按唯一 payload 计）、`voxel_shared_bytes`（世界级调色板，只计一次）、`dag_index_bytes`、`row_bytes`（窄带行掩码 `chunk.rows` 容量，只在建网格时才会展开成 cells²，`--memory-kind voxel` 下几乎为 0）、`voxel_bytes`、`voxel_bytes_per_chunk`、`unique_payloads`／`payload_references`／`payload_dedup_pct`、`dag_branches`／`dag_branch_references`／`dag_branch_dedup_pct`、`mesh_bytes`／`triangles`／`vertices`／`mesh_bytes_per_triangle`、`build_ms`，以及进程 `working_set`／`peak_working_set`／`private`。批量脚本 `out\run-memtest.ps1` 会把几组阶梯串起来顺序跑，每组的退出码与耗时追加到 `out\cast-bench\memtest-progress.txt`。
+
+Mars、种子 42、`--lod0-range` 按间距取 128（0.0625 m）或 32（0.25 m）使 LOD0 边长都是 8 m，`--memory-kind voxel`，每行独立进程。去重率指内容去重：HashDAG 为唯一字段／分支对引用次数，TileQuant 为调色板唯一砖对构建引用次数。
+
+| 后端 | 间距 | Invoker | 采样存储 MiB | 块内 MiB | 共享 MiB | MiB/Invoker | 去重率 | 构建 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| HashDAG | 0.0625 m | 320 | 21535.4 | 21501.8 | 33.5 | 67.3 | 22.3%（分支 11.2%） | 21.9 min |
+| HashDAG | 0.25 m | 448 | 16885.5 | 16865.3 | 20.2 | 37.7 | 32.0%（分支 17.3%） | 15.9 min |
+| TileQuant | 0.0625 m | 256 | 9322.4 | 2276.5 | 7045.9 | 36.4 | 60.9% | 57.9 min |
+| TileQuant | 0.25 m | **1000** | 16233.7 | 3355.2 | 12878.5 | 16.2 | 61.1% | 79.5 min |
+
+| 1000 个 Invoker 的推算 | 采样存储 | 进程峰值 | 结论 |
+| --- | ---: | ---: | --- |
+| HashDAG，0.0625 m | ≈ 66 GiB（320 个实测 21.0 GiB 线性外推） | — | 32 GB 机器装不下 |
+| HashDAG，0.25 m | ≈ 37 GiB（448 个实测 16.5 GiB 外推） | — | 装不下 |
+| TileQuant，0.0625 m | ≈ 36 GiB（256 个实测 9.1 GiB 外推） | — | 装不下 |
+| TileQuant，0.25 m | 15.9 GiB（**实测**） | 21.0 GiB | 唯一跑得完的组合 |
+
+三点值得记住。第一，两个后端的每 Invoker 成本在 32→1000 之间基本不变（HashDAG 0.0625 m 是 69.1→67.3 MiB，TileQuant 0.25 m 是 17.7→16.2 MiB），说明这些窗口几乎不重叠，线性外推可信；实测峰值比稳态高 3 GiB 左右，是构建期新旧块并存。第二，去重率不随 Invoker 数上升：HashDAG 反而从 23.6% 掉到 22.3%（0.0625 m），TileQuant 稳定在 61%，即这套地形在 8 m LOD0 窗口下本来就没什么可复用的内容，省内存靠的是编码密度而不是重叠。第三，0.125 m 按 0.25 与 0.0625 之间插值约 24～26 MiB/Invoker，1000 个约 24 GiB、峰值接近 30 GiB，已贴着这台机器的上限，所以没有实跑，需要时报数按外推写。
+
+原始数据在 `out\cast-bench\memtest-0.0625-dag-n320\`、`memtest-0.25-dag-n448\`、`memtest-0.0625-tq-n256\`、`memtest-0.25-tq-n1000\`，各自的 `memory-test.csv` 与 `run.log` 保留完整列，退出码与耗时见 `out\cast-bench\memtest-progress.txt`。
 ### LOD 滚动实测
 
 以下是旧版 50 米基准的历史测量，不能用作当前米制网格的性能结果。Windows Release 下使用 VoxelField、`0.125×`（旧版 6.25 米）、512 米 LOD0 半径与逐级翻倍的范围。两名 Invoker 和跟随摄像机按同一路径连续移动 22 秒。LOD 更新耗时从提交后台请求计至体素与碰撞块发布，峰值只统计实际重建了分块的批次。

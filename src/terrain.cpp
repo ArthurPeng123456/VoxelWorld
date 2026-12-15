@@ -931,7 +931,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
                                   Method method, bool morton, BuildStats& stats, const Chunk* previous,
                                   std::uint64_t samplingEpoch, const AdaptiveLayout* adaptive, const TerrainDag* previousDag,
                                   DagEncoding encoding, const std::shared_ptr<QuantPalette>& palette,
-                                  const std::shared_ptr<TilePalette>& tiles) {
+                                  const std::shared_ptr<TilePalette>& tiles, bool buildMesh) {
     const int lod = layout.at(key);
     const int cells = chunkCells(key, lod);
     const int count = cells + 1;
@@ -1086,7 +1086,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     if (method == Method::Dag) {
         // Marching Cubes scans the whole brick. The exact samples already in
         // this batch's scratch buffer avoid an octree lookup for every corner.
-        meshChunkFrom(*chunk, true, previousMesh, [&](int x, int y, int z) {
+        if (buildMesh) meshChunkFrom(*chunk, true, previousMesh, [&](int x, int y, int z) {
             const auto first = sampleIndex(count, x, y, z);
             const auto nextZ = first + std::size_t(count) * count;
             return Cell{box.lo + Vec{double(x), double(y), double(z)} * chunk->spacing, chunk->spacing,
@@ -1106,9 +1106,9 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
             chunk->rows.resize(1);
             chunk->rows.shrink_to_fit();
         }
-    } else meshChunk(*chunk, method != Method::Mesh, previousMesh);
+    } else if (buildMesh) meshChunk(*chunk, method != Method::Mesh, previousMesh);
     if (reuseInterior) for (const auto& span : previous->interiorMesh) stats.reusedTriangles += span.count;
-    if (hasCoarserEdge) stitchFaces(*chunk, boundary, layout);
+    if (hasCoarserEdge && buildMesh) stitchFaces(*chunk, boundary, layout);
     // Published meshes are immutable. Do not retain vector growth capacity
     // across resident and staged generations of the terrain.
     chunk->mesh.shrink_to_fit();

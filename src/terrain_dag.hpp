@@ -16,6 +16,11 @@ public:
     std::size_t indexBytes() const;
     std::size_t branchCount() const { return branches_.size(); }
     std::size_t relativeTileCount() const { return relativeTiles_; }
+    // Content sharing: unique payloads/branches against the references that were
+    // interned for them. Equal values mean dedup merged nothing for this scene.
+    std::size_t fieldCount() const { return fields_.size(); }
+    std::size_t fieldReferences() const { return fieldReferences_; }
+    std::size_t branchReferences() const { return branchReferences_; }
 
     template<class Visit>
     void trace(Vec from, Vec to, Vec pad, Visit visit, const double* cutoff = nullptr) const {
@@ -56,6 +61,8 @@ private:
     std::vector<std::shared_ptr<const Storage>> fields_;
     std::size_t fieldBytes_{};
     std::size_t relativeTiles_{};
+    std::size_t fieldReferences_{};
+    std::size_t branchReferences_{};
     bool cube_{};
 };
 

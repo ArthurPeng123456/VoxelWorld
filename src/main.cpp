@@ -18,6 +18,20 @@
 #include <string>
 #include <thread>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
+// windows.h still ships the legacy min/max and near/far macros; the benchmark
+// code uses those as ordinary identifiers.
+#undef near
+#undef far
+#undef small
+#undef IN
+#undef OUT
+#endif
+
 namespace voxel {
 namespace {
 
@@ -44,6 +58,10 @@ struct Options {
     std::optional<bool> clipmap;
     std::optional<double> castSpan;
     bool compareTerrain{}, compareMesh{}, residentCasts{}, residentDagCasts{};
+    // --memory-test: one backend at one invoker count, voxel storage and/or mesh.
+    bool memoryTest{};
+    int memoryInvokers{};  // 0 = fall back to --invokers
+    int memoryKind{2};     // 0 voxel, 1 mesh, 2 both
     fs::path output{"results"};
     fs::path modelScene;
     std::optional<Vec> navFrom, navTo;
@@ -67,6 +85,12 @@ void help() {
               << "  [--voxel-density 0.0625|0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global LOD0 cells per edge; power of two >=32; default 128)\n"
               << "  [--terrain classic|mars|volcanic|ecology]\n"
+              << "  [--memory-test] (build one clipmap for one backend at one invoker count and report\n"
+              << "                   sample storage and mesh memory; writes memory-test.csv; pick the\n"
+              << "                   backend with --scheme and the count with --memory-invokers)\n"
+              << "  [--memory-kind voxel|mesh|both] (with --memory-test: what to measure; default both;\n"
+              << "                   voxel skips Marching Cubes and colliders so large counts fit)\n"
+              << "  [--memory-invokers N] (with --memory-test: invoker count for the measured backend)\n"
               << "  [--model-scene FILE] [--nav-from X Y Z --nav-to X Y Z --nav-spacing M]\n"
               << "Defaults: 90 frames, 6 warmup, 2 moving invokers plus a camera, 12 queries per type per frame,\n"
               << "48 bodies and a terrain update every 6 frames. Units are meters.\n";
@@ -163,6 +187,19 @@ Options options(int argc, char** argv) {
         else if (arg == "--self-test") opts.selfTest = true;
         else if (arg == "--self-test-global") opts.selfTestGlobal = true;
         else if (arg == "--capsule-stress") opts.capsuleStress = true;
+        else if (arg == "--memory-test") opts.memoryTest = true;
+        else if (arg == "--memory-kind") {
+            const auto value = next();
+            if (value == "voxel" || value == "field") opts.memoryKind = 0;
+            else if (value == "mesh" || value == "triangle" || value == "triangles") opts.memoryKind = 1;
+            else if (value == "both" || value == "all") opts.memoryKind = 2;
+            else throw std::invalid_argument("--memory-kind requires voxel, mesh or both");
+            opts.memoryTest = true;
+        }
+        else if (arg == "--memory-invokers") {
+            opts.memoryInvokers = parseInvokerCount(next());
+            opts.memoryTest = true;
+        }
         else if (arg == "--help" || arg == "-h") opts.help = true;
         else throw std::invalid_argument("Unknown argument: " + arg);
     }
@@ -1665,6 +1702,193 @@ void selfTest() {
     std::cout << "All self-tests passed.\n";
 }
 
+// Memory benchmark entry (--memory-test).
+//
+// One backend, one invoker count: build the clipmap once from a fresh planet and
+// report what the terrain occupies. Two independent quantities, selected with
+// --memory-kind:
+//   voxel  the sample storage only: unique chunk field payloads plus the
+//          world-wide Quant/TileQuant palette exactly once. No colliders, no
+//          meshes, no chunk table. This is the number that compares backends.
+//   mesh   the Marching Cubes output only: sum of every chunk's meshMemoryBytes()
+//          (indexed vertices + indices), with triangle and vertex counts so the
+//          bytes per triangle can be checked. Backend independent by
+//          construction, so a mesh run only needs one backend.
+// Content sharing is reported next to the size: for HashDAG the unique payloads
+// and branches against the references interned for them, for Quant/TileQuant the
+// palette bricks against the build references. That is the dedup rate.
+struct ProcessMemory { std::size_t workingSet{}, peakWorkingSet{}, privateBytes{}; };
+
+ProcessMemory processMemory() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(),
+                                reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+        return {std::size_t(counters.WorkingSetSize), std::size_t(counters.PeakWorkingSetSize),
+                std::size_t(counters.PrivateUsage)};
+#endif
+    return {};
+}
+
+struct MemoryRow {
+    Method method{};
+    int invokers{};
+    std::size_t chunks{}, lod0Chunks{};
+    std::size_t chunkFieldBytes{}, sharedFieldBytes{}, dagIndexBytes{};
+    std::size_t rowBytes{};
+    std::size_t meshBytes{}, triangles{}, vertices{};
+    std::size_t sharedBricks{}, sharedReferences{};
+    std::size_t dagFields{}, dagFieldReferences{}, dagBranches{}, dagBranchReferences{};
+    std::size_t metadataBytes{};
+    double buildMs{};
+    ProcessMemory process;
+
+    std::size_t voxelBytes() const { return chunkFieldBytes + sharedFieldBytes + dagIndexBytes; }
+    // Unique payloads against the references that asked for them.
+    std::size_t uniquePayloads() const { return method == Method::Dag ? dagFields : sharedBricks; }
+    std::size_t payloadReferences() const { return method == Method::Dag ? dagFieldReferences : sharedReferences; }
+};
+
+MemoryRow measureMemory(const Options& opts, Method method, int invokers, bool storageOnly) {
+    Planet planet(opts.seed, opts.terrain);
+    World world(planet, method, opts.morton, opts.voxelDensity, {}, opts.dagEncoding, opts.sdfThreads);
+    world.setClipmapEnabled(method != Method::Dag);
+    world.setLod0Cells(opts.lod0Cells);
+    world.setStorageOnly(storageOnly);
+    // Viewer spawn points, the same distribution --resident-casts uses.
+    auto sources = invokerPositions(planet, invokers, 0);
+    for (std::size_t i = 0; i < sources.size(); ++i)
+        sources[i] = planet.surface(initialInvokerDirection(i, opts.seed));
+    const Vec camera = replayCamera(sources.front(), 0);
+
+    MemoryRow row;
+    row.method = method;
+    row.invokers = invokers;
+    const auto timer = Clock::now();
+    world.update(sources, true, camera);
+    row.buildMs = milliseconds(timer);
+
+    if (const TerrainDag* dag = world.terrainDag()) {
+        // DAG payloads and branches are content shared: count them once, not
+        // once per chunk that aliases them.
+        row.chunkFieldBytes = dag->fieldBytes();
+        row.dagIndexBytes = dag->indexBytes();
+        row.dagFields = dag->fieldCount();
+        row.dagFieldReferences = dag->fieldReferences();
+        row.dagBranches = dag->branchCount();
+        row.dagBranchReferences = dag->branchReferences();
+        row.chunks = world.chunks.size();
+        for (const auto& entry : world.chunks) if (entry.second->lod == 0) ++row.lod0Chunks;
+    } else {
+        for (const auto& entry : world.chunks) {
+            const Chunk& chunk = *entry.second;
+            if (chunk.field) row.chunkFieldBytes += chunk.field->bytes();
+            if (chunk.lod == 0) ++row.lod0Chunks;
+        }
+        row.chunks = world.chunks.size();
+    }
+    for (const auto& entry : world.chunks) {
+        const Chunk& chunk = *entry.second;
+        // Narrow-band row mask: counted per chunk, never shared, so it lands in
+        // neither the field bytes nor the palette. Resident snapshots include it.
+        row.rowBytes += chunk.rows.capacity() * sizeof(CellRow);
+        row.meshBytes += chunk.meshMemoryBytes();
+        row.triangles += chunk.triangleCount();
+        row.vertices += chunk.indexedMesh ? chunk.indexedMesh->vertexCount() : chunk.triangleCount() * 3;
+    }
+    row.sharedFieldBytes = world.sharedFieldBytes();
+    row.sharedBricks = world.sharedFieldBricks();
+    row.sharedReferences = world.sharedFieldReferences();
+    row.metadataBytes = world.terrainMemory().metadata;
+    row.process = processMemory();
+    return row;
+}
+
+void memoryTest(const Options& opts, const fs::path& outputDir, int kind) {
+    const int invokers = opts.memoryInvokers > 0 ? opts.memoryInvokers : opts.invokers;
+    const bool wantVoxel = kind != 1, wantMesh = kind != 0;
+    const bool storageOnly = !wantMesh;
+
+    fs::create_directories(outputDir);
+    const fs::path csvPath = outputDir / "memory-test.csv";
+    std::ofstream csv(csvPath, std::ios::trunc);
+    if (!csv) throw std::runtime_error("Unable to write memory CSV: " + csvPath.string());
+    csv << "scheme,invokers,terrain,seed,global,voxel_density,lod0_cells,chunks,lod0_chunks,"
+           "voxel_chunk_bytes,voxel_shared_bytes,dag_index_bytes,row_bytes,voxel_bytes,voxel_bytes_per_chunk,"
+           "unique_payloads,payload_references,payload_dedup_pct,"
+           "dag_branches,dag_branch_references,dag_branch_dedup_pct,"
+           "mesh_bytes,triangles,vertices,mesh_bytes_per_triangle,build_ms,"
+           "process_working_set_bytes,process_peak_working_set_bytes,process_private_bytes\n";
+
+    std::cout << "Memory per backend (terrain " << name(opts.terrain) << ", LOD0 spacing " << opts.voxelDensity
+              << " m, range " << opts.lod0Cells << " cells/edge, " << invokers << " invokers, seed " << opts.seed
+              << ", measuring " << (wantVoxel && wantMesh ? "voxel + mesh" : wantVoxel ? "voxel only" : "mesh only")
+              << "):\n" << std::flush;
+    std::cout << std::left << std::setw(10) << "scheme" << std::right << std::setw(9) << "invokers"
+              << std::setw(9) << "chunks" << std::setw(7) << "lod0";
+    if (wantVoxel) std::cout << std::setw(11) << "voxel_MiB" << std::setw(12) << "chunk_MiB" << std::setw(10) << "shared_MiB"
+                             << std::setw(9) << "rows_MiB" << std::setw(9) << "dedup%";
+    if (wantMesh) std::cout << std::setw(11) << "mesh_MiB" << std::setw(11) << "triangles" << std::setw(10) << "B/tri";
+    std::cout << std::setw(11) << "build_ms" << '\n' << std::flush;
+
+    for (Method method : opts.methods) {
+        const MemoryRow row = measureMemory(opts, method, invokers, storageOnly);
+        const double voxelMib = double(row.voxelBytes()) / 1048576.0;
+        const double meshMib = double(row.meshBytes) / 1048576.0;
+        const double perChunk = row.chunks ? double(row.voxelBytes()) / 1024.0 / double(row.chunks) : 0.0;
+        const double perTriangle = row.triangles ? double(row.meshBytes) / double(row.triangles) : 0.0;
+        const std::size_t unique = row.uniquePayloads(), references = row.payloadReferences();
+        const double payloadDedup = references ? 100.0 * (1.0 - double(unique) / double(references)) : 0.0;
+        const double branchDedup = row.dagBranchReferences
+            ? 100.0 * (1.0 - double(row.dagBranches) / double(row.dagBranchReferences)) : 0.0;
+
+        csv << name(method) << ',' << invokers << ',' << name(opts.terrain) << ',' << opts.seed << ",1,"
+            << opts.voxelDensity << ',' << opts.lod0Cells << ','
+            << row.chunks << ',' << row.lod0Chunks << ','
+            << row.chunkFieldBytes << ',' << row.sharedFieldBytes << ',' << row.dagIndexBytes << ','
+            << row.rowBytes << ',' << row.voxelBytes() << ',' << perChunk << ','
+            << unique << ',' << references << ',' << payloadDedup << ','
+            << row.dagBranches << ',' << row.dagBranchReferences << ',' << branchDedup << ','
+            << row.meshBytes << ',' << row.triangles << ',' << row.vertices << ',' << perTriangle << ','
+            << row.buildMs << ',' << row.process.workingSet << ',' << row.process.peakWorkingSet << ','
+            << row.process.privateBytes << '\n';
+        csv.flush();
+
+        std::cout << std::left << std::setw(10) << name(method) << std::right << std::setw(9) << invokers
+                  << std::setw(9) << row.chunks << std::setw(7) << row.lod0Chunks << std::fixed;
+        if (wantVoxel) {
+            std::cout << std::setw(11) << std::setprecision(1) << voxelMib
+                      << std::setw(12) << double(row.chunkFieldBytes) / 1048576.0
+                      << std::setw(10) << double(row.sharedFieldBytes + row.dagIndexBytes) / 1048576.0
+                      << std::setw(9) << double(row.rowBytes) / 1048576.0
+                      << std::setw(9) << std::setprecision(2) << payloadDedup;
+        }
+        if (wantMesh) {
+            std::cout << std::setw(11) << std::setprecision(1) << meshMib << std::setw(11) << row.triangles
+                      << std::setw(10) << std::setprecision(1) << perTriangle;
+        }
+        std::cout << std::setw(11) << std::setprecision(0) << row.buildMs << '\n';
+        if (wantVoxel && references > 0)
+            std::cout << "           payloads: " << unique << " unique from " << references << " references ("
+                      << std::setprecision(2) << double(references) / double(std::max<std::size_t>(1, unique))
+                      << "x reuse, " << std::setprecision(1) << payloadDedup << "% dedup)\n";
+        if (wantVoxel && row.dagBranchReferences > 0)
+            std::cout << "           branches: " << row.dagBranches << " unique from " << row.dagBranchReferences
+                      << " interned (" << std::setprecision(2)
+                      << double(row.dagBranchReferences) / double(std::max<std::size_t>(1, row.dagBranches))
+                      << "x reuse, " << std::setprecision(1) << branchDedup << "% dedup)\n";
+        std::cout << "           process working set " << std::setprecision(1)
+                  << double(row.process.workingSet) / 1048576.0 << " MiB (peak "
+                  << double(row.process.peakWorkingSet) / 1048576.0 << " MiB, private "
+                  << double(row.process.privateBytes) / 1048576.0 << " MiB); terrain accounts for "
+                  << std::setprecision(1) << double(row.voxelBytes() + row.meshBytes) / 1048576.0 << " MiB ("
+                  << perChunk << " KiB/chunk)\n" << std::flush;
+    }
+    csv.close();
+    std::cout << "voxel = unique chunk field bytes + world palette + HashDAG index.  mesh = indexed Marching Cubes,"
+                 " backend independent.\n" << "CSV: " << csvPath.string() << '\n' << "Memory measurement finished.\n";
+}
+
 }  // namespace
 }  // namespace voxel
 
@@ -1680,6 +1904,10 @@ int main(int argc, char** argv) {
         }
         fs::create_directories(opts.output);
         if (opts.navFrom) return runNavigation(opts);
+        if (opts.memoryTest) {
+            memoryTest(opts, opts.output, opts.memoryKind);
+            return 0;
+        }
         auto settings = createFile(opts.output / "settings.txt");
         settings << "voxel_density=" << opts.voxelDensity << '\n'
                  << "finest_spacing_m=" << chunkSize / fineCells * opts.voxelDensity << '\n'

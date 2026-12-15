@@ -683,7 +683,9 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
                 const auto previous = chunks.find(key);
                 built[i].chunk = buildChunk(planet_, layout, key, batch.method, morton_, built[i].stats,
                                             previous == chunks.end() || previousMethod != batch.method ? nullptr : previous->second.get(),
-                                            samplingEpoch, adaptive, previousDag, dagEncoding_, quantPalette_, tilePalette_);
+                                            samplingEpoch, adaptive, previousDag, dagEncoding_, quantPalette_, tilePalette_,
+                                            !storageOnly_);
+                if (storageOnly_) continue;
                 built[i].chunk->indexMesh(adaptive != nullptr);
                 built[i].collider = Physics::prepareTerrain(*built[i].chunk, batch.method);
             }
