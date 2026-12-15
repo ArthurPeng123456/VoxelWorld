@@ -13,6 +13,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -25,6 +26,7 @@ namespace fs = std::filesystem;
 struct Options {
     std::vector<Method> methods{Method::Mesh, Method::Grid, Method::Dag, Method::Vdb,
                                 Method::Brick, Method::Quant, Method::TileQuant};
+    bool schemeGiven{};
     std::uint64_t seed{42};
     int frames{90};
     int warmup{6};
@@ -49,12 +51,13 @@ struct Options {
 };
 
 void help() {
-    std::cout << "voxel_world [--scheme all|mesh|grid|dag|vdb|brick|quant|tilequant] [--seed N] [--frames N]\n"
+    std::cout << "voxel_world [--scheme all|mesh|grid|dag|vdb|brick|quant|tilequant[,more...]] [--seed N] [--frames N]\n"
               << "  [--invokers N] [--queries N] [--bodies N] [--warmup N] [--stream-every N]\n"
               << "  [--morton] [--global] [--obj] [--out DIRECTORY] [--capsule-stress]\n"
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
               << "  [--clipmap on|off] [--compare-terrain] (Grid + Clipmap vs adaptive HashDAG)\n"
               << "  [--compare-casts] (Mesh BVH and Grid + Clipmap vs adaptive HashDAG on the same inputs)\n"
+              << "                     combine with --scheme dag,brick,quant,tilequant to compare other sets\n"
               << "  [--resident-casts] (freeze viewer spawn points and measure casts after full LOD publication)\n"
               << "  [--dag-encoding svdag|ssvdag|scomdag] (HashDAG encoding, SCom uses bounded SDF quantization)\n"
               << "  [--sdf-threads N] (parallel terrain build limit, 0 = auto)\n"
@@ -95,17 +98,27 @@ Options options(int argc, char** argv) {
             return int(value);
         };
         if (arg == "--scheme") {
+            // A comma list lets comparison modes run an arbitrary set, e.g.
+            // --scheme dag,brick,quant,tilequant --compare-casts.
             const auto method = next();
-            if (method == "all") opts.methods = {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb,
-                                                 Method::Brick, Method::Quant, Method::TileQuant};
-            else if (method == "mesh" || method == "1") opts.methods = {Method::Mesh};
-            else if (method == "grid" || method == "2") opts.methods = {Method::Grid};
-            else if (method == "dag" || method == "3") opts.methods = {Method::Dag};
-            else if (method == "vdb" || method == "4") opts.methods = {Method::Vdb};
-            else if (method == "brick" || method == "5") opts.methods = {Method::Brick};
-            else if (method == "quant" || method == "6") opts.methods = {Method::Quant};
-            else if (method == "tilequant" || method == "7") opts.methods = {Method::TileQuant};
-            else throw std::invalid_argument("Invalid scheme: " + method);
+            opts.schemeGiven = true;
+            opts.methods.clear();
+            std::string token;
+            std::istringstream list(method);
+            while (std::getline(list, token, ',')) {
+                if (token == "all") {
+                    for (const auto item : {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb,
+                                            Method::Brick, Method::Quant, Method::TileQuant}) opts.methods.push_back(item);
+                } else if (token == "mesh" || token == "1") opts.methods.push_back(Method::Mesh);
+                else if (token == "grid" || token == "2") opts.methods.push_back(Method::Grid);
+                else if (token == "dag" || token == "3") opts.methods.push_back(Method::Dag);
+                else if (token == "vdb" || token == "4") opts.methods.push_back(Method::Vdb);
+                else if (token == "brick" || token == "5") opts.methods.push_back(Method::Brick);
+                else if (token == "quant" || token == "6") opts.methods.push_back(Method::Quant);
+                else if (token == "tilequant" || token == "7") opts.methods.push_back(Method::TileQuant);
+                else throw std::invalid_argument("Invalid scheme: " + token);
+            }
+            if (opts.methods.empty()) throw std::invalid_argument("Empty scheme list: " + method);
         } else if (arg == "--seed") opts.seed = number();
         else if (arg == "--terrain") opts.terrain = parseTerrainPreset(next());
         else if (arg == "--frames") opts.frames = bounded(1, 100000);
@@ -164,8 +177,10 @@ Options options(int argc, char** argv) {
     }
     if (opts.compareTerrain) {
         if (opts.clipmap.has_value()) throw std::invalid_argument("Comparison modes select their own clipmap settings");
-        opts.methods = {Method::Grid, Method::Dag};
-        if (opts.compareMesh) opts.methods.insert(opts.methods.begin(), Method::Mesh);
+        if (!opts.schemeGiven) {
+            opts.methods = {Method::Grid, Method::Dag};
+            if (opts.compareMesh) opts.methods.insert(opts.methods.begin(), Method::Mesh);
+        }
         opts.global = true;
     } else if (!opts.clipmap.value_or(true)) {
         opts.methods = {Method::Dag};
