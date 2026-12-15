@@ -39,7 +39,7 @@ namespace fs = std::filesystem;
 
 struct Options {
     std::vector<Method> methods{Method::Mesh, Method::Grid, Method::Dag, Method::Vdb,
-                                Method::Brick, Method::Quant, Method::TileQuant};
+                                Method::Brick, Method::Quant, Method::TileQuant, Method::TileAdaptive};
     bool schemeGiven{};
     std::uint64_t seed{42};
     int frames{90};
@@ -69,7 +69,7 @@ struct Options {
 };
 
 void help() {
-    std::cout << "voxel_world [--scheme all|mesh|grid|dag|vdb|brick|quant|tilequant[,more...]] [--seed N] [--frames N]\n"
+    std::cout << "voxel_world [--scheme all|mesh|grid|dag|vdb|brick|quant|tilequant|tileadaptive[,more...]] [--seed N] [--frames N]\n"
               << "  [--invokers N] [--queries N] [--bodies N] [--warmup N] [--stream-every N]\n"
               << "  [--morton] [--global] [--obj] [--out DIRECTORY] [--capsule-stress]\n"
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
@@ -91,6 +91,8 @@ void help() {
               << "  [--memory-kind voxel|mesh|both] (with --memory-test: what to measure; default both;\n"
               << "                   voxel skips Marching Cubes and colliders so large counts fit)\n"
               << "  [--memory-invokers N] (with --memory-test: invoker count for the measured backend)\n"
+              << "  [--tileadaptive-tolerance R] (coarse-leaf deviation as a fraction of the cell\n"
+              << "                   spacing for --scheme tileadaptive; default 0.02, 0 stores every sample)\n"
               << "  [--model-scene FILE] [--nav-from X Y Z --nav-to X Y Z --nav-spacing M]\n"
               << "Defaults: 90 frames, 6 warmup, 2 moving invokers plus a camera, 12 queries per type per frame,\n"
               << "48 bodies and a terrain update every 6 frames. Units are meters.\n";
@@ -132,7 +134,8 @@ Options options(int argc, char** argv) {
             while (std::getline(list, token, ',')) {
                 if (token == "all") {
                     for (const auto item : {Method::Mesh, Method::Grid, Method::Dag, Method::Vdb,
-                                            Method::Brick, Method::Quant, Method::TileQuant}) opts.methods.push_back(item);
+                                            Method::Brick, Method::Quant, Method::TileQuant,
+                                            Method::TileAdaptive}) opts.methods.push_back(item);
                 } else if (token == "mesh" || token == "1") opts.methods.push_back(Method::Mesh);
                 else if (token == "grid" || token == "2") opts.methods.push_back(Method::Grid);
                 else if (token == "dag" || token == "3") opts.methods.push_back(Method::Dag);
@@ -140,6 +143,7 @@ Options options(int argc, char** argv) {
                 else if (token == "brick" || token == "5") opts.methods.push_back(Method::Brick);
                 else if (token == "quant" || token == "6") opts.methods.push_back(Method::Quant);
                 else if (token == "tilequant" || token == "7") opts.methods.push_back(Method::TileQuant);
+                else if (token == "tileadaptive" || token == "8") opts.methods.push_back(Method::TileAdaptive);
                 else throw std::invalid_argument("Invalid scheme: " + token);
             }
             if (opts.methods.empty()) throw std::invalid_argument("Empty scheme list: " + method);
@@ -199,6 +203,10 @@ Options options(int argc, char** argv) {
         else if (arg == "--memory-invokers") {
             opts.memoryInvokers = parseInvokerCount(next());
             opts.memoryTest = true;
+        }
+        else if (arg == "--tileadaptive-tolerance") {
+            tileAdaptiveToleranceRatio = std::stod(next());
+            if (!(tileAdaptiveToleranceRatio >= 0.0)) throw std::invalid_argument("--tileadaptive-tolerance must be non-negative");
         }
         else if (arg == "--help" || arg == "-h") opts.help = true;
         else throw std::invalid_argument("Unknown argument: " + arg);
@@ -1832,6 +1840,7 @@ void memoryTest(const Options& opts, const fs::path& outputDir, int kind) {
     std::cout << std::setw(11) << "build_ms" << '\n' << std::flush;
 
     for (Method method : opts.methods) {
+        resetTileAdaptiveReport();
         const MemoryRow row = measureMemory(opts, method, invokers, storageOnly);
         const double voxelMib = double(row.voxelBytes()) / 1048576.0;
         const double meshMib = double(row.meshBytes) / 1048576.0;
@@ -1877,6 +1886,27 @@ void memoryTest(const Options& opts, const fs::path& outputDir, int kind) {
                       << " interned (" << std::setprecision(2)
                       << double(row.dagBranchReferences) / double(std::max<std::size_t>(1, row.dagBranches))
                       << "x reuse, " << std::setprecision(1) << branchDedup << "% dedup)\n";
+        if (wantVoxel && method == Method::TileAdaptive) {
+            const TileAdaptiveReport adaptive = tileAdaptiveReport();
+            if (adaptive.bricks > 0) {
+                const auto share = [](std::size_t n, std::size_t total) {
+                    return total ? 100.0 * double(n) / double(total) : 0.0;
+                };
+                const std::size_t halves = adaptive.halfStride4 + adaptive.halfStride2 + adaptive.halfExact +
+                                           adaptive.splitHalves;
+                const std::size_t plates = adaptive.plateStride2 + adaptive.plateStride1;
+                std::cout << "           adaptive: " << adaptive.bricks << " band bricks, " << adaptive.uniformBricks
+                          << " folded to one constant; halves " << halves << " -> stride4 "
+                          << adaptive.halfStride4 << " (" << std::setprecision(1) << share(adaptive.halfStride4, halves)
+                          << "%), stride2 " << adaptive.halfStride2 << " (" << share(adaptive.halfStride2, halves)
+                          << "%), exact " << adaptive.halfExact << " (" << share(adaptive.halfExact, halves)
+                          << "%), split " << adaptive.splitHalves << " (" << share(adaptive.splitHalves, halves)
+                          << "%); plates " << plates << " -> stride2 " << adaptive.plateStride2 << " ("
+                          << share(adaptive.plateStride2, plates) << "%), stride1 " << adaptive.plateStride1 << " ("
+                          << share(adaptive.plateStride1, plates) << "%); nodes " << adaptive.nodes << ", roots "
+                          << adaptive.roots << ", constants " << adaptive.constants << '\n';
+            }
+        }
         std::cout << "           process working set " << std::setprecision(1)
                   << double(row.process.workingSet) / 1048576.0 << " MiB (peak "
                   << double(row.process.peakWorkingSet) / 1048576.0 << " MiB, private "

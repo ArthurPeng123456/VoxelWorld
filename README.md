@@ -38,8 +38,11 @@ GPU 测试包含 166 组数据，覆盖 df64 运算、毫米高度、地平线�
 | 5 | `--scheme brick` | 读取 8³ 砖块后生成 Marching Cubes 三角形 | 直接查 4 字节砖标签表。砖内 band 保存 float 采样，band 外只保存符号，查询返回 `±band` |
 | 6 | `--scheme quant` | 读取窄带量化块后生成 Marching Cubes 三角形 | 访问 int16 Morton 量化值与共享调色板槽。量化误差上限 `band/32767`，band 外返回 `±band` |
 | 7 | `--scheme tilequant` | 读取瓦片量化块后生成 Marching Cubes 三角形 | 先按 2³ 瓦片去重，再用 4／8／16／16 位四档窄表取整砖或瓦片内联值；整砖均匀时折叠为单标签 |
+| 8 | `--scheme tileadaptive` | 读取自适应 float 瓦片块后生成 Marching Cubes 三角形 | 沿用 7 的标签／表／调色板机制，但叶子大小随局部曲率自适应（4 格八分区 → 2 格板 → 逐样本），负载存 float 原值不量化；`--tileadaptive-tolerance` 控制允许偏差（默认 0.02 格） |
 
-5–7 三种是窄带后端：只在表面两侧 `±band` 内保存有意义的距离，band 外统一返回 `±band`，所以同一场景的字段内存明显低于 `grid`／`dag`／`vdb`。它们因此不吃跨 LOD 的旧采样复用（旧块 band 外的 `±band` 被复制进更细的格点会把误差固化），`terrain.cpp` 里那条 `priorStride` 复用条件只对 `grid`／`dag` 开着，窄带后端每次按自己的采样重建。`quant`／`tilequant` 的调色板是**世界级共享**的：一个 `World` 内所有块共用一个 `Palette`，`terrainMemory()` 只计一次，跨块相同内容靠构建期 32 位签名加 `memcmp` 去重，块内则先由局部字典拦下重复瓦片。
+5–8 四种是窄带后端：只在表面两侧 `±band` 内保存有意义的距离，band 外统一返回 `±band`，所以同一场景的字段内存明显低于 `grid`／`dag`／`vdb`。它们因此不吃跨 LOD 的旧采样复用（旧块 band 外的 `±band` 被复制进更细的格点会把误差固化），`terrain.cpp` 里那条 `priorStride` 复用条件只对 `grid`／`dag` 开着，窄带后端每次按自己的采样重建。`quant`／`tilequant`／`tileadaptive` 的调色板是**世界级共享**的：一个 `World` 内所有块共用一个 `Palette`，`terrainMemory()` 只计一次，跨块相同内容靠构建期 32 位签名加 `memcmp` 去重，块内则先由局部字典拦下重复瓦片。
+
+`tileadaptive` 是对照 HashDAG（Careil 等 2020）与 SCom-DAG（Villanueva 等）做的“非量化 + 自适应粒度”后端：每个 brick 固定 8 格（9 采样），所以一个 cell 的角点读只落在一个 leaf 内；叶子按 half（4 格）→ plate（2 格）阶梯下沉，接受判据是 `|重建-实测| ≤ tolerance` **且符号不变**（保护 Marching Cubes 拓扑）。它换来的压缩全部来自“粗 leaf + 世界级去重”，代价是精度由 tolerance 决定而非比特精确：同机 `--memory-test --memory-kind voxel`（classic、间距 1 m、range 128、2 invoker）下 `tileadaptive` 在 tolerance 0／0.02／0.05／0.1 格时是 234.6／143.6／63.8／38.1 MiB，对照 brick 187.8、quant 96.8、tilequant 71.3、dag 499.4 MiB。**逐样本精确（tolerance=0）时它比 Dense 的 brick 后端更占内存**，因为精确 half 要存 5³=125 个 float 覆盖 64 格（1.95 float/格）；只有当局部场光滑到能接受几十分之一格的偏差时，粗 leaf 才把成本压到窄带量化之下。
 
 场查询与刚体接触共用三线性场。RayCast 按 DDA 遍历单元并求第一个零点。ShapeCast 对平移的球、胶囊和定向盒做时间与空间细分，记录细分后仍不确定的结果。字段刚体碰撞通过自定义 Bullet dispatcher 算法生成持久接触，多点约束、刚体间碰撞和求解交给 Bullet。模拟使用 60 Hz 固定步长和独立施加给每个刚体的径向重力。
 
@@ -607,7 +610,7 @@ CPU 继续保留所有已加载区域的字段、网格和碰撞。GPU 准备阶
 
 在同一历史 Grid 小场景中，range=32/128/256 的 CPU 地形合计分别约为 444.5/985.1/2169.3 MiB；默认从 256 改成 128 能减轻负载，但当时 range=32 的 256 点测试仍超过 24 GiB。当前已减少 CPU 重复顶点并按遮挡控制 GPU 驻留，仍需控制构建与旧新数据并存的峰值，再评估表面活跃单元及邻域的稀疏存储。窄带化需保留表面插值、接缝和碰撞所需的距离值，不能简单截断远层 SDF。
 
-可用 `voxel_world --scheme grid --global --terrain mars --invokers 2 --lod0-range 256 --frames 1 --warmup 0 --bodies 0 --queries 1 --out results-backend-grid` 重放；将 `--scheme` 改为 `dag`、`vdb` 或新增的 `brick`／`quant`／`tilequant` 并使用独立输出目录，读取 `streaming.csv` 中的 `peak_field_bytes`、`peak_mesh_bytes` 与 `peak_resident_bytes`。`--scheme all` 会依次跑完七个后端并打印逐项对照。
+可用 `voxel_world --scheme grid --global --terrain mars --invokers 2 --lod0-range 256 --frames 1 --warmup 0 --bodies 0 --queries 1 --out results-backend-grid` 重放；将 `--scheme` 改为 `dag`、`vdb` 或新增的 `brick`／`quant`／`tilequant`／`tileadaptive` 并使用独立输出目录，读取 `streaming.csv` 中的 `peak_field_bytes`、`peak_mesh_bytes` 与 `peak_resident_bytes`。`--scheme all` 会依次跑完八个后端并打印逐项对照。
 
 #### 后端内存基准（--memory-test）
 
@@ -616,7 +619,7 @@ CPU 继续保留所有已加载区域的字段、网格和碰撞。GPU 准备阶
 - `--memory-kind voxel` 只构采样存储：跳过 Marching Cubes 和碰撞代理，因此大 Invoker 数量能塞进内存，量到的也正是各后端的差异所在。`mesh` 只统计网格，`both`（默认）两者都算。
 - `--memory-kind mesh` 只统计 Marching Cubes 输出（顶点索引 + 三角形），与后端无关，用来核对每三角形字节数。
 - `--memory-invokers N` 指定 Invoker 数，位置与查看器出生点一致（`initialInvokerDirection`），不是随机撒点。
-- 去重率 = `1 - 唯一 payload / 引用次数`。HashDAG 统计唯一字段与分支（`fieldCount` / `branchCount` 对 `fieldReferences` / `branchReferences`，索引按内容哈希合并），TileQuant／Quant 统计调色板里唯一瓦片砖对构建引用次数。
+- 去重率 = `1 - 唯一 payload / 引用次数`。HashDAG 统计唯一字段与分支（`fieldCount` / `branchCount` 对 `fieldReferences` / `branchReferences`，索引按内容哈希合并），TileQuant／Quant 统计调色板里唯一瓦片砖对构建引用次数。`--scheme tileadaptive` 额外打印叶子阶梯分布（half 的 stride4／stride2／exact／split、plate 的 stride2／stride1、node 数），`--tileadaptive-tolerance` 决定粗 leaf 允许的偏差（单位：格）。
 
 ```powershell
 # 唯一能在 32 GB 机器上真跑完的 1000 个 Invoker：TileQuant、0.25 m

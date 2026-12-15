@@ -229,7 +229,7 @@ private:
 
 // The numeric order is serialized by --scheme and the viewer, so new backends
 // are appended rather than inserted.
-enum class Method { Mesh, Grid, Dag, Vdb, Brick, Quant, TileQuant };
+enum class Method { Mesh, Grid, Dag, Vdb, Brick, Quant, TileQuant, TileAdaptive };
 const char* name(Method method);
 
 // Shared int16 payload palette for Quant backends.
@@ -251,22 +251,25 @@ const char* name(Method method);
 // build is interning new bricks. Side is the edge of one palette payload, so a
 // palette can intern 8^3 bricks (Quant, 1 KiB each) or 2^3 tiles (TileQuant,
 // 16 B each) with the same lock free read path and the same slot arena.
-template <int Side>
+template <int Side, class T = std::int16_t>
 class Palette {
 public:
     using Slot = std::uint32_t;
+    using Element = T;
     static constexpr int side = Side;
     static constexpr std::size_t volume = std::size_t(side) * side * side;
-    static constexpr std::size_t brickBytes = volume * sizeof(std::int16_t);
-    using Payload = std::array<std::int16_t, volume>;
+    static constexpr std::size_t brickBytes = volume * sizeof(T);
+    using Payload = std::array<T, volume>;
 
 private:
     // ~32 KiB per slab for bricks, 8 KiB for tiles: the tile palette sees far
     // more interned payloads, so a 32-entry slab would thrash its slot table.
-    static constexpr std::size_t slabBricks = (side >= 8 ? 32 : 512);
-    static constexpr int slabShift = (side >= 8 ? 5 : 9);
+    // Wider float payloads (3^3 corners, 108 B) drop to 256 so one slab stays
+    // near 27 KiB instead of 55 KiB.
+    static constexpr std::size_t slabBricks = side >= 8 ? 32 : (brickBytes >= 64 ? 256 : 512);
+    static constexpr int slabShift = slabBricks == 32 ? 5 : slabBricks == 256 ? 8 : 9;
     static_assert((std::size_t(1) << slabShift) == slabBricks);
-    struct Slab { std::array<std::int16_t, slabBricks * volume> values; };
+    struct Slab { std::array<T, slabBricks * volume> values; };
 
 public:
     // Lock-free read handle: one array load plus the brick offset. Trivially
@@ -274,14 +277,14 @@ public:
     class View {
     public:
         View() = default;
-        const std::int16_t* block(Slot slot) const {
+        const T* block(Slot slot) const {
             return slabs_[std::size_t(slot) >> slabShift]->values.data()
                  + std::size_t(slot & (slabBricks - 1)) * volume;
         }
-        std::int16_t at(Slot slot, std::size_t offset) const { return block(slot)[offset]; }
+        T at(Slot slot, std::size_t offset) const { return block(slot)[offset]; }
         void gather(Slot slot, const std::array<std::uint32_t, 8>& offsets,
-                    std::array<std::int16_t, 8>& out) const {
-            const std::int16_t* base = block(slot);
+                    std::array<T, 8>& out) const {
+            const T* base = block(slot);
             for (std::size_t i = 0; i < out.size(); ++i) out[i] = base[offsets[i]];
         }
     private:
@@ -386,18 +389,24 @@ private:
     static constexpr std::size_t firstCapacity = 64;
 
     static std::uint32_t digest(const Payload& payload) {
-        constexpr std::size_t words = brickBytes / sizeof(std::uint64_t);
-        static_assert(brickBytes % sizeof(std::uint64_t) == 0);
+        // Payloads are 16 B, 32 B, 108 B or 1 KiB, so the last 8-byte word is
+        // padded instead of the size being asserted divisible.
         const auto* bytes = reinterpret_cast<const unsigned char*>(payload.data());
         std::uint64_t hash = 0x9e3779b97f4a7c15ULL;
-        for (std::size_t i = 0; i < words; ++i) {
+        std::size_t i = 0;
+        for (; i + sizeof(std::uint64_t) <= brickBytes; i += sizeof(std::uint64_t)) {
             std::uint64_t word;
-            std::memcpy(&word, bytes + i * sizeof(word), sizeof(word));
+            std::memcpy(&word, bytes + i, sizeof(word));
+            hash = (hash ^ word) * 0xff51afd7ed558ccdULL;
+        }
+        if (i < brickBytes) {
+            std::uint64_t word = 0;
+            std::memcpy(&word, bytes + i, brickBytes - i);
             hash = (hash ^ word) * 0xff51afd7ed558ccdULL;
         }
         return std::uint32_t(hash ^ (hash >> 29));
     }
-    const std::int16_t* slotData(Slot slot) const {
+    const T* slotData(Slot slot) const {
         const Slab* const* table = table_.load(std::memory_order_relaxed);
         return table[std::size_t(slot) >> slabShift]->values.data()
              + std::size_t(slot & (slabBricks - 1)) * volume;
@@ -489,6 +498,27 @@ private:
 using QuantPalette = Palette<8>;
 // 2^3 tile payloads: the TileQuant backend interns each eight-sample cell.
 using TilePalette = Palette<2>;
+// Float corner lattices for TileAdaptive. Leaves store IEEE samples, so the
+// palette element is float and dedup is exact bit equality; cells holds the
+// 2x2x2 corner lattice (32 B) and plates the 3x3x3 one (108 B).
+using AdaptiveCellPalette = Palette<2, float>;
+using AdaptivePlatePalette = Palette<3, float>;
+// A whole 4-cell octant stored sample by sample: 5^3 floats for 64 cells, which
+// is cheaper than eight exact plates (8 * 27) whenever nothing coarsens.
+using AdaptiveHalfPalette = Palette<5, float>;
+
+// One shared pair per world, the way QuantPalette/TilePalette are shared:
+// TileAdaptive chunks reference slots and never own payload memory.
+struct AdaptivePalettes {
+    std::shared_ptr<AdaptiveCellPalette> cells = std::make_shared<AdaptiveCellPalette>();
+    std::shared_ptr<AdaptivePlatePalette> plates = std::make_shared<AdaptivePlatePalette>();
+    std::shared_ptr<AdaptiveHalfPalette> halves = std::make_shared<AdaptiveHalfPalette>();
+    std::size_t bytes() const { return cells->bytes() + plates->bytes() + halves->bytes(); }
+    std::size_t slots() const { return cells->blockCount() + plates->blockCount() + halves->blockCount(); }
+    std::size_t references() const {
+        return slots() + cells->dedupHits() + plates->dedupHits() + halves->dedupHits();
+    }
+};
 
 // Diagnostics for the tile-granular backend: how many distinct chunk-local
 // entries one brick table actually references, and what a per-brick palette with
@@ -499,6 +529,21 @@ struct TileBrickReport {
 };
 TileBrickReport tileBrickReport();
 void resetTileBrickReport();
+
+// Diagnostics for the adaptive backend: which leaf the build picked for each
+// band brick, plus the descriptor tables it had to allocate.
+struct TileAdaptiveReport {
+    std::size_t bricks{}, uniformBricks{};
+    std::size_t halfStride4{}, halfStride2{}, halfExact{}, splitHalves{};
+    std::size_t plateStride2{}, plateStride1{};
+    std::size_t roots{}, nodes{}, constants{};
+    std::size_t localBytes{};  // roots + nodes + constant pool, no payloads
+};
+TileAdaptiveReport tileAdaptiveReport();
+void resetTileAdaptiveReport();
+// Deviation a coarse TileAdaptive leaf may introduce, as a fraction of the cell
+// spacing (default 0.02). Zero forces every leaf to store every sample.
+extern double tileAdaptiveToleranceRatio;
 enum class DagEncoding { Svdag, Ssvdag, Scomdag };
 inline const char* name(DagEncoding encoding) {
     switch (encoding) {
@@ -527,13 +572,15 @@ public:
     virtual std::size_t bytes() const = 0;
     virtual std::size_t relativeTileCount() const { return 0; }
 };
-// Quant/TileQuant backends resolve their payloads through these palettes. A null
-// palette makes the backend allocate a private one (standalone builds and tests).
+// Quant/TileQuant backends resolve their payloads through these palettes, and
+// TileAdaptive through the shared float pair. A null palette makes the backend
+// allocate a private one (standalone builds and tests).
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
                                      bool morton, double spacing, Vec origin, const Planet* deferred = nullptr,
                                      DagEncoding encoding = DagEncoding::Svdag,
                                      const std::shared_ptr<QuantPalette>& palette = {},
-                                     const std::shared_ptr<TilePalette>& tiles = {});
+                                     const std::shared_ptr<TilePalette>& tiles = {},
+                                     const std::shared_ptr<AdaptivePalettes>& tilesAdaptive = {});
 std::size_t dagFieldHash(const Storage& field);
 bool sameDagField(const Storage& a, const Storage& b);
 bool isSampledDagField(const Storage& field);
@@ -686,7 +733,8 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
                                   std::uint64_t samplingEpoch, const AdaptiveLayout* adaptive,
                                   const TerrainDag* previousDag, DagEncoding encoding,
                                   const std::shared_ptr<QuantPalette>& palette,
-                                  const std::shared_ptr<TilePalette>& tiles, bool buildMesh);
+                                  const std::shared_ptr<TilePalette>& tiles,
+                                  const std::shared_ptr<AdaptivePalettes>& tilesAdaptive, bool buildMesh);
 // Sample storage without Marching Cubes: memory benchmarks use this overload so a
 // large invoker count measures the backend instead of geometry every backend pays.
 inline std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
@@ -694,9 +742,10 @@ inline std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& lay
                                          std::uint64_t samplingEpoch = 0, const AdaptiveLayout* adaptive = nullptr,
                                          const TerrainDag* previousDag = nullptr, DagEncoding encoding = DagEncoding::Svdag,
                                          const std::shared_ptr<QuantPalette>& palette = {},
-                                         const std::shared_ptr<TilePalette>& tiles = {}) {
+                                         const std::shared_ptr<TilePalette>& tiles = {},
+                                         const std::shared_ptr<AdaptivePalettes>& tilesAdaptive = {}) {
     return buildChunk(planet, layout, key, method, morton, stats, previous, samplingEpoch, adaptive, previousDag,
-                      encoding, palette, tiles, true);
+                      encoding, palette, tiles, tilesAdaptive, true);
 }
 void meshChunk(Chunk& chunk, bool indexField = true, const Chunk* previous = nullptr);
 void indexCollisionCells(Chunk& chunk);

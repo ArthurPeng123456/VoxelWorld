@@ -175,6 +175,8 @@ private:
     bool morton_;
     std::shared_ptr<QuantPalette> quantPalette_;
     std::shared_ptr<TilePalette> tilePalette_;
+    // Two shared float palettes for TileAdaptive: one per leaf shape it interns.
+    std::shared_ptr<AdaptivePalettes> adaptivePalettes_;
     int densityShift_{};
     std::uint32_t lod0Cells_{defaultLod0Cells};
     int publishedDensityShift_{};

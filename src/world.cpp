@@ -362,6 +362,7 @@ World::World(const Planet& planet, Method method, bool morton, double density, T
     : physics(method, chunks), planet_(planet), method_(method), dagEncoding_(dagEncoding), morton_(morton),
       quantPalette_(std::make_shared<QuantPalette>()),
       tilePalette_(std::make_shared<TilePalette>()),
+      adaptivePalettes_(std::make_shared<AdaptivePalettes>()),
       densityShift_(voxelDensityShift(density)), publishedDensityShift_(densityShift_),
       ecologyCollision_(ecologyCollision && planet.preset() == TerrainPreset::Ecology),
       prepareTerrain_(std::move(prepareTerrain)), sdfThreads_(resolveSdfThreads(sdfThreads)) {}
@@ -684,7 +685,7 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
                 built[i].chunk = buildChunk(planet_, layout, key, batch.method, morton_, built[i].stats,
                                             previous == chunks.end() || previousMethod != batch.method ? nullptr : previous->second.get(),
                                             samplingEpoch, adaptive, previousDag, dagEncoding_, quantPalette_, tilePalette_,
-                                            !storageOnly_);
+                                            adaptivePalettes_, !storageOnly_);
                 if (storageOnly_) continue;
                 built[i].chunk->indexMesh(adaptive != nullptr);
                 built[i].collider = Physics::prepareTerrain(*built[i].chunk, batch.method);
@@ -960,18 +961,21 @@ TerrainMemory World::terrainMemory() const {
 std::size_t World::sharedFieldBytes() const {
     if (method_ == Method::Quant) return quantPalette_->bytes();
     if (method_ == Method::TileQuant) return tilePalette_->bytes();
+    if (method_ == Method::TileAdaptive) return adaptivePalettes_->bytes();
     return 0;
 }
 
 std::size_t World::sharedFieldBricks() const {
     if (method_ == Method::Quant) return quantPalette_->blockCount();
     if (method_ == Method::TileQuant) return tilePalette_->blockCount();
+    if (method_ == Method::TileAdaptive) return adaptivePalettes_->slots();
     return 0;
 }
 
 std::size_t World::sharedFieldReferences() const {
     if (method_ == Method::Quant) return quantPalette_->blockCount() + quantPalette_->dedupHits();
     if (method_ == Method::TileQuant) return tilePalette_->blockCount() + tilePalette_->dedupHits();
+    if (method_ == Method::TileAdaptive) return adaptivePalettes_->references();
     return 0;
 }
 

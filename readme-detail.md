@@ -29,13 +29,14 @@ VoxelWorld 是一个 **C++17 + Bullet3（双精度）的行星尺度体素地形
 | 5 Brick | `brick` | 8³ 砖标签表 + band 内 float | 读砖 → MC 三角形 | 查标签表；band 外只给 `±band` |
 | 6 Quant | `quant` | band 内 int16 量化 + 共享调色板槽 | 读量化槽 → MC 三角形 | 同上，量化误差 ≤ `band/32767` |
 | 7 TileQuant | `tilequant` | 2³ 瓦片去重 + 4/8/16/16 位窄表 | 读瓦片表 → MC 三角形 | 同上，先查瓦片再用整砖折叠 |
+| 8 TileAdaptive | `tileadaptive` | 自适应 float 叶子（4 格 half / 2 格 plate / 逐样本）+ 三套共享调色板 | 读自适应叶子 → MC 三角形 | 同上，误差 ≤ `tolerance × 间距`（默认 0.02 格），符号保证不变 |
 
 ```
 程序化星球 Planet（seed + preset）
         │  SDF(radial) + 梯度 + 材质权重
         ▼
-Storage 抽象（Constant / Dense / HashDag / Vdb / Brick / Quant / TileQuant）
-   ├── 三线性采样 ──► fieldRay / fieldSweep ──► Bullet 接触（方案 2–7）
+Storage 抽象（Constant / Dense / HashDag / Vdb / Brick / Quant / TileQuant / TileAdaptive）
+   ├── 三线性采样 ──► fieldRay / fieldSweep ──► Bullet 接触（方案 2–8）
    └── Marching Cubes ──► Chunk.mesh ──► Mesh BVH（方案 1）/ DX12 渲染
 ```
 
@@ -183,7 +184,7 @@ variation = radius·(1 + 12·R/minRadius) + 0.01
 
 ---
 
-## 4. 七种存储后端内部结构（`storage.cpp`）
+## 4. 八种存储后端内部结构（`storage.cpp`）
 
 ![图 5 四种存储后端](ref/diagrams/05-storage.svg)
 
@@ -268,7 +269,19 @@ class Storage {
 - 读路径是一次调色板查槽 + 一次槽查找，所有表都是定长、无指针、trivially copyable。
 - 实测（17³ 球面、单块）：1728 个瓦片位置里只有 8 块砖进入 band 遍历（512 个位置真正走循环），每砖平均约 21 种不同 id；重复瓦片先被块内 `unordered_map` 字典拦下，跨块复用才落到调色板。
 
-### 4.8 后端内存实测（2026-11-27）
+### 4.8 `TileAdaptive`（自适应 float 叶子，非量化）
+
+沿用 4.7 的标签 / 表 / 共享调色板骨架，但把“一个瓦片 = 2³ 个 int16”这个固定假设拆开，并去掉量化：
+
+- **粒度**：brick 固定 8 格（9 个采样），保证一个 cell 的 8 个角点读不会跑出 brick；叶子里先按 4 格八分区（half）走阶梯——`stride4` 只存 2³ 个角点（32 B），`stride2` 存 3³（108 B）；两者都不过判据时下沉到 2 格板（plate），板优先 `stride2`（32 B，29 个 float→见下）；实在不行才逐样本 `stride1`（27 个 float，108 B）。全部 8 个板都要逐样本时，改用整个 half 的 5³=125 float（500 B），比 8×27 更省，同时省掉一层 node。
+- **负载与调色板**：负载是 float 原值，没有量化步长；三套世界级调色板分别存 2³（32 B）、3³（108 B）、5³（500 B）三种形状，按位精确相等 intern。因为 float 位模式几乎不重复，实测去重率是 0%（这与 TileQuant 的 59.8% 相反），压缩完全来自“叶子变粗”，不是来自跨块重复。
+- **接受判据**：`|三线性重建 − 实测| ≤ tolerance` **且** 符号必须一致。符号这一条不能省：细脊上 0.02 格的幅度误差会把零面挪掉，Marching Cubes 的拓扑就变了。`tolerance = 0.02 × 间距`（`--tileadaptive-tolerance` 可调，0 表示逐样本精确）。
+- **读路径**：1 次块标签 + 至多 2 层描述符下降 + 1 次负载读取，`latticeValue` 用 stride 参数做三线性插值（`stride=1` 时退化为直接索引）。
+- **代价**：`corners()` 必须按 8 个角点逐个采样——cell 在 brick 的最后一个局部坐标处，远端角点落在邻居 brick 里，而邻居可能只有 `±band` 标签。这是实现期实测踩到的问题（8 个角点整块返回 `-band`），与 Quant／TileQuant 的做法一致。
+- **内存实测**（classic、1 m、range=128、2 invoker、`--memory-test --memory-kind voxel`）：tolerance 0 / 0.02 / 0.05 / 0.1 格 → 234.6 / 143.6 / 63.8 / 38.1 MiB；同场 brick 187.8、quant 96.8、tilequant 71.3、dag 499.4 MiB。逐样本精确（tolerance=0）时，精确 half 要存 1.95 float/格，反而比 Dense 的 brick 后端更占内存——这个后端只在“能接受几十分之一格偏差”时才划算，设计上不该被说成无损更省。
+- **正确性验证**：`tests/tile_adaptive.cpp`（`ctest -R voxel_tile_adaptive`）对 4 个预设 × 2 种间距 × 4 档 tolerance 逐样本对比 Dense，检查误差界、符号一致、以及角点路径；tolerance=0 时要求逐位相同。
+
+### 4.9 后端内存实测（2026-11-27）
 
 Mars / 种子 42 / 2 Invoker + 1 相机 / 1 m / range=256 / 无刚体；CPU 地形驻留估算（不含 GPU 顶点、后台峰值、分配器开销）：
 
@@ -806,7 +819,8 @@ cmake --build build --parallel
 
 | 参数 | 说明 |
 | --- | --- |
-| `--scheme all\|mesh\|grid\|dag\|vdb\|brick\|quant\|tilequant` | 后端 |
+| `--scheme all\|mesh\|grid\|dag\|vdb\|brick\|quant\|tilequant\|tileadaptive` | 后端 |
+| `--tileadaptive-tolerance R` | `tileadaptive` 粗叶子允许偏差（单位为格间距的比例，默认 0.02；0 表示逐样本精确） |
 | `--seed N` | 种子 |
 | `--terrain classic\|mars\|volcanic` | 预设 |
 | `--frames N` / `--warmup N` | 测量帧 / 预热帧 |

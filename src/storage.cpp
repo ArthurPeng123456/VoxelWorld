@@ -56,6 +56,56 @@ void resetTileBrickReport() {
 
 namespace {
 
+// Instrumentation for the adaptive backend, same shape as the tile counters.
+struct AdaptiveCounters {
+    std::atomic<std::uint64_t> bricks{0}, uniformBricks{0};
+    std::atomic<std::uint64_t> halfStride4{0}, halfStride2{0}, halfExact{0}, splitHalves{0};
+    std::atomic<std::uint64_t> plateStride2{0}, plateStride1{0};
+    std::atomic<std::uint64_t> roots{0}, nodes{0}, constants{0}, localBytes{0};
+};
+AdaptiveCounters adaptiveCounters;
+
+}  // namespace
+
+// How far a coarse TileAdaptive leaf may deviate from the samples it replaces, as
+// a fraction of the cell spacing. Exposed so a benchmark can sweep precision
+// against size without a rebuild; zero makes every leaf store every sample.
+double tileAdaptiveToleranceRatio = 0.02;
+
+TileAdaptiveReport tileAdaptiveReport() {
+    TileAdaptiveReport report;
+    report.bricks = std::size_t(adaptiveCounters.bricks.load());
+    report.uniformBricks = std::size_t(adaptiveCounters.uniformBricks.load());
+    report.halfStride4 = std::size_t(adaptiveCounters.halfStride4.load());
+    report.halfStride2 = std::size_t(adaptiveCounters.halfStride2.load());
+    report.halfExact = std::size_t(adaptiveCounters.halfExact.load());
+    report.splitHalves = std::size_t(adaptiveCounters.splitHalves.load());
+    report.plateStride2 = std::size_t(adaptiveCounters.plateStride2.load());
+    report.plateStride1 = std::size_t(adaptiveCounters.plateStride1.load());
+    report.roots = std::size_t(adaptiveCounters.roots.load());
+    report.nodes = std::size_t(adaptiveCounters.nodes.load());
+    report.constants = std::size_t(adaptiveCounters.constants.load());
+    report.localBytes = std::size_t(adaptiveCounters.localBytes.load());
+    return report;
+}
+
+void resetTileAdaptiveReport() {
+    adaptiveCounters.bricks = 0;
+    adaptiveCounters.uniformBricks = 0;
+    adaptiveCounters.halfStride4 = 0;
+    adaptiveCounters.halfStride2 = 0;
+    adaptiveCounters.halfExact = 0;
+    adaptiveCounters.splitHalves = 0;
+    adaptiveCounters.plateStride2 = 0;
+    adaptiveCounters.plateStride1 = 0;
+    adaptiveCounters.roots = 0;
+    adaptiveCounters.nodes = 0;
+    adaptiveCounters.constants = 0;
+    adaptiveCounters.localBytes = 0;
+}
+
+namespace {
+
 class Constant final : public Storage {
 public:
     explicit Constant(float value) : value_(value) {}
@@ -687,6 +737,360 @@ private:
 using NodeId = std::uint32_t;
 using Children = std::array<NodeId, 8>;
 
+namespace {
+
+// Adaptive, non-quantised tile storage.
+//
+// TileQuant settled the read path: one chunk tag per brick, one table entry per
+// tile, one palette payload per distinct tile. What it fixes is the tile itself —
+// 2^3 samples, int16 over the band — while a distance field is not uniform in
+// either respect. Across a ridge a 2-cell span needs every sample; over a smooth
+// flank a whole 4-cell octant is described by its eight corners to within the
+// tolerance. TileAdaptive keeps the tag/table/palette machinery and makes the
+// tile an adaptive ladder over 8^3 cells:
+//
+//   half   4 cells per edge, 8 octants per brick
+//     stride 4   8 float corners   32 B   smooth: the octant as one trilinear cell
+//     stride 2  27 float corners  108 B   gentle curvature: 2-cell steps
+//     else      split into eight plates
+//   plate  2 cells per edge
+//     stride 2   8 float corners   32 B   nearly planar over two cells
+//     stride 1  27 float corners  108 B   exact: every sample of the plate
+//
+// A leaf whose samples are one bit-identical value folds to a constant
+// descriptor and owns no payload; a brick whose 64 cells are one constant folds
+// into the chunk tag. Everything else is interned in the two world-wide float
+// palettes, so a plateau repeats once for the whole world rather than once per
+// brick, and the chunk keeps only 3-bit kind plus 29-bit slot per leaf.
+//
+// Nothing is quantised. A leaf stores IEEE samples, and a coarse leaf is accepted
+// only when trilinear interpolation reproduces every existing sample within
+// `tolerance` *and* keeps that sample's sign. Sign preservation is what keeps
+// Marching Cubes topology intact: a ridge cannot vanish inside a coarse octant
+// because every sample in it still answers on its original side. With tolerance
+// zero only stride-1 leaves survive, so the backend degrades into an exact - if
+// heavier - store; that switch is the line between this backend and Quant's
+// fixed-point error.
+//
+// The brick is 8 cells (9 samples) per edge rather than the 8-sample block of
+// Brick/Quant/TileQuant, so cells never straddle two bricks: every cell has its
+// eight corners inside one brick, and `corners()` resolves a single leaf.
+class TileAdaptive final : public Storage {
+public:
+    static constexpr int side = 8;  // cells per brick edge
+
+    TileAdaptive(int count, const std::vector<float>& values, double spacing,
+                 const std::shared_ptr<AdaptivePalettes>& palettes)
+        : count_(count), cells_(count - 1), blocks_(std::max(1, (count - 1 + side - 1) / side)),
+          band_(std::max(2.0 * spacing, std::sqrt(3.0) * spacing + 0.04)),
+          tolerance_(spacing * tileAdaptiveToleranceRatio),
+          palettes_(palettes ? palettes : std::make_shared<AdaptivePalettes>()) {
+        const std::size_t blockSlots = std::size_t(blocks_) * blocks_ * blocks_;
+        // A band brick emits at most eight payloads (one per half), so the plan is
+        // the same reference count Quant uses, and the palette turns it into slots
+        // with its measured miss rate.
+        palettes_->cells->reserveForReferences(blockSlots * 8);
+        palettes_->plates->reserveForReferences(blockSlots * 8);
+        palettes_->halves->reserveForReferences(blockSlots);
+        tags_.assign(blockSlots, tagOutside);
+        for (int z = 0; z < count_; ++z) for (int y = 0; y < count_; ++y) {
+            for (int x = 0; x < count_; ++x) {
+                if (std::abs(values[linear(count_, x, y, z)]) <= float(band_)) tags_[brick(x, y, z)] = pending;
+            }
+        }
+        roots_.reserve(blockSlots);
+        nodes_.reserve(blockSlots);
+        constants_.reserve(64);
+        // Identical root arrays are one array: many bricks repeat the same eight
+        // leaf descriptors, which is the same content sharing a level higher.
+        std::unordered_map<std::uint64_t, std::uint32_t> rootIds;
+        rootIds.reserve(blockSlots);
+        std::size_t bandBricks = 0, uniform = 0;
+        for (int bz = 0; bz < blocks_; ++bz) for (int by = 0; by < blocks_; ++by) {
+            for (int bx = 0; bx < blocks_; ++bx) {
+                const std::size_t index = brick(bx * side, by * side, bz * side);
+                if (tags_[index] != pending) {
+                    tags_[index] = values[linear(count_, bx * side, by * side, bz * side)] > 0 ? tagOutside : tagInside;
+                    continue;
+                }
+                ++bandBricks;
+                std::array<std::uint32_t, 8> root;
+                for (int i = 0; i < 8; ++i) {
+                    const int ox = (i & 1) * 4, oy = ((i >> 1) & 1) * 4, oz = (i >> 2) * 4;
+                    root[std::size_t(i)] = buildHalf(values, bx * side + ox, by * side + oy, bz * side + oz);
+                }
+                if (foldable(root)) {
+                    ++uniform;
+                    tags_[index] = tagUniform | std::uint32_t(constants_.size() - 1);
+                    continue;
+                }
+                std::uint64_t fingerprint = 0xcbf29ce484222325ULL;
+                for (const auto desc : root) fingerprint = (fingerprint ^ desc) * 0x100000001b3ULL;
+                const auto [entry, inserted] = rootIds.try_emplace(fingerprint, std::uint32_t(roots_.size()));
+                if (inserted) roots_.push_back(root);
+                tags_[index] = tagRoot | entry->second;
+            }
+        }
+        tags_.shrink_to_fit();
+        roots_.shrink_to_fit();
+        nodes_.shrink_to_fit();
+        constants_.shrink_to_fit();
+        // Capture both palettes once this chunk has interned everything it owns:
+        // the arenas are append-only, so the views keep resolving these slots.
+        cellsView_ = palettes_->cells->view();
+        platesView_ = palettes_->plates->view();
+        halvesView_ = palettes_->halves->view();
+        adaptiveCounters.bricks.fetch_add(bandBricks, std::memory_order_relaxed);
+        adaptiveCounters.uniformBricks.fetch_add(uniform, std::memory_order_relaxed);
+        adaptiveCounters.roots.fetch_add(roots_.size(), std::memory_order_relaxed);
+        adaptiveCounters.nodes.fetch_add(nodes_.size(), std::memory_order_relaxed);
+        adaptiveCounters.constants.fetch_add(constants_.size(), std::memory_order_relaxed);
+        adaptiveCounters.localBytes.fetch_add(bytes() - (palettes_.use_count() == 1 ? palettes_->bytes() : 0)
+                                              - sizeof(*this), std::memory_order_relaxed);
+    }
+
+    float get(int x, int y, int z) const override {
+        const std::uint32_t tag = tags_[brick(x, y, z)];
+        if (tag & tagUniform) return constants_[tag & tagIndexMask];
+        if ((tag & tagRoot) == 0) return (tag == tagInside ? -1.0f : 1.0f) * float(band_);
+        const int lx = local(x), ly = local(y), lz = local(z);
+        const auto& root = roots_[tag & tagIndexMask];
+        const int hx = lx >= 4, hy = ly >= 4, hz = lz >= 4;
+        return sampleLeaf(root[std::size_t(hx | (hy << 1) | (hz << 2))],
+                          lx - 4 * hx, ly - 4 * hy, lz - 4 * hz);
+    }
+
+    std::array<float, 8> corners(Key p) const override {
+        // A cell at the last local coordinate of a brick has its far corners in the
+        // neighbouring brick, which may hold no payload at all, so resolving one
+        // leaf for all eight corners would read the wrong store. The generic
+        // per-corner path (one tag and one descent per sample) is the correct one,
+        // exactly as Quant and TileQuant do it.
+        return Storage::corners(p);
+    }
+
+    std::size_t bytes() const override {
+        // Payloads belong to the shared AdaptivePalettes and are accounted once by
+        // World; a private one is charged to its sole owner so a standalone
+        // Storage::bytes() stays representative.
+        const std::size_t local = sizeof(*this) + tags_.capacity() * sizeof(std::uint32_t)
+                                + roots_.capacity() * sizeof(std::array<std::uint32_t, 8>)
+                                + nodes_.capacity() * sizeof(std::array<std::uint32_t, 8>)
+                                + constants_.capacity() * sizeof(float);
+        return local + (palettes_.use_count() == 1 ? palettes_->bytes() : 0);
+    }
+    double band() const { return band_; }
+
+private:
+    // Descriptor: three kind bits plus a 29-bit index into the payload pool or the
+    // node table that the kind names.
+    enum Kind : std::uint32_t { kConst = 0, kPlateStride2 = 1, kPlateStride1 = 2,
+                                kHalfStride4 = 3, kHalfStride2 = 4, kNode = 5, kHalfExact = 6 };
+    static constexpr std::uint32_t kindMask = 7;
+    static constexpr int kindShift = 3;
+    static constexpr std::uint32_t tagOutside = 0, tagInside = 1, tagRoot = 0x40000000u, tagUniform = 0x80000000u;
+    static constexpr std::uint32_t tagIndexMask = 0x3fffffffu;
+    static constexpr std::uint32_t pending = ~std::uint32_t(0);
+
+    static std::uint32_t describe(Kind kind, std::uint32_t index) {
+        return std::uint32_t(kind) | (index << kindShift);
+    }
+    // Trilinear read of a corner lattice. stride 1 lands on a stored sample.
+    static float latticeValue(const float* data, int n, int stride, int x, int y, int z) {
+        if (stride == 1) return data[std::size_t(x) + std::size_t(n) * y + std::size_t(n) * n * z];
+        int ix = x / stride, iy = y / stride, iz = z / stride;
+        int fx = x % stride, fy = y % stride, fz = z % stride;
+        if (ix > n - 2) { ix = n - 2; fx = stride; }
+        if (iy > n - 2) { iy = n - 2; fy = stride; }
+        if (iz > n - 2) { iz = n - 2; fz = stride; }
+        const std::size_t plane = std::size_t(n) * n;
+        const float* base = data + std::size_t(ix) + std::size_t(n) * iy + plane * iz;
+        const float tx = float(fx) / float(stride), ty = float(fy) / float(stride), tz = float(fz) / float(stride);
+        const auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
+        const float low = lerp(lerp(base[0], base[1], tx), lerp(base[n], base[n + 1], tx), ty);
+        const float high = lerp(lerp(base[plane], base[plane + 1], tx), lerp(base[plane + n], base[plane + n + 1], tx), ty);
+        return lerp(low, high, tz);
+    }
+    float sampleLeaf(std::uint32_t desc, int lx, int ly, int lz) const {
+        for (;;) {
+            switch (desc & kindMask) {
+            case kConst: return constants_[desc >> kindShift];
+            case kPlateStride2: return latticeValue(cellsView_.block(desc >> kindShift), 2, 2, lx, ly, lz);
+            case kPlateStride1: return latticeValue(platesView_.block(desc >> kindShift), 3, 1, lx, ly, lz);
+            case kHalfStride4: return latticeValue(cellsView_.block(desc >> kindShift), 2, 4, lx, ly, lz);
+            case kHalfStride2: return latticeValue(platesView_.block(desc >> kindShift), 3, 2, lx, ly, lz);
+            case kHalfExact: return latticeValue(halvesView_.block(desc >> kindShift), 5, 1, lx, ly, lz);
+            default: {
+                const auto& node = nodes_[desc >> kindShift];
+                const int hx = lx >= 2, hy = ly >= 2, hz = lz >= 2;
+                desc = node[std::size_t(hx | (hy << 1) | (hz << 2))];
+                lx -= 2 * hx; ly -= 2 * hy; lz -= 2 * hz;
+                break;
+            }
+            }
+        }
+    }
+
+    std::uint32_t constant(float value) {
+        for (std::size_t i = 0; i < constants_.size(); ++i) {
+            std::uint32_t a, b;
+            std::memcpy(&a, &constants_[i], sizeof(a));
+            std::memcpy(&b, &value, sizeof(b));
+            if (a == b) return describe(kConst, std::uint32_t(i));
+        }
+        constants_.push_back(value);
+        return describe(kConst, std::uint32_t(constants_.size() - 1));
+    }
+    // All eight octants of a brick came out as the same constant leaf.
+    bool foldable(const std::array<std::uint32_t, 8>& root) const {
+        if ((root[0] & kindMask) != kConst) return false;
+        return std::all_of(root.begin() + 1, root.end(), [&](std::uint32_t desc) { return desc == root[0]; });
+    }
+    float sampleValue(const std::vector<float>& values, int x, int y, int z) const {
+        return values[linear(count_, x, y, z)];
+    }
+    bool withinChunk(int x, int y, int z) const {
+        return x <= cells_ && y <= cells_ && z <= cells_;
+    }
+    // A leaf whose existing samples are all one bit-identical value.
+    bool uniformLeaf(const std::vector<float>& values, int cx, int cy, int cz, int extent, float& value) const {
+        value = sampleValue(values, cx, cy, cz);
+        for (int z = 0; z <= extent; ++z) for (int y = 0; y <= extent; ++y) {
+            for (int x = 0; x <= extent; ++x) {
+                if (!withinChunk(cx + x, cy + y, cz + z)) continue;
+                if (sampleValue(values, cx + x, cy + y, cz + z) != value) return false;
+            }
+        }
+        return true;
+    }
+    // Corner lattice of a leaf, clamped at the chunk edge: padding samples never
+    // get queried, they only need to stay finite so a clamped payload is still
+    // one comparable 8- or 27-float value.
+    template <int N>
+    void gatherLattice(const std::vector<float>& values, int cx, int cy, int cz, int stride,
+                       std::array<float, std::size_t(N) * N * N>& out) const {
+        for (int z = 0; z < N; ++z) for (int y = 0; y < N; ++y) for (int x = 0; x < N; ++x) {
+            out[std::size_t(x) + std::size_t(N) * y + std::size_t(N) * N * z] =
+                sampleValue(values, std::min(cx + x * stride, cells_), std::min(cy + y * stride, cells_),
+                            std::min(cz + z * stride, cells_));
+        }
+    }
+    // Does this coarse lattice reproduce every sample in the leaf, within
+    // tolerance and on the same side of the surface?
+    template <int N>
+    bool reproduces(const std::vector<float>& values, int cx, int cy, int cz, int extent, int stride,
+                    const std::array<float, std::size_t(N) * N * N>& payload) const {
+        for (int z = 0; z <= extent; ++z) for (int y = 0; y <= extent; ++y) for (int x = 0; x <= extent; ++x) {
+            if (!withinChunk(cx + x, cy + y, cz + z)) continue;
+            const float actual = sampleValue(values, cx + x, cy + y, cz + z);
+            const float recon = latticeValue(payload.data(), N, stride, x, y, z);
+            if (!(std::abs(recon - actual) <= float(tolerance_))) return false;
+            if (actual != 0.0f && (recon > 0.0f) != (actual > 0.0f)) return false;
+        }
+        return true;
+    }
+
+    std::uint32_t buildHalf(const std::vector<float>& values, int cx, int cy, int cz) {
+        float value = 0.0f;
+        if (uniformLeaf(values, cx, cy, cz, 4, value)) return constant(value);
+        std::array<float, 8> coarse;
+        gatherLattice<2>(values, cx, cy, cz, 4, coarse);
+        if (reproduces<2>(values, cx, cy, cz, 4, 4, coarse)) {
+            adaptiveCounters.halfStride4.fetch_add(1, std::memory_order_relaxed);
+            return describe(kHalfStride4, palettes_->cells->intern(coarse));
+        }
+        std::array<float, 27> medium;
+        gatherLattice<3>(values, cx, cy, cz, 2, medium);
+        if (reproduces<3>(values, cx, cy, cz, 4, 2, medium)) {
+            adaptiveCounters.halfStride2.fetch_add(1, std::memory_order_relaxed);
+            return describe(kHalfStride2, palettes_->plates->intern(medium));
+        }
+        std::array<PlateDecision, 8> plates{};
+        bool anyCoarse = false;
+        for (int i = 0; i < 8; ++i) {
+            plates[std::size_t(i)] = decidePlate(values, cx + (i & 1) * 2, cy + ((i >> 1) & 1) * 2,
+                                                 cz + (i >> 2) * 2);
+            anyCoarse = anyCoarse || plates[std::size_t(i)].kind != kPlateStride1;
+        }
+        // Nothing coarsened: eight exact plates hold 8 * 27 floats where one 5^3
+        // octant payload holds 125, and the node array disappears with them.
+        if (!anyCoarse) {
+            std::array<float, 125> exact;
+            gatherLattice<5>(values, cx, cy, cz, 1, exact);
+            adaptiveCounters.halfExact.fetch_add(1, std::memory_order_relaxed);
+            return describe(kHalfExact, palettes_->halves->intern(exact));
+        }
+        std::array<std::uint32_t, 8> children{};
+        for (int i = 0; i < 8; ++i) {
+            const PlateDecision& plate = plates[std::size_t(i)];
+            switch (plate.kind) {
+                case kConst:
+                    children[std::size_t(i)] = constant(plate.coarse[0]);
+                    break;
+                case kPlateStride2:
+                    adaptiveCounters.plateStride2.fetch_add(1, std::memory_order_relaxed);
+                    children[std::size_t(i)] = describe(kPlateStride2, palettes_->cells->intern(plate.coarse));
+                    break;
+                default:
+                    adaptiveCounters.plateStride1.fetch_add(1, std::memory_order_relaxed);
+                    children[std::size_t(i)] = describe(kPlateStride1, palettes_->plates->intern(plate.fine));
+                    break;
+            }
+        }
+        nodes_.push_back(children);
+        adaptiveCounters.splitHalves.fetch_add(1, std::memory_order_relaxed);
+        return describe(kNode, std::uint32_t(nodes_.size() - 1));
+    }
+    // Picks a plate's leaf and gathers its payload without touching any palette:
+    // a split half that turns out to be exact everywhere replaces all eight
+    // payloads with one, so interning them first would waste the memory the
+    // replacement is meant to save.
+    struct PlateDecision {
+        std::uint32_t kind{kPlateStride1};
+        std::array<float, 8> coarse{};
+        std::array<float, 27> fine{};
+    };
+    PlateDecision decidePlate(const std::vector<float>& values, int cx, int cy, int cz) const {
+        PlateDecision plate;
+        float value = 0.0f;
+        if (uniformLeaf(values, cx, cy, cz, 2, value)) {
+            plate.kind = kConst;
+            plate.coarse[0] = value;
+            return plate;
+        }
+        gatherLattice<2>(values, cx, cy, cz, 2, plate.coarse);
+        if (reproduces<2>(values, cx, cy, cz, 2, 2, plate.coarse)) {
+            plate.kind = kPlateStride2;
+            return plate;
+        }
+        // Stride 1 stores every sample of the plate, so it always fits.
+        gatherLattice<3>(values, cx, cy, cz, 1, plate.fine);
+        plate.kind = kPlateStride1;
+        return plate;
+    }
+
+    // Brick containing a sample. The chunk's top face sample belongs to the last
+    // brick, whose extent may be shorter than `side` cells.
+    int brickIndex(int coordinate) const { return std::min(coordinate / side, blocks_ - 1); }
+    std::size_t brick(int x, int y, int z) const {
+        return (std::size_t(brickIndex(z)) * blocks_ + std::size_t(brickIndex(y))) * blocks_
+             + std::size_t(brickIndex(x));
+    }
+    int local(int coordinate) const { return coordinate - brickIndex(coordinate) * side; }
+
+    int count_, cells_, blocks_;
+    double band_, tolerance_;
+    std::vector<std::uint32_t> tags_;
+    std::vector<std::array<std::uint32_t, 8>> roots_, nodes_;
+    std::vector<float> constants_;
+    std::shared_ptr<AdaptivePalettes> palettes_;
+    AdaptiveCellPalette::View cellsView_;
+    AdaptivePlatePalette::View platesView_;
+    AdaptiveHalfPalette::View halvesView_;
+};
+
+}  // namespace
+
 constexpr auto tileBitCounts = [] {
     std::array<std::uint8_t, 256> counts{};
     for (unsigned mask = 1; mask < counts.size(); ++mask)
@@ -1149,7 +1553,8 @@ bool isSampledDagField(const Storage& field) { return dynamic_cast<const HashDag
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
                                      bool morton, double spacing, Vec origin, const Planet* deferred, DagEncoding encoding,
                                      const std::shared_ptr<QuantPalette>& palette,
-                                     const std::shared_ptr<TilePalette>& tiles) {
+                                     const std::shared_ptr<TilePalette>& tiles,
+                                     const std::shared_ptr<AdaptivePalettes>& tilesAdaptive) {
     if (!deferred && !values.empty() && std::all_of(values.begin(), values.end(), [&](float v) { return v == values.front(); }))
         return std::make_unique<Constant>(values.front());
     switch (method) {
@@ -1170,6 +1575,12 @@ std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector
         // interned individually and single-value tiles/bricks fold away.
         case Method::TileQuant: {
             if (count > 9) return std::make_unique<TileQuant>(count, values, spacing, tiles);
+            return std::make_unique<Dense>(count, values, false);
+        }
+        // Adaptive float tiles: the same band, tag and palette machinery as
+        // TileQuant, but leaf extent and stride follow the local field.
+        case Method::TileAdaptive: {
+            if (count > 9) return std::make_unique<TileAdaptive>(count, values, spacing, tilesAdaptive);
             return std::make_unique<Dense>(count, values, false);
         }
         case Method::Vdb: {
