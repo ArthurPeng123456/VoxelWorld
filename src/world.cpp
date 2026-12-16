@@ -709,7 +709,11 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
                                             prior, samplingEpoch, adaptive, previousDag, dagEncoding_, quantPalette_,
                                             tilePalette_, adaptivePalettes_, !storageOnly_);
                 if (storageOnly_) continue;
-                built[i].chunk->indexMesh(adaptive != nullptr);
+                // Compact (packed 12 B vertices + 16-bit indices + ray groups) is
+                // a pure encoding win: every backend gets it, not only the global
+                // adaptive layout. indexMesh() keeps the raw triangles whenever the
+                // packed form would not be at least 10% smaller.
+                built[i].chunk->indexMesh(true);
                 built[i].collider = Physics::prepareTerrain(*built[i].chunk, batch.method);
             }
         });

@@ -269,12 +269,17 @@ public:
     using Payload = std::array<T, volume>;
 
 private:
-    // ~32 KiB per slab for bricks, 8 KiB for tiles: the tile palette sees far
-    // more interned payloads, so a 32-entry slab would thrash its slot table.
-    // Wider float payloads (3^3 corners, 108 B) drop to 256 so one slab stays
-    // near 27 KiB instead of 55 KiB.
-    static constexpr std::size_t slabBricks = side >= 8 ? 32 : (brickBytes >= 64 ? 256 : 512);
-    static constexpr int slabShift = slabBricks == 32 ? 5 : slabBricks == 256 ? 8 : 9;
+    // Keep slabs small for adaptive float payloads: those palettes often have
+    // few distinct slots, and a large fixed slab wastes more than it saves in
+    // pointer-table entries. Preserve the larger slabs for the established
+    // brick/tile palettes.
+    static constexpr std::size_t slabBricks = side >= 8 ? 32 : brickBytes >= 1024 ? 32
+        : brickBytes >= 256 ? 16 : brickBytes >= 64 ? 64 : brickBytes >= 32 ? 256 : 512;
+    static constexpr int slabShift = [] {
+        int shift = 0;
+        for (std::size_t count = slabBricks; count > 1; count >>= 1) ++shift;
+        return shift;
+    }();
     static_assert((std::size_t(1) << slabShift) == slabBricks);
     struct Slab { std::array<T, slabBricks * volume> values; };
 
