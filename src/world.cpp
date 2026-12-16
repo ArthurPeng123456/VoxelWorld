@@ -365,7 +365,10 @@ World::World(const Planet& planet, Method method, bool morton, double density, T
       adaptivePalettes_(std::make_shared<AdaptivePalettes>()),
       densityShift_(voxelDensityShift(density)), publishedDensityShift_(densityShift_),
       ecologyCollision_(ecologyCollision && planet.preset() == TerrainPreset::Ecology),
-      prepareTerrain_(std::move(prepareTerrain)), sdfThreads_(resolveSdfThreads(sdfThreads)) {}
+      prepareTerrain_(std::move(prepareTerrain)), sdfThreads_(resolveSdfThreads(sdfThreads)) {
+    // HashDAG and TileAdaptive are never planned by the 3D clipmap.
+    clipmapEnabled_ = !adaptiveStreaming();
+}
 
 SdfThreadStatus World::sdfThreadStatus() const {
     auto status = sdfThreads_;
@@ -394,7 +397,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         batch.clipmapEnabled = clipmapEnabled;
         batch.densityShift = densityShift;
         batch.lod0Cells = lod0Cells;
-        batch.method = clipmapEnabled ? method_ : Method::Dag;
+        batch.method = clipmapEnabled || method_ == Method::TileAdaptive ? method_ : Method::Dag;
         batch.stats.retireMs = retireMs;
         auto plannedForecast = forecast;
         if (global && sources.size()>invokerCount && planet_.preset()==TerrainPreset::Ecology)
@@ -416,9 +419,13 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         } else {
             const double radius = lodSideLength(lod0Cells, densityShift) / 2;
             const double step = std::min(radius / 2, gridChunkSize(densityShift));
-            const bool sameSettings = dag_ && !recoverPlan_ && densityShift == publishedDensityShift_ &&
+            // The layout parameters are unchanged, and whoever streams here (HashDAG
+            // through its index, TileAdaptive through its own planner) can reuse
+            // the published anchoring instead of recomputing every anchor.
+            const bool sameSettings = (dag_ || method_ == Method::TileAdaptive) && !recoverPlan_ &&
+                densityShift == publishedDensityShift_ &&
                 lod0Cells == publishedLod0Cells_ && dagRolling_ == rolling;
-            const bool budgeted = rolling && progressiveStreaming_ && invokerCount >= 16;
+            const bool budgeted = batch.method == Method::Dag && rolling && progressiveStreaming_ && invokerCount >= 16;
             nextSources.reserve(sources.size());
             for (std::size_t i = 0; i < sources.size(); ++i) {
                 Vec center = sources[i];
@@ -464,6 +471,10 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         const auto construction = Clock::now();
         build(batch, *layout, adaptive ? &*adaptive : nullptr);
         batch.stats.buildMs = milliseconds(construction);
+        // The world DAG indexes chunk fields of the adaptive layout: HashDAG leaves
+        // are its native nodes, and every other backend reuses it for its field
+        // interning. TileAdaptive keeps its payloads in the shared palettes but its
+        // chunk structure is deduplicated here as well.
         if (!clipmapEnabled && (!dag_ || !batch.build.empty() || !batch.remove.empty())) {
             const auto indexing = Clock::now();
             std::size_t addedFieldBytes = 0;
@@ -682,10 +693,21 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
             for (auto i = range.begin(); i != range.end(); ++i) {
                 const auto key = batch.build[i];
                 const auto previous = chunks.find(key);
+                // A chunk only survives as the previous generation of a rebuild inside
+                // the same planner: a clipmap window and an adaptive leaf with the
+                // same key are different lattices, so switching between the two
+                // planners reuses nothing. In the clipmap the method decides; in
+                // the adaptive layout the HashDAG leaf is the older generation and
+                // TileAdaptive keeps its own rebuilt chunks for reference.
+                const bool samePlanner = publishedClipmapEnabled_ == batch.clipmapEnabled;
+                const bool reusablePrior = batch.clipmapEnabled
+                    ? previousMethod == batch.method
+                    : batch.method == Method::Dag || batch.method == Method::TileAdaptive;
+                const auto* prior = previous != chunks.end() && samePlanner && reusablePrior
+                    ? previous->second.get() : nullptr;
                 built[i].chunk = buildChunk(planet_, layout, key, batch.method, morton_, built[i].stats,
-                                            previous == chunks.end() || previousMethod != batch.method ? nullptr : previous->second.get(),
-                                            samplingEpoch, adaptive, previousDag, dagEncoding_, quantPalette_, tilePalette_,
-                                            adaptivePalettes_, !storageOnly_);
+                                            prior, samplingEpoch, adaptive, previousDag, dagEncoding_, quantPalette_,
+                                            tilePalette_, adaptivePalettes_, !storageOnly_);
                 if (storageOnly_) continue;
                 built[i].chunk->indexMesh(adaptive != nullptr);
                 built[i].collider = Physics::prepareTerrain(*built[i].chunk, batch.method);
@@ -702,6 +724,8 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
         batch.stats.build.reusedTriangles += item.stats.reusedTriangles;
         batch.stats.build.reusedLodSamples += item.stats.reusedLodSamples;
         batch.stats.build.deferredSamples += item.stats.deferredSamples;
+        // The world DAG owns the field bytes of every indexed leaf (TileAdaptive
+        // included); the clipmap has no index, so its per-chunk store is counted here.
         chunk->fieldBytes = fieldSize(*chunk, batch.clipmapEnabled);
         batch.stats.stagingBytes += chunkMetadata + chunk->fieldBytes + chunk->meshMemoryBytes()
                                  + Physics::preparedTerrainBytes(item.collider);

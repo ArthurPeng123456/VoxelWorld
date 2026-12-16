@@ -276,6 +276,7 @@ class Storage {
 - **粒度**：brick 固定 8 格（9 个采样），保证一个 cell 的 8 个角点读不会跑出 brick；叶子里先按 4 格八分区（half）走阶梯——`stride4` 只存 2³ 个角点（32 B），`stride2` 存 3³（108 B）；两者都不过判据时下沉到 2 格板（plate），板优先 `stride2`（32 B，29 个 float→见下）；实在不行才逐样本 `stride1`（27 个 float，108 B）。全部 8 个板都要逐样本时，改用整个 half 的 5³=125 float（500 B），比 8×27 更省，同时省掉一层 node。
 - **负载与调色板**：负载是 float 原值，没有量化步长；三套世界级调色板分别存 2³（32 B）、3³（108 B）、5³（500 B）三种形状，按位精确相等 intern。因为 float 位模式几乎不重复，实测去重率是 0%（这与 TileQuant 的 59.8% 相反），压缩完全来自“叶子变粗”，不是来自跨块重复。
 - **接受判据**：`|三线性重建 − 实测| ≤ tolerance` **且** 符号必须一致。符号这一条不能省：细脊上 0.02 格的幅度误差会把零面挪掉，Marching Cubes 的拓扑就变了。`tolerance = 0.02 × 间距`（`--tileadaptive-tolerance` 可调，0 表示逐样本精确）。
+- **为什么默认 0.02 而不是 0.05**：0.05 能把字段内存压到 63.8 MiB（低于 TileQuant），但代价是碰撞误差升到 5% 格（1 m 间距下 5 cm、0.05 个体素），而且实测三角形数相对 Grid 的偏移也会变大。0.02 落在“位移误差小于 0.02 体素、Marching Cubes 拓扑与 Dense 几乎一致”的位置，同时字段已经从 brick 的 187.8 降到 143.6 MiB，属于保留精度前提下的稳健档位；要更省可以按场景显式传 `--tileadaptive-tolerance 0.05`。
 - **读路径**：1 次块标签 + 至多 2 层描述符下降 + 1 次负载读取，`latticeValue` 用 stride 参数做三线性插值（`stride=1` 时退化为直接索引）。
 - **代价**：`corners()` 必须按 8 个角点逐个采样——cell 在 brick 的最后一个局部坐标处，远端角点落在邻居 brick 里，而邻居可能只有 `±band` 标签。这是实现期实测踩到的问题（8 个角点整块返回 `-band`），与 Quant／TileQuant 的做法一致。
 - **内存实测**（classic、1 m、range=128、2 invoker、`--memory-test --memory-kind voxel`）：tolerance 0 / 0.02 / 0.05 / 0.1 格 → 234.6 / 143.6 / 63.8 / 38.1 MiB；同场 brick 187.8、quant 96.8、tilequant 71.3、dag 499.4 MiB。逐样本精确（tolerance=0）时，精确 half 要存 1.95 float/格，反而比 Dense 的 brick 后端更占内存——这个后端只在“能接受几十分之一格偏差”时才划算，设计上不该被说成无损更省。

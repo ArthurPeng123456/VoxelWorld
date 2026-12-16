@@ -780,11 +780,13 @@ public:
     static constexpr int side = 8;  // cells per brick edge
 
     TileAdaptive(int count, const std::vector<float>& values, double spacing,
-                 const std::shared_ptr<AdaptivePalettes>& palettes)
+                 const std::shared_ptr<AdaptivePalettes>& palettes, const Planet* deferred = nullptr,
+                 Vec origin = {})
         : count_(count), cells_(count - 1), blocks_(std::max(1, (count - 1 + side - 1) / side)),
           band_(std::max(2.0 * spacing, std::sqrt(3.0) * spacing + 0.04)),
           tolerance_(spacing * tileAdaptiveToleranceRatio),
-          palettes_(palettes ? palettes : std::make_shared<AdaptivePalettes>()) {
+          palettes_(palettes ? palettes : std::make_shared<AdaptivePalettes>()),
+          deferred_(deferred), origin_(origin), spacing_(spacing) {
         const std::size_t blockSlots = std::size_t(blocks_) * blocks_ * blocks_;
         // A band brick emits at most eight payloads (one per half), so the plan is
         // the same reference count Quant uses, and the palette turns it into slots
@@ -793,6 +795,23 @@ public:
         palettes_->plates->reserveForReferences(blockSlots * 8);
         palettes_->halves->reserveForReferences(blockSlots);
         tags_.assign(blockSlots, tagOutside);
+        if (values.size() == 1) {
+            // Whole-chunk constant. In the adaptive layout a chunk the narrow band
+            // deferred is one certified sign (an infinity) rather than a distance,
+            // so it must not be collapsed into Constant: the sign is kept and the
+            // sample is resolved through the planet on read, exactly as HashDAG
+            // resolves its uniform infinity.
+            constants_.push_back(values.front());
+            tags_.assign(blockSlots, tagUniform);
+            cellsView_ = palettes_->cells->view();
+            platesView_ = palettes_->plates->view();
+            halvesView_ = palettes_->halves->view();
+            adaptiveCounters.uniformBricks.fetch_add(blockSlots, std::memory_order_relaxed);
+            adaptiveCounters.constants.fetch_add(1, std::memory_order_relaxed);
+            adaptiveCounters.localBytes.fetch_add(tags_.capacity() * sizeof(std::uint32_t) + sizeof(float),
+                                                  std::memory_order_relaxed);
+            return;
+        }
         for (int z = 0; z < count_; ++z) for (int y = 0; y < count_; ++y) {
             for (int x = 0; x < count_; ++x) {
                 if (std::abs(values[linear(count_, x, y, z)]) <= float(band_)) tags_[brick(x, y, z)] = pending;
@@ -849,16 +868,12 @@ public:
                                               - sizeof(*this), std::memory_order_relaxed);
     }
 
-    float get(int x, int y, int z) const override {
-        const std::uint32_t tag = tags_[brick(x, y, z)];
-        if (tag & tagUniform) return constants_[tag & tagIndexMask];
-        if ((tag & tagRoot) == 0) return (tag == tagInside ? -1.0f : 1.0f) * float(band_);
-        const int lx = local(x), ly = local(y), lz = local(z);
-        const auto& root = roots_[tag & tagIndexMask];
-        const int hx = lx >= 4, hy = ly >= 4, hz = lz >= 4;
-        return sampleLeaf(root[std::size_t(hx | (hy << 1) | (hz << 2))],
-                          lx - 4 * hx, ly - 4 * hy, lz - 4 * hz);
-    }
+    float get(int x, int y, int z) const override { return resolve(raw(x, y, z), Key{x, y, z}); }
+
+    // The stored value without the deferred fallback: a sample the narrow band
+    // deferred reads back as a signed infinity, which is the only thing the
+    // field knows about it until someone asks for the distance.
+    float cachedSample(int x, int y, int z) const override { return raw(x, y, z); }
 
     std::array<float, 8> corners(Key p) const override {
         // A cell at the last local coordinate of a brick has its far corners in the
@@ -881,6 +896,59 @@ public:
     }
     double band() const { return band_; }
 
+    // Structural identity for the world index. Payload slots are canonical for
+    // their content because the AdaptivePalettes are world-wide, so a leaf is
+    // identified by its kind and slot; a node recurses into its eight children.
+    // Only a deferred chunk is position dependent: its stored infinities resolve
+    // through the planet at this chunk's lattice, exactly like HashDAG.
+    std::size_t hash() const {
+        // A field is immutable once built, so the walk over its bricks runs once.
+        if (!hashed_) {
+            std::size_t value = 0xcbf29ce484222325ULL;
+            const auto mix = [&value](std::uint64_t word) { value = (value ^ word) * std::size_t(0x100000001b3ULL); };
+            mix(std::uint64_t(count_));
+            mix(valueBits(float(band_)));
+            for (const std::uint32_t tag : tags_) {
+                mix(tag);
+                if (tag & tagUniform) mix(valueBits(constants_[tag & tagIndexMask]));
+                else if (tag & tagRoot) for (const auto child : roots_[tag & tagIndexMask]) mixLeaf(child, value);
+            }
+            cachedHash_ = value;
+            hashed_ = true;
+        }
+        if (!deferred_) return cachedHash_;
+        const std::hash<double> coordinateHash;
+        return cachedHash_ + coordinateHash(origin_.x) + 31 * coordinateHash(origin_.y) +
+            997 * coordinateHash(origin_.z) + coordinateHash(spacing_);
+    }
+
+    bool equals(const TileAdaptive& other) const {
+        if (this == &other) return true;
+        // Slots only name the same payload inside one arena.
+        if (palettes_ != other.palettes_) return false;
+        if (deferred_ != other.deferred_) return false;
+        if (deferred_ && (origin_.x != other.origin_.x || origin_.y != other.origin_.y ||
+                          origin_.z != other.origin_.z || spacing_ != other.spacing_)) return false;
+        if (count_ != other.count_ || valueBits(float(band_)) != valueBits(float(other.band_)) ||
+            tags_.size() != other.tags_.size()) return false;
+        for (std::size_t i = 0; i < tags_.size(); ++i) {
+            const std::uint32_t a = tags_[i], b = other.tags_[i];
+            const bool uniformA = (a & tagUniform) != 0, uniformB = (b & tagUniform) != 0;
+            if (uniformA != uniformB) return false;
+            if (uniformA) {
+                if (valueBits(constants_[a & tagIndexMask]) != valueBits(other.constants_[b & tagIndexMask])) return false;
+                continue;
+            }
+            const bool rootA = (a & tagRoot) != 0, rootB = (b & tagRoot) != 0;
+            if (rootA != rootB) return false;
+            if (!rootA) { if (a != b) return false; continue; }
+            const auto& ra = roots_[a & tagIndexMask];
+            const auto& rb = other.roots_[b & tagIndexMask];
+            for (std::size_t j = 0; j < 8; ++j) if (!sameLeaf(ra[j], other, rb[j])) return false;
+        }
+        return true;
+    }
+
 private:
     // Descriptor: three kind bits plus a 29-bit index into the payload pool or the
     // node table that the kind names.
@@ -894,6 +962,35 @@ private:
 
     static std::uint32_t describe(Kind kind, std::uint32_t index) {
         return std::uint32_t(kind) | (index << kindShift);
+    }
+    // -0 and +0 are the same distance, so they must hash and compare alike.
+    static std::uint32_t valueBits(float value) {
+        if (value == 0) value = 0;
+        std::uint32_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    }
+    // One leaf of the ladder, keyed by kind and either its constant value, its
+    // palette slot, or (for a split half) its eight children.
+    void mixLeaf(std::uint32_t desc, std::size_t& h) const {
+        const auto kind = Kind(desc & kindMask);
+        h = (h ^ std::uint64_t(kind)) * std::size_t(0x100000001b3ULL);
+        if (kind == kConst) h = (h ^ valueBits(constants_[desc >> kindShift])) * std::size_t(0x100000001b3ULL);
+        else if (kind == kNode) for (const auto child : nodes_[desc >> kindShift]) mixLeaf(child, h);
+        else h = (h ^ std::uint64_t(desc >> kindShift)) * std::size_t(0x100000001b3ULL);
+    }
+    bool sameLeaf(std::uint32_t desc, const TileAdaptive& other, std::uint32_t theirs) const {
+        const auto kind = Kind(desc & kindMask);
+        if (kind != Kind(theirs & kindMask)) return false;
+        if (kind == kConst) return valueBits(constants_[desc >> kindShift]) ==
+                                   valueBits(other.constants_[theirs >> kindShift]);
+        if (kind == kNode) {
+            const auto& mine = nodes_[desc >> kindShift];
+            const auto& rest = other.nodes_[theirs >> kindShift];
+            for (std::size_t i = 0; i < 8; ++i) if (!sameLeaf(mine[i], other, rest[i])) return false;
+            return true;
+        }
+        return (desc >> kindShift) == (theirs >> kindShift);
     }
     // Trilinear read of a corner lattice. stride 1 lands on a stored sample.
     static float latticeValue(const float* data, int n, int stride, int x, int y, int z) {
@@ -910,6 +1007,25 @@ private:
         const float low = lerp(lerp(base[0], base[1], tx), lerp(base[n], base[n + 1], tx), ty);
         const float high = lerp(lerp(base[plane], base[plane + 1], tx), lerp(base[plane + n], base[plane + n + 1], tx), ty);
         return lerp(low, high, tz);
+    }
+    // Signed distance as stored, before the deferred samples are resolved.
+    float raw(int x, int y, int z) const {
+        const std::uint32_t tag = tags_[brick(x, y, z)];
+        if (tag & tagUniform) return constants_[tag & tagIndexMask];
+        if ((tag & tagRoot) == 0) return (tag == tagInside ? -1.0f : 1.0f) * float(band_);
+        const int lx = local(x), ly = local(y), lz = local(z);
+        const auto& root = roots_[tag & tagIndexMask];
+        const int hx = lx >= 4, hy = ly >= 4, hz = lz >= 4;
+        return sampleLeaf(root[std::size_t(hx | (hy << 1) | (hz << 2))],
+                          lx - 4 * hx, ly - 4 * hy, lz - 4 * hz);
+    }
+    // The adaptive layout defers every sample the narrow band could certify by
+    // sign alone, so a stored infinity means "beyond the band on this side".
+    // Resolving it costs one analytic evaluation, exactly like HashDAG's
+    // exactSample; a NaN can only come from interpolating between two such
+    // certified samples of opposite sign and is resolved the same way.
+    float resolve(float value, Key p) const {
+        return deferred_ && !std::isfinite(value) ? deferred_->sdf(origin_ + asVec(p) * spacing_, spacing_) : value;
     }
     float sampleLeaf(std::uint32_t desc, int lx, int ly, int lz) const {
         for (;;) {
@@ -984,6 +1100,14 @@ private:
             if (!withinChunk(cx + x, cy + y, cz + z)) continue;
             const float actual = sampleValue(values, cx + x, cy + y, cz + z);
             const float recon = latticeValue(payload.data(), N, stride, x, y, z);
+            if (!std::isfinite(actual)) {
+                // A deferred sample only knows its side of the surface, so a
+                // coarse leaf may reproduce anything that keeps that sign.
+                if (std::isfinite(recon) && (recon > 0.0f) != (actual > 0.0f)) return false;
+                continue;
+            }
+            // A leaf whose own corner is deferred cannot vouch for a real sample.
+            if (!std::isfinite(recon)) return false;
             if (!(std::abs(recon - actual) <= float(tolerance_))) return false;
             if (actual != 0.0f && (recon > 0.0f) != (actual > 0.0f)) return false;
         }
@@ -1087,6 +1211,13 @@ private:
     AdaptiveCellPalette::View cellsView_;
     AdaptivePlatePalette::View platesView_;
     AdaptiveHalfPalette::View halvesView_;
+    // Deferred narrow-band samples (adaptive layout only): the planet resolves a
+    // stored infinity at the lattice position this chunk's origin/spacing maps.
+    const Planet* deferred_;
+    Vec origin_;
+    double spacing_;
+    mutable std::size_t cachedHash_{};
+    mutable bool hashed_{};
 };
 
 }  // namespace
@@ -1533,9 +1664,15 @@ private:
 
 }  // namespace
 
+// Only HashDAG fields carry a structural identity to intern on. Everything else
+// (a dense or block store, or TileAdaptive with its own palette interning) is
+// identified by its address, so the world index never has to guess a layout it
+// cannot hash.
 std::size_t dagFieldHash(const Storage& field) {
     if (const auto* value = dynamic_cast<const Constant*>(&field)) return floatBits(value->value());
-    return dynamic_cast<const HashDag&>(field).hash();
+    if (const auto* dag = dynamic_cast<const HashDag*>(&field)) return dag->hash();
+    if (const auto* adaptive = dynamic_cast<const TileAdaptive*>(&field)) return adaptive->hash();
+    return std::hash<const Storage*>()(&field);
 }
 
 bool sameDagField(const Storage& a, const Storage& b) {
@@ -1544,8 +1681,12 @@ bool sameDagField(const Storage& a, const Storage& b) {
         const auto* other = dynamic_cast<const Constant*>(&b);
         return other && floatBits(value->value()) == floatBits(other->value());
     }
+    if (const auto* adaptive = dynamic_cast<const TileAdaptive*>(&a)) {
+        const auto* other = dynamic_cast<const TileAdaptive*>(&b);
+        return other && adaptive->equals(*other);
+    }
     const auto* other = dynamic_cast<const HashDag*>(&b);
-    return other && dynamic_cast<const HashDag&>(a).equals(*other);
+    return other && dynamic_cast<const HashDag*>(&a) && dynamic_cast<const HashDag&>(a).equals(*other);
 }
 
 bool isSampledDagField(const Storage& field) { return dynamic_cast<const HashDag*>(&field) != nullptr; }
@@ -1580,7 +1721,11 @@ std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector
         // Adaptive float tiles: the same band, tag and palette machinery as
         // TileQuant, but leaf extent and stride follow the local field.
         case Method::TileAdaptive: {
-            if (count > 9) return std::make_unique<TileAdaptive>(count, values, spacing, tilesAdaptive);
+            // A deferred chunk has no dense form (it answers through the planet),
+            // and its whole-chunk constant is an infinity, so those two cases go
+            // through the adaptive store instead of Dense.
+            if (count > 9 || deferred) return std::make_unique<TileAdaptive>(count, values, spacing, tilesAdaptive,
+                                                                           deferred, origin);
             return std::make_unique<Dense>(count, values, false);
         }
         case Method::Vdb: {

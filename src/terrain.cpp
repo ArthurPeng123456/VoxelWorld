@@ -1081,13 +1081,18 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
             return chunk;
         }
     }
-    if (method != Method::Dag) chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, nullptr,
-                                                          encoding, palette, tiles, tilesAdaptive);
+    // HashDAG and TileAdaptive both run in the adaptive layout, which defers the
+    // samples the narrow band can certify by sign alone: their field is built from
+    // the finished sample buffer at the very end, once meshing has classified it.
+    // Every clipmap backend instead stores right here, before Marching Cubes.
+    const bool deferredStorage = method == Method::Dag || method == Method::TileAdaptive;
+    if (!deferredStorage) chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, nullptr,
+                                                     encoding, palette, tiles, tilesAdaptive);
     stats.storageMs += milliseconds(start);
     start = Clock::now();
     const bool reuseInterior = priorStride == stride && previous->cells == cells && previous->rows.size() > 1 && previous->interiorMeshValid;
     const Chunk* previousMesh = reuseInterior ? previous : nullptr;
-    if (method == Method::Dag) {
+    if (deferredStorage) {
         // Marching Cubes scans the whole brick. The exact samples already in
         // this batch's scratch buffer avoid an octree lookup for every corner.
         if (buildMesh) meshChunkFrom(*chunk, true, previousMesh, [&](int x, int y, int z) {
@@ -1118,7 +1123,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     chunk->mesh.shrink_to_fit();
     chunk->interiorMesh.shrink_to_fit();
     stats.meshMs += milliseconds(start);
-    if (method == Method::Dag) {
+    if (deferredStorage) {
         start = Clock::now();
         if (narrowBand) {
             if (!hasCoarserEdge && !chunk->surfaceBounds) {

@@ -3383,7 +3383,7 @@ private:
         const auto* ecology = ecology_ ? ecology_->snapshot() : nullptr;
         const auto sdf = world_->sdfThreadStatus();
         std::ofstream report(opts_.captures / "stress-validation.txt");
-        report << "terrain=" << name(planet_.preset()) << "\nbackend=" << name(world_->clipmapEnabled() ? methods[method_] : Method::Dag)
+        report << "terrain=" << name(planet_.preset()) << "\nbackend=" << name(methods[std::size_t(method_)])
                << "\ndag_encoding=" << name(opts_.dagEncoding)
                << "\nsdf_threads_requested=" << sdf.requested << "\nsdf_threads_limit=" << sdf.limit
                << "\nsdf_threads_available=" << sdf.available << "\nsdf_worker_peak_published_while_moving=" << movingSdfWorkerPeak
@@ -3795,13 +3795,17 @@ private:
 
     void action(int command) {
         if (command >= Mesh && command <= TileAdaptive) {
-            if (!opts_.clipmap && command == Dag) return;
-            opts_.clipmap = true;
+            const auto method = methods[std::size_t(command - Mesh)];
+            // Only the clipmap backends need the 3D clipmap; HashDAG and
+            // TileAdaptive (and only those two) run in the global adaptive layout.
+            if (!opts_.clipmap && clipmapMethod(method)) return;
+            opts_.clipmap = clipmapMethod(method);
             if (method_ != command - Mesh) {
                 method_ = command - Mesh;
                 rebuild();
-            } else world_->setClipmapEnabled(true);
+            } else world_->setClipmapEnabled(opts_.clipmap);
         } else if (command == UseClipmap) {
+            if (!clipmapMethod(methods[std::size_t(method_)])) return;
             opts_.clipmap = !opts_.clipmap;
             world_->setClipmapEnabled(opts_.clipmap);
         } else if (command == Density) {
@@ -4388,7 +4392,12 @@ private:
         const bool meshBackend = world_->clipmapEnabled() && methods[method_] == Method::Mesh;
         overview << std::fixed << std::setprecision(1) << L"\r\n"
                  << (meshBackend ? L"Mesh AABB " : L"Voxel data ") << (meshBackend ? memory.meshAabb : memory.fields) / mib
-                 << L" MiB | CPU surface mesh " << memory.meshes / mib << L" MiB | Process RAM ";
+                 << L" MiB\r\nChunks by LOD: ";
+        for (int lod = 0; lod < lodCount; ++lod) {
+            if (lod) overview << L" | ";
+            overview << lod << L"=" << counts[lod];
+        }
+        overview << L"\r\nCPU surface mesh " << memory.meshes / mib << L" MiB | Process RAM ";
         if (haveProcessMemory)
             overview << process.WorkingSetSize / mib << L" MiB | Commit " << process.PrivateUsage / mib << L" MiB";
         else overview << L"N/A";
@@ -4600,7 +4609,10 @@ private:
     std::wstring terrainModeLabel() const {
         const wchar_t* dagMode = opts_.dagEncoding == DagEncoding::Scomdag ? L"SCom DAG" :
                                  opts_.dagEncoding == DagEncoding::Ssvdag ? L"SSVDAG" : L"SVDAG";
-        if (!world_->clipmapEnabled()) return std::wstring(L"Adaptive HashDAG / ") + dagMode;
+        if (!world_->clipmapEnabled())
+            return methods[std::size_t(method_)] == Method::Dag
+                ? std::wstring(L"Adaptive HashDAG / ") + dagMode
+                : std::wstring(methodLabels[std::size_t(method_)]) + L" / adaptive layout";
         if (methods[method_] == Method::Dag) return std::wstring(dagMode) + L" + 3D Clipmap";
         return std::wstring(methodLabels[method_]) + L" + 3D Clipmap";
     }
@@ -4608,8 +4620,9 @@ private:
     void paintButton(const DRAWITEMSTRUCT& item) const {
         const int button = int(item.CtlID);
         const bool active = (button >= footerCommandFirst && button < footerCommandFirst + FooterPageCount &&
-                             button - footerCommandFirst == footerPage_) || button == (opts_.clipmap ? method_ + Mesh : Dag) ||
-                            (button == UseClipmap && opts_.clipmap) || (button == View && surface_) ||
+                             button - footerCommandFirst == footerPage_) || button == method_ + Mesh ||
+                            (button == UseClipmap && opts_.clipmap && clipmapMethod(methods[std::size_t(method_)])) ||
+                            (button == View && surface_) ||
                             (button == Tint && lodTint_) || (button == Ranges && showRanges_) ||
                             (button == Wireframe && wireframe_) || (button == Pause && paused_) ||
                             (button == Atmosphere && opts_.render.atmosphereEnabled) || (button == FreeView && freeView_) ||

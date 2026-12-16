@@ -231,6 +231,13 @@ private:
 // are appended rather than inserted.
 enum class Method { Mesh, Grid, Dag, Vdb, Brick, Quant, TileQuant, TileAdaptive };
 const char* name(Method method);
+// HashDAG and TileAdaptive carry their own adaptivity: they are built over the
+// global adaptive layout (the same octree the viewer calls "adaptive"), and are
+// never streamed through the 3D clipmap windows. Every other backend needs the
+// clipmap to pick its LOD levels, so it cannot run in the global layout.
+inline bool clipmapMethod(Method method) {
+    return method != Method::Dag && method != Method::TileAdaptive;
+}
 
 // Shared int16 payload palette for Quant backends.
 //

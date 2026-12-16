@@ -90,7 +90,13 @@ public:
     World(const Planet& planet, Method method, bool morton, double density = 1, TerrainPreparation prepareTerrain = {},
           DagEncoding dagEncoding = DagEncoding::Svdag, int sdfThreads = 0, bool ecologyCollision = true);
     SdfThreadStatus sdfThreadStatus() const;
-    void setClipmapEnabled(bool enabled) { clipmapEnabled_ = enabled; }
+    // The 3D clipmap is the LOD planner for the clipmap backends. HashDAG and
+    // TileAdaptive stream through the global adaptive layout instead, so asking
+    // for the clipmap on those two is ignored.
+    void setClipmapEnabled(bool enabled) { clipmapEnabled_ = enabled && !adaptiveStreaming(); }
+    // True when this world streams the global adaptive layout instead of clipmap
+    // windows, which is what HashDAG and TileAdaptive always do.
+    bool adaptiveStreaming() const { return method_ == Method::Dag || method_ == Method::TileAdaptive; }
     // Memory benchmark only: build sample storage and skip Marching Cubes plus
     // colliders, so a large invoker count measures the backend instead of
     // tripping over geometry that every backend would pay for identically.

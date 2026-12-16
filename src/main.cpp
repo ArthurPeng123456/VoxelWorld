@@ -74,6 +74,8 @@ void help() {
               << "  [--morton] [--global] [--obj] [--out DIRECTORY] [--capsule-stress]\n"
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
               << "  [--clipmap on|off] [--compare-terrain] (Grid + Clipmap vs adaptive HashDAG)\n"
+              << "                     off streams the global adaptive layout, which only dag and\n"
+              << "                     tileadaptive can drive; other schemes fall back to dag\n"
               << "  [--compare-casts] (Mesh BVH and Grid + Clipmap vs adaptive HashDAG on the same inputs)\n"
               << "                     combine with --scheme dag,brick,quant,tilequant to compare other sets\n"
               << "  [--resident-casts] (freeze viewer spawn points and measure casts after full LOD publication)\n"
@@ -228,7 +230,13 @@ Options options(int argc, char** argv) {
         }
         opts.global = true;
     } else if (!opts.clipmap.value_or(true)) {
-        opts.methods = {Method::Dag};
+        // The adaptive layout is the only planner without the 3D clipmap, and only
+        // HashDAG and TileAdaptive build their own adaptivity. Any other requested
+        // backend falls back to HashDAG, which is what this mode always measured.
+        opts.methods.erase(std::remove_if(opts.methods.begin(), opts.methods.end(),
+                                          [](Method method) { return clipmapMethod(method); }),
+                           opts.methods.end());
+        if (opts.methods.empty()) opts.methods = {Method::Dag};
         opts.global = true;
     }
     return opts;
@@ -552,7 +560,8 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
                  const QueryResults* meshReference, const QueryResults* fieldReference, std::ostream* capsuleReport) {
     Planet planet(opts.seed, opts.terrain);
     World world(planet, method, opts.morton, opts.voxelDensity, {}, opts.dagEncoding, opts.sdfThreads);
-    const bool clipmap = opts.compareTerrain ? method != Method::Dag : opts.clipmap.value_or(true);
+    const bool clipmap = opts.compareTerrain ? method != Method::Dag
+                                            : opts.clipmap.value_or(true) && clipmapMethod(method);
     world.setClipmapEnabled(clipmap);
     world.setLod0Cells(opts.lod0Cells);
     if (!opts.modelScene.empty()) world.setModelInstances(loadModelScene(opts.modelScene));
@@ -1543,7 +1552,7 @@ void selfTest() {
 
     const Vec oldPoint = first[0];
     const Vec newPoint = planet.surface(unit(oldPoint) * -1);
-    for (Method method : {Method::Grid, Method::Dag, Method::Vdb}) {
+    for (Method method : {Method::Grid, Method::Vdb}) {
         World world(planet, method, false);
         const auto probe = [&](Vec target) {
             const Vec up = unit(target);
@@ -1578,6 +1587,36 @@ void selfTest() {
               expired.first.state == Hit::State::Miss && expired.second.state == Hit::State::Miss,
               "casts use only the published camera coverage after a teleport");
         if (method == Method::Grid) verifyDensitySwitch(world, {}, false, newPoint);
+    }
+
+    // HashDAG and TileAdaptive have no clipmap windows: the camera is one more
+    // anchor in the adaptive layout, and a teleport must still swap the chunk set
+    // and its colliders.
+    for (Method method : {Method::Dag, Method::TileAdaptive}) {
+        World world(planet, method, false);
+        const auto probe = [&](Vec target) {
+            const Vec up = unit(target);
+            const Vec from = target + up * 500, to = target - up * 500;
+            return std::make_pair(world.physics.ray(from, to), world.physics.sweep(sampleShape(2, up), from, to));
+        };
+        auto before = world.update({}, false, oldPoint);
+        check(before.build.built > 0 && world.chunks.at(keyAt(oldPoint))->lod == 0,
+              "the camera alone can load LOD 0");
+        check(!world.clipmapEnabled() && world.clipmapWindows().empty(),
+              "adaptive layout backends never open a clipmap");
+        const auto a = probe(oldPoint);
+        check(a.first.state == Hit::State::Contact && a.second.state == Hit::State::Contact,
+              "camera footprint supports ray and capsule casts");
+        const auto after = world.update({}, false, newPoint);
+        check(after.build.removed > 0 && after.build.built > 0 && world.chunks.count(keyAt(oldPoint)) == 0,
+              "camera teleport publishes new chunks and removes expired chunks");
+        const auto b = probe(newPoint);
+        // Unlike a clipmap window the adaptive layout keeps the rest of the planet
+        // answerable at coarse LOD, so the old point still resolves; what must not
+        // survive the teleport is its fine coverage.
+        check(b.first.state == Hit::State::Contact && b.second.state == Hit::State::Contact &&
+              !world.hasFinestLod(oldPoint),
+              "casts use the published fine coverage after a teleport");
     }
 
     for (const auto& option : {std::make_pair(Method::Mesh, false), std::make_pair(Method::Grid, false),
@@ -1752,15 +1791,17 @@ struct MemoryRow {
     ProcessMemory process;
 
     std::size_t voxelBytes() const { return chunkFieldBytes + sharedFieldBytes + dagIndexBytes; }
-    // Unique payloads against the references that asked for them.
-    std::size_t uniquePayloads() const { return method == Method::Dag ? dagFields : sharedBricks; }
-    std::size_t payloadReferences() const { return method == Method::Dag ? dagFieldReferences : sharedReferences; }
+    // Unique payloads against the references that asked for them. A world DAG
+    // interns chunk fields for every adaptive-layout backend, TileAdaptive
+    // included, so its field counts are the ones that show content sharing.
+    std::size_t uniquePayloads() const { return dagFields ? dagFields : sharedBricks; }
+    std::size_t payloadReferences() const { return dagFields ? dagFieldReferences : sharedReferences; }
 };
 
 MemoryRow measureMemory(const Options& opts, Method method, int invokers, bool storageOnly) {
     Planet planet(opts.seed, opts.terrain);
     World world(planet, method, opts.morton, opts.voxelDensity, {}, opts.dagEncoding, opts.sdfThreads);
-    world.setClipmapEnabled(method != Method::Dag);
+    world.setClipmapEnabled(clipmapMethod(method));
     world.setLod0Cells(opts.lod0Cells);
     world.setStorageOnly(storageOnly);
     // Viewer spawn points, the same distribution --resident-casts uses.
