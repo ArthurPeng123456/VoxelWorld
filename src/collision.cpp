@@ -1216,4 +1216,8 @@ std::size_t Physics::meshAabbBytes() const {
     return impl_->meshAabbBytes;
 }
 
+std::size_t Physics::terrainChunkCount() const {
+    return impl_->fixed.size();
+}
+
 }  // namespace voxel

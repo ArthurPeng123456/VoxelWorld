@@ -118,6 +118,8 @@ public:
                        ClipmapForecast forecast = {});
     std::optional<WorldStats> pollUpdate(const std::function<bool()>& uploadReady = {});
     std::array<int, lodCount> lodCounts() const;
+    // Render triangles currently published per LOD level (snapshot histogram).
+    std::array<std::size_t, lodCount> lodTriangles() const;
     TerrainMemory terrainMemory() const;
     // Field payload that lives outside any single chunk: the world-wide Quant
     // palette. Chunk bytes() deliberately skip it, so any total that walks the
@@ -222,6 +224,9 @@ private:
 };
 
 std::vector<Vec> invokerPositions(const Planet& planet, int count, double frame);
+// Same call, but along the constant-speed great circles of the sweep benchmark:
+// frame is elapsed frames and metersPerFrame is the arc speed.
+std::vector<Vec> invokerOrbitPositions(const Planet& planet, int count, double frame, double metersPerFrame);
 std::array<Vec, 3> frameAt(Vec up);
 Shape sampleShape(int kind, Vec up);
 

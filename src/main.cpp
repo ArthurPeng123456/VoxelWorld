@@ -4,6 +4,7 @@
 #include "post_process.hpp"
 #include "invoker_navigation.hpp"
 #include "voxel_navigation.hpp"
+#include "sweep_test.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -37,6 +38,11 @@ namespace {
 
 namespace fs = std::filesystem;
 
+// Every backend in enum order, so --sweep-backend accepts a name or the numeric
+// order --scheme also uses.
+constexpr std::array methodsAll{Method::Mesh, Method::Grid, Method::Dag, Method::Vdb,
+                                Method::Brick, Method::Quant, Method::TileQuant, Method::TileAdaptive};
+
 struct Options {
     std::vector<Method> methods{Method::Mesh, Method::Grid, Method::Dag, Method::Vdb,
                                 Method::Brick, Method::Quant, Method::TileQuant, Method::TileAdaptive};
@@ -47,6 +53,7 @@ struct Options {
     int invokers{2};
     int queries{12};
     int bodies{48};
+    int shapesPerInvoker{21};
     int streamEvery{6};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
@@ -55,6 +62,13 @@ struct Options {
     int sdfThreads{};
     int residentDagMoves{};
     bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, help{}, capsuleStress{};
+    // --sweep-test / --sweep-stress: field backends against the mesh reference on a
+    // shared cast list.
+    bool sweepTest{}, sweepStress{};
+    int sweepBackend{-1};  // -1 = every field backend; 0..7 selects one Method
+    // Set only where the command line spoke, so the sweep defaults below can fill
+    // the gaps without overriding an explicit option.
+    bool invokersGiven{}, shapesGiven{}, framesGiven{}, terrainGiven{}, densityGiven{};
     std::optional<bool> clipmap;
     std::optional<double> castSpan;
     bool compareTerrain{}, compareMesh{}, residentCasts{}, residentDagCasts{};
@@ -73,6 +87,21 @@ void help() {
               << "  [--invokers N] [--queries N] [--bodies N] [--warmup N] [--stream-every N]\n"
               << "  [--morton] [--global] [--obj] [--out DIRECTORY] [--capsule-stress]\n"
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
+              << "  [--sweep-test] (sweep speed/mismatch/unresolved of each field backend vs mesh;\n"
+              << "                    --scheme narrows the backend set, defaults to all field backends;\n"
+              << "                    runs the 3D clipmap and the global adaptive layout separately\n"
+              << "                    unless --global or --clipmap on|off picks one; CSVs end in\n"
+              << "                    -clipmap/-global; reports LOD chunk histogram, render and\n"
+              << "                    collision triangle memory and their total;\n"
+              << "                    uses --invokers/--frames/--warmup/--stream-every/--voxel-density/--lod0-range,\n"
+              << "                    invokers orbit a great circle at 1.5 m/frame;\n"
+              << "                    defaults: --terrain volcanic --voxel-density 0.5 --invokers 500\n"
+              << "                              --shapes-per-invoker 2 --frames 1)\n"
+              << "  [--sweep-stress] (with --sweep-test: big tilted capsules over the tilted dive,\n"
+              << "                    grazing and cross-chunk boundary scenarios)\n"
+              << "  [--sweep-backend mesh|grid|dag|vdb|brick|quant|tilequant|tileadaptive] (with --sweep-test:\n"
+              << "                    measure that backend alone, no mesh pairing)\n"
+              << "  [--shapes-per-invoker N] (casts per invoker per frame; default 21, sweep default 2)\n"
               << "  [--clipmap on|off] [--compare-terrain] (Grid + Clipmap vs adaptive HashDAG)\n"
               << "                     off streams the global adaptive layout, which only dag and\n"
               << "                     tileadaptive can drive; other schemes fall back to dag\n"
@@ -150,10 +179,11 @@ Options options(int argc, char** argv) {
             }
             if (opts.methods.empty()) throw std::invalid_argument("Empty scheme list: " + method);
         } else if (arg == "--seed") opts.seed = number();
-        else if (arg == "--terrain") opts.terrain = parseTerrainPreset(next());
-        else if (arg == "--frames") opts.frames = bounded(1, 100000);
+        else if (arg == "--terrain") { opts.terrain = parseTerrainPreset(next()); opts.terrainGiven = true; }
+        else if (arg == "--frames") { opts.frames = bounded(1, 100000); opts.framesGiven = true; }
         else if (arg == "--warmup") opts.warmup = bounded(0, 10000);
-        else if (arg == "--invokers") opts.invokers = parseInvokerCount(next());
+        else if (arg == "--invokers") { opts.invokers = parseInvokerCount(next()); opts.invokersGiven = true; }
+        else if (arg == "--shapes-per-invoker") { opts.shapesPerInvoker = bounded(1, 1000); opts.shapesGiven = true; }
         else if (arg == "--queries") opts.queries = bounded(1, 10000);
         else if (arg == "--bodies") opts.bodies = bounded(0, 100000);
         else if (arg == "--stream-every") opts.streamEvery = bounded(1, 10000);
@@ -187,12 +217,26 @@ Options options(int argc, char** argv) {
             if (mode != "on" && mode != "off") throw std::invalid_argument("--clipmap requires on or off");
             opts.clipmap = mode == "on";
         }
-        else if (arg == "--voxel-density" || arg == "--density") opts.voxelDensity = parseVoxelDensity(next());
+        else if (arg == "--voxel-density" || arg == "--density") { opts.voxelDensity = parseVoxelDensity(next()); opts.densityGiven = true; }
         else if (arg == "--lod0-range") opts.lod0Cells = parseLod0Cells(next());
         else if (arg == "--obj") opts.obj = true;
         else if (arg == "--self-test") opts.selfTest = true;
         else if (arg == "--self-test-global") opts.selfTestGlobal = true;
         else if (arg == "--capsule-stress") opts.capsuleStress = true;
+        else if (arg == "--sweep-test") opts.sweepTest = true;
+        else if (arg == "--sweep-stress") { opts.sweepStress = true; opts.sweepTest = true; }
+        else if (arg == "--sweep-backend") {
+            const auto value = next();
+            int index = -1;
+            for (int candidate = 0; candidate < int(methodsAll.size()); ++candidate) {
+                if (value == name(methodsAll[std::size_t(candidate)]) ||
+                    value == std::to_string(candidate + 1)) index = candidate;
+            }
+            if (index < 0) throw std::invalid_argument(
+                "--sweep-backend requires mesh, grid, dag, vdb, brick, quant, tilequant or tileadaptive");
+            opts.sweepBackend = index;
+            opts.sweepTest = true;
+        }
         else if (arg == "--memory-test") opts.memoryTest = true;
         else if (arg == "--memory-kind") {
             const auto value = next();
@@ -557,7 +601,8 @@ struct QueryResults {
 };
 
 QueryResults run(const Options& opts, Method method, std::ostream& frames, std::ostream& summary, std::ostream& streaming,
-                 const QueryResults* meshReference, const QueryResults* fieldReference, std::ostream* capsuleReport) {
+                 const QueryResults* meshReference, const QueryResults* fieldReference, std::ostream* capsuleReport,
+                 std::ostream* bench) {
     Planet planet(opts.seed, opts.terrain);
     World world(planet, method, opts.morton, opts.voxelDensity, {}, opts.dagEncoding, opts.sdfThreads);
     const bool clipmap = opts.compareTerrain ? method != Method::Dag
@@ -596,6 +641,9 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
     QueryResults metrics;
     std::vector<double> steps, updates, changedUpdates, stationaryUpdates, changedSelect, changedFieldCpu, dagIndex;
     int totalBuilt = 0, totalRemoved = 0, maxContacts = 0;
+    std::size_t totalAddedTris = 0, totalRemovedTris = 0;
+    double updateTotalMs = 0;
+    int updateCount = 0;
     std::size_t peakCollision = memory.fields + memory.physics;
     std::size_t peakResident = memory.total(), peakOverlap = memory.total();
     std::size_t peakStaged = initial.stagingBytes, peakFields = memory.fields, peakMeshes = memory.meshes;
@@ -617,6 +665,10 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
             updates.push_back(stats.updateMs);
             totalBuilt += stats.build.built;
             totalRemoved += stats.build.removed;
+            totalAddedTris += stats.build.addedTriangles;
+            totalRemovedTris += stats.build.removedTriangles;
+            updateTotalMs += stats.updateMs;
+            ++updateCount;
             visited += stats.windowVisits;
             changedOwners += stats.changedOwners;
             peakOverlap = std::max(peakOverlap, memory.total() + stats.stagingBytes);
@@ -738,6 +790,28 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
             } else *capsuleReport << ",,";
             *capsuleReport << '\n';
         }
+    }
+    if (bench) {
+        const auto finalMemory = world.terrainMemory();
+        const auto lodChunks = world.lodCounts();
+        const auto lodTris = world.lodTriangles();
+        std::size_t renderTris = 0;
+        for (const auto& entry : world.chunks) renderTris += entry.second->triangleCount();
+        const std::size_t proxies = world.physics.terrainChunkCount();
+        std::string chunkHist, triHist;
+        for (int lod = 0; lod < voxel::lodCount; ++lod) {
+            if (lod) { chunkHist += ':'; triHist += ':'; }
+            chunkHist += std::to_string(lodChunks[lod]);
+            triHist += std::to_string(lodTris[lod]);
+        }
+        *bench << name(method) << ',' << opts.global << ',' << world.chunks.size() << ','
+               << renderTris << ',' << proxies << ','
+               << finalMemory.fields << ',' << finalMemory.physics << ',' << finalMemory.meshes << ','
+               << finalMemory.total() << ',' << finalMemory.metadata << ',' << finalMemory.meshAabb << ','
+               << totalBuilt << ',' << totalRemoved << ',' << totalAddedTris << ',' << totalRemovedTris << ','
+               << initial.updateMs << ',' << updateCount << ',' << updateTotalMs << ','
+               << (updateCount ? updateTotalMs / double(updateCount) : 0.0) << ','
+               << chunkHist << ',' << triHist << '\n';
     }
     return metrics;
 }
@@ -1749,6 +1823,106 @@ void selfTest() {
     std::cout << "All self-tests passed.\n";
 }
 
+// Standalone sweep benchmark entry (--sweep-test), a sibling of --self-test.
+// It reuses the streaming benchmark's own knobs (seed, terrain, voxel spacing,
+// LOD0 range, Morton order, invokers, frames, warmup, streaming interval): the
+// invokers walk their replay path, the clipmaps refresh on the same schedule as
+// run(), and every frame issues casts around where the invokers are at that
+// moment. Only the speed ratio, the state mismatches and the unresolved count are
+// reported; none of the invariance checks selfTest runs.
+//
+// The two streaming layouts are measured separately: the 3D clipmap (one window
+// stack per invoker) and the global adaptive layout (every LOD0 window in one
+// tree). --global or a --clipmap value pins one of them, otherwise both run and
+// each backend writes its own CSV, so the same backend can be compared across
+// layouts. HashDAG and TileAdaptive only exist in the global layout, so the
+// clipmap pass skips them instead of relabelling an identical run.
+void sweepTest(const Options& opts, bool stress, int backend, const fs::path& outputDir) {
+    SweepRunSettings settings;
+    settings.seed = opts.seed;
+    settings.terrain = opts.terrain;
+    settings.density = opts.voxelDensity;
+    settings.lod0Cells = opts.lod0Cells;
+    settings.morton = opts.morton;
+    settings.invokers = opts.invokers;
+    settings.shapesPerInvoker = opts.shapesPerInvoker;
+    settings.frames = opts.frames;
+    settings.warmup = opts.warmup;
+    settings.streamEvery = opts.streamEvery;
+
+    std::vector<bool> layouts;
+    if (opts.global) layouts = {true};
+    else if (opts.clipmap.has_value()) layouts = {*opts.clipmap ? false : true};
+    else layouts = {false, true};
+
+    const auto placement = stress ? SweepPlacement::CapsuleStress : SweepPlacement::Standard;
+    fs::create_directories(outputDir);
+    const std::string prefix = stress ? "sweep-stress-" : "sweep-test-";
+    std::cout << "Sweep benchmark (LOD0 spacing " << opts.voxelDensity << " m"
+              << (stress ? ", capsule stress scenarios" : "") << ", " << opts.invokers
+              << " invokers orbiting at 1.5 m/frame, " << opts.frames << " frames, terrain refreshed every "
+              << opts.streamEvery << " frames):\n";
+    // Without an explicit backend the sweep walks every field backend, in the same
+    // order --scheme lists them; --scheme narrows the set the usual way and Mesh is
+    // always the reference rather than a candidate.
+    std::vector<Method> backends;
+    if (backend >= 0 && backend < int(methodsAll.size())) {
+        backends.push_back(methodsAll[std::size_t(backend)]);
+    } else {
+        for (Method method : opts.schemeGiven ? opts.methods
+                                              : std::vector<Method>{Method::Grid, Method::Dag, Method::Vdb,
+                                                                    Method::Brick, Method::Quant, Method::TileQuant,
+                                                                    Method::TileAdaptive}) {
+            if (method != Method::Mesh) backends.push_back(method);
+        }
+    }
+    if (backends.empty()) backends.push_back(Method::Grid);
+
+    for (const bool global : layouts) {
+        settings.global = global;
+        const std::string suffix = global ? "-global" : "-clipmap";
+        std::cout << "Layout: " << sweepLayoutName(global) << '\n';
+        for (Method method : backends) {
+            // The adaptive backends inseparably stream the global layout; running
+            // them a second time under a clipmap label would be the same measurement.
+            if (!global && !clipmapMethod(method)) {
+                std::cout << "  " << name(method) << ": global-only backend, skipped in the clipmap pass\n";
+                continue;
+            }
+            // A single requested backend runs alone through measureSweep: one world is
+            // built, no mesh reference and no pairing, so only that scheme's sweeps are
+            // timed.
+            if (backends.size() == 1) {
+                const auto profile = measureSweep(settings, method, true, placement);
+                printSweepProfile(profile, std::cout);
+                const fs::path csvPath =
+                    outputDir / (prefix + std::string(name(method)) + suffix + ".csv");
+                std::ofstream csv(csvPath, std::ios::trunc);
+                if (!csv) throw std::runtime_error("Unable to write sweep CSV: " + csvPath.string());
+                writeSweepCsv(profile, csv);
+                const fs::path summaryPath =
+                    outputDir / (prefix + "summary-" + std::string(name(method)) + suffix + ".csv");
+                std::ofstream summaryCsv(summaryPath, std::ios::trunc);
+                if (!summaryCsv)
+                    throw std::runtime_error("Unable to write sweep summary CSV: " + summaryPath.string());
+                writeSweepSummaryCsv(profile, summaryCsv);
+                std::cout << "CSV: " << csvPath.string() << '\n';
+                std::cout << "Summary: " << summaryPath.string() << '\n';
+                continue;
+            }
+            const auto comparison = compareSweepToMesh(settings, method, true, placement);
+            printSweepComparison(comparison, std::cout);
+            const fs::path csvPath = outputDir / (prefix + std::string(name(method)) + suffix + ".csv");
+            std::ofstream csv(csvPath, std::ios::trunc);
+            if (!csv) throw std::runtime_error("Unable to write sweep CSV: " + csvPath.string());
+            writeSweepCsv(comparison, csv);
+            std::cout << "CSV: " << csvPath.string() << '\n';
+        }
+        std::cout.flush();
+    }
+    std::cout << "Sweep " << (backends.size() == 1 ? "measurement" : "comparison") << " finished.\n";
+}
+
 // Memory benchmark entry (--memory-test).
 //
 // One backend, one invoker count: build the clipmap once from a fresh planet and
@@ -1966,11 +2140,23 @@ void memoryTest(const Options& opts, const fs::path& outputDir, int kind) {
 int main(int argc, char** argv) {
     using namespace voxel;
     try {
-        const auto opts = options(argc, argv);
+        auto opts = options(argc, argv);
+        if (opts.sweepTest) {
+            // Silent options fall back to the sweep defaults; anything the command
+            // line set explicitly wins. One frame and two casts per invoker per
+            // frame keeps a default run short: at 21 shapes per invoker per frame one
+            // frame produces 2 fast backends and is a good absolute-speed reference.
+            if (!opts.terrainGiven) opts.terrain = TerrainPreset::Volcanic;
+            if (!opts.densityGiven) opts.voxelDensity = 0.5;
+            if (!opts.invokersGiven) opts.invokers = 500;
+            if (!opts.shapesGiven) opts.shapesPerInvoker = 2;
+            if (!opts.framesGiven) opts.frames = 1;
+        }
         if (opts.help) { help(); return 0; }
-        if (opts.selfTest || opts.selfTestGlobal) {
+        if (opts.selfTest || opts.selfTestGlobal || opts.sweepTest) {
             if (opts.selfTest) selfTest();
             if (opts.selfTestGlobal) selfTestGlobalTerrain();
+            if (opts.sweepTest) sweepTest(opts, opts.sweepStress, opts.sweepBackend, opts.output);
             return 0;
         }
         fs::create_directories(opts.output);
@@ -2005,6 +2191,10 @@ int main(int argc, char** argv) {
         auto frames = createFile(opts.output / "frames.csv");
         auto summary = createFile(opts.output / "summary.csv");
         auto streaming = createFile(opts.output / "streaming.csv");
+        auto bench = createFile(opts.output / "benchmark.csv");
+        bench << "scheme,global,chunks,render_tris,collision_proxies,field_bytes,physics_bytes,mesh_bytes,"
+                 "total_bytes,metadata_bytes,aabb_bytes,built_chunks,removed_chunks,added_tris,removed_tris,"
+                 "initial_ms,update_count,update_total_ms,update_avg_ms,lod_chunks,lod_tris\n";
         std::ofstream capsuleReport;
         if (opts.capsuleStress) {
             capsuleReport = createFile(opts.output / "capsule-cases.csv");
@@ -2031,13 +2221,14 @@ int main(int argc, char** argv) {
         for (Method method : opts.methods) {
             auto result = run(opts, method, frames, summary, streaming, reference ? &*reference : nullptr,
                               fieldReference ? &*fieldReference : nullptr,
-                              opts.capsuleStress ? &capsuleReport : nullptr);
+                              opts.capsuleStress ? &capsuleReport : nullptr, &bench);
             if (method == Method::Mesh) reference = std::move(result);
             else if (!fieldReference) fieldReference = std::move(result);
         }
         frames.close();
         summary.close();
         streaming.close();
+        bench.close();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

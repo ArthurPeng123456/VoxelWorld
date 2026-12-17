@@ -64,6 +64,8 @@ public:
     Hit terrainRay(Vec from, Vec to) const;
     std::size_t terrainBytes() const;
     std::size_t meshAabbBytes() const;
+    // Number of published terrain proxy entries (chunks registered for collision).
+    std::size_t terrainChunkCount() const;
 private:
     friend class World;
     void setTerrainSource(Method method, const TerrainDag* dag);

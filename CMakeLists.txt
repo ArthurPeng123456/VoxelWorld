@@ -141,7 +141,7 @@ function(voxel_warnings target)
     endif()
 endfunction()
 
-add_library(voxel_core STATIC src/terrain.cpp src/planet_geology.cpp src/alpine_drainage.cpp src/lod.cpp src/storage.cpp src/terrain_dag.cpp src/collision.cpp src/world.cpp src/voxel_models.cpp src/voxel_navigation.cpp src/ecology.cpp src/ecology_mesh.cpp src/ecology_shadow.cpp)
+add_library(voxel_core STATIC src/terrain.cpp src/planet_geology.cpp src/alpine_drainage.cpp src/lod.cpp src/storage.cpp src/terrain_dag.cpp src/collision.cpp src/world.cpp src/voxel_models.cpp src/voxel_navigation.cpp src/ecology.cpp src/ecology_mesh.cpp src/ecology_shadow.cpp src/sweep_test.cpp)
 target_compile_features(voxel_core PUBLIC cxx_std_17)
 if(MSVC)
     target_include_directories(voxel_core PRIVATE ${BULLET_INCLUDE_DIRS})

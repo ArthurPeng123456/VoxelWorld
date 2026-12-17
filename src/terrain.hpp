@@ -202,6 +202,11 @@ public:
     bool mayContainSurface(Box box) const;
     Vec surface(Vec direction) const { return direction * (planetRadius + elevation(direction)); }
     Vec invokerDirection(int index, double frame) const;
+    // Same starting axis as the sinusoid replay, but the angle grows without bound:
+    // the invoker keeps advancing in one direction at a constant arc speed, tracing
+    // a great circle instead of swinging back to its starting crater. Used by the
+    // sweep benchmark, which glides its invokers instead of oscillating them.
+    Vec invokerOrbitDirection(int index, double frame, double metersPerFrame) const;
 private:
     struct Crater { Vec axis; double width, depth, rim; };
     struct Impact { Vec axis, along; double width, depth, rim, peak; };
@@ -686,6 +691,8 @@ struct BuildStats {
     std::size_t reusedTriangles{};
     std::size_t reusedLodSamples{};
     std::size_t deferredSamples{};
+    // Render triangles staged into this update and retired with removed chunks.
+    std::size_t addedTriangles{}, removedTriangles{};
 };
 
 using Layout = std::map<Key, int>;

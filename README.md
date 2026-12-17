@@ -662,6 +662,42 @@ Mars、种子 42、`--lod0-range` 按间距取 128（0.0625 m）或 32（0.25 m�
 三点值得记住。第一，两个后端的每 Invoker 成本在 32→1000 之间基本不变（HashDAG 0.0625 m 是 69.1→67.3 MiB，TileQuant 0.25 m 是 17.7→16.2 MiB），说明这些窗口几乎不重叠，线性外推可信；实测峰值比稳态高 3 GiB 左右，是构建期新旧块并存。第二，去重率不随 Invoker 数上升：HashDAG 反而从 23.6% 掉到 22.3%（0.0625 m），TileQuant 稳定在 61%，即这套地形在 8 m LOD0 窗口下本来就没什么可复用的内容，省内存靠的是编码密度而不是重叠。第三，0.125 m 按 0.25 与 0.0625 之间插值约 24～26 MiB/Invoker，1000 个约 24 GiB、峰值接近 30 GiB，已贴着这台机器的上限，所以没有实跑，需要时报数按外推写。
 
 原始数据在 `out\cast-bench\memtest-0.0625-dag-n320\`、`memtest-0.25-dag-n448\`、`memtest-0.0625-tq-n256\`、`memtest-0.25-tq-n1000\`，各自的 `memory-test.csv` 与 `run.log` 保留完整列，退出码与耗时见 `out\cast-bench\memtest-progress.txt`。
+
+#### Sweep 测试（--sweep-test / --sweep-stress）
+
+`--sweep-test` 把同一批 ShapeCast 同时发给 mesh 后端和指定的场后端，只比较三件事：同一批 sweep 的耗时比、两者状态不一致的条数（contact/miss/unresolved）、以及配对命中时两个接触点的间距。它不跑自检里的一致性约束，也不写 `streaming.csv`，就是一份“这两个后端在同样地形、同样形状下答得一样快吗、答案差多少”的对照。
+
+- 两个布局分开测。`3D clipmap`（每个 Invoker 一套窗口）与 `global adaptive streaming`（全部 LOD0 窗口共用一棵树）是两套完全不同的加载与查询成本，所以默认两种布局各跑一遍；`--global` 只跑全局自适应，`--clipmap on|off` 只跑 clipmap。HashDAG 与 TileAdaptive 只存在于全局布局，clipmap 那一遍会跳过它们并在日志里标注，不会把同一次测量换个标签重复报。
+- 输出文件名带布局后缀：`sweep-test-<backend>-clipmap.csv`、`sweep-test-<backend>-global.csv`，同一个后端跨布局可以直接对表。
+- 统计口径与 `--memory-test` 一致：体素 = 各 chunk 字段 + 世界级调色板（或 HashDAG 载荷与索引），射线分组用的 `rows` 单独计；**渲染三角面**为各 chunk `meshMemoryBytes()` 之和（索引化顶点 + 索引），同时给出三角面数与每面字节数；**碰撞三角面**为 `world.physics.terrainBytes()`（物理侧三角形汤 + BVH，mesh 与场后端同一个口径），两者各自报 MiB 并给出 `render + collision` 合计。
+- 每次测量还会打印**逐级 LOD 的 chunk 个数**（`by LOD: 0=… 1=…`，只列有内容的层级），可以直接看出两种布局在各级窗口上的块数差异。每次运行的头行都标明 `terrain <mars|volcanic|…>`、`spacing` 与布局，并且把开关写成 `layout 3D clipmap (global=0)` / `layout global adaptive streaming (global=1)`，日志不必再猜是哪种模式。
+- `build phases` 行给出这次构建的时间去向（`World::update` 自己的计时器）：`sample` 程序化 SDF 采样、`storage` 编码成该后端的表示、`mesh` Marching Cubes + 索引打包、`physics` 发布阶段激活碰撞对象，最后是墙钟 `wall`。前四项是**各 worker 累加**，并行重叠时会大于墙钟。注意 mesh 的三角形拷贝与 BVH 建树发生在 `Physics::prepareTerrain` 里（worker 内），计入 `wall` 但不单列计数器，所以它体现为 mesh 与体素后端 `wall` 的差值，而不是 `physics` 那一列。
+- mesh 后端**同样从 SDF 生成**，只是不保留采样：`Method::Mesh` 把 65³ 个样本放在 worker 的 scratch 缓冲里、包一层 `Dense` 喂给 Marching Cubes，出完三角形就 `chunk->field.reset()`（`terrain.cpp:1162`），并传 `indexField=false` 跳过窄带 row mask 与 interior 索引。于是它 `voxel`/`rows` 都是 0、`storage` 只是一次 vector 拷贝、MC 也不用穿过 tag→palette 解码，这是它 `build` 往往比 TileQuant 短的原因；代价全部落在碰撞侧（三角形汤 + BVH，见 `collision` 那栏）。换句话说：mesh 拿内存换时间，体素后端拿时间换内存。
+- Invoker 沿大圆匀速 1.5 m/frame 前进，地形按 `--stream-every`（默认 6）帧刷新；`--shapes-per-invoker` 控制每个 Invoker 每帧的形状数，默认 2。
+
+```powershell
+# Sweep test：所有场后端 vs mesh，3D clipmap 与全局自适应各一遍
+voxel_world --sweep-test --out out\sweep-volcanic-test
+
+# 只跑 3D clipmap（或只跑全局自适应），并收窄到两个后端
+voxel_world --sweep-test --clipmap on --scheme grid,quant --out out\sweep-clipmap
+voxel_world --sweep-test --global --scheme dag,tilequant --out out\sweep-global
+
+# 单后端单独测量（不建 mesh 参照、不做配对），只统计该后端自己的 sweep
+voxel_world --sweep-test --sweep-backend tilequant --out out\sweep-tq-only
+
+# Sweep stress：大尺寸倾斜胶囊，三档边界场景（tilted / grazing / cross_chunk）
+voxel_world --sweep-stress --scheme grid --out out\sweep-volcanic-stress
+
+# 复现 Viewer 里 G/S 的默认参数（火星、0.0625 m、32 个 Invoker、2 形状、1 帧、warmup 6）
+voxel_world --sweep-test --terrain mars --voxel-density 0.0625 --invokers 32 `
+  --shapes-per-invoker 2 --frames 1 --warmup 6 --lod0-range 64 --out out\sweep-viewer
+```
+
+未显式指定的项回落到 sweep 默认值：`--terrain volcanic`、`--voxel-density 0.5`、`--invokers 500`、`--shapes-per-invoker 2`、`--frames 1`，`--warmup` 保持 6、`--stream-every` 保持 6、`--lod0-range` 保持 128；命令行给了什么就用什么。`--sweep-backend <名字|序号>` 只测一个后端，`--scheme` 收窄候选集合，mesh 始终是参照而不是候选。
+
+Viewer 里的两个按钮走同一套流程：`G` 是 sweep test，`S` 是 sweep stress（按钮 `Sweep [G]` / `Sweep stress [S]`）。默认**火星（Mars Craters）**、`0.0625 m` 边长、32 个 Invoker、LOD0 64；布局跟随窗口上的 `3D Clipmap` 开关——开着（默认）跑 clipmap，关掉则跑全局自适应，并把这一遍降到 `1 m` / LOD0 32：全局布局是整颗星球一棵树，块数按 `1/spacing²` 涨，0.0625 m 会到百 GiB 级（实测 0.5 m / 64 已需 2.6 GiB、单后端 86 s），所以页脚和报告里都会标出实际使用的地形与边长。对比在后台线程构建自己的两个世界，完成后自动跳到接触点间距最大的那个 cast，左/右方向键在所有 cast 间切换，`1`–`8` 换后端会立即重测；CSV 与命令行同名为 `sweep-test-<backend>-<clipmap|global>.csv`，stress 落在 `results\sweep-stress\sweep-stress-<backend>-<clipmap|global>.csv`。
+
 ### LOD 滚动实测
 
 以下是旧版 50 米基准的历史测量，不能用作当前米制网格的性能结果。Windows Release 下使用 VoxelField、`0.125×`（旧版 6.25 米）、512 米 LOD0 半径与逐级翻倍的范围。两名 Invoker 和跟随摄像机按同一路径连续移动 22 秒。LOD 更新耗时从提交后台请求计至体素与碰撞块发布，峰值只统计实际重建了分块的批次。

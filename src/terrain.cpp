@@ -334,6 +334,28 @@ Vec Planet::invokerDirection(int index, double frame) const {
     return axis * std::cos(angle) + tangent * std::sin(angle);
 }
 
+Vec Planet::invokerOrbitDirection(int index, double frame, double metersPerFrame) const {
+    Vec axis;
+    if (preset_ == TerrainPreset::Ecology) {
+        if (index >= 0 && std::size_t(index) < ecologySites_.size()) axis = ecologySites_[std::size_t(index)];
+        else {
+            const double z = 2 * std::fmod(std::abs(double(index)) * 0.75487766625, 1.0) - 1;
+            const double a = double(index) * 2.39996322973;
+            const double radius = std::sqrt(1 - z * z);
+            axis = {radius * std::cos(a), radius * std::sin(a), z};
+        }
+    } else {
+        axis = preset_ == TerrainPreset::Classic ? craters_[std::size_t(index) % craters_.size()].axis
+                                                  : impacts_[std::size_t(index) % impacts_.size()].axis;
+    }
+    const Vec reference = std::abs(axis.z) < 0.9 ? Vec{0, 0, 1} : Vec{0, 1, 0};
+    // Opposite orbit directions keep neighbouring invokers from tracing the same
+    // circle, exactly like the sinusoid replay they start from.
+    const Vec tangent = unit(cross(reference, axis)) * ((index % 2) == 0 ? 1.0 : -1.0);
+    const double angle = metersPerFrame * frame / planetRadius;
+    return axis * std::cos(angle) + tangent * std::sin(angle);
+}
+
 const char* name(Method method) {
     switch (method) {
         case Method::Mesh: return "mesh";

@@ -10,6 +10,7 @@
 #include "invoker_settings_dialog.hpp"
 #include "terrain_visibility.hpp"
 #include "voxel_navigation.hpp"
+#include "sweep_test.hpp"
 
 #include <commdlg.h>
 #include <shellapi.h>
@@ -22,6 +23,8 @@
 #include <fstream>
 #include <cstring>
 #include <iomanip>
+#include <mutex>
+#include <optional>
 #include <limits>
 #include <random>
 #include <sstream>
@@ -42,11 +45,11 @@ constexpr wchar_t viewportClass[] = L"VoxelWorldViewport";
 constexpr int footerHeight = 152;
 constexpr int cameraPanelWidth = 340;
 constexpr int cameraPanelHeight = 108;
-enum FooterPage { FooterOverview, FooterLod, FooterMemory, FooterRendering, FooterControls, FooterPageCount };
+enum FooterPage { FooterOverview, FooterLod, FooterMemory, FooterRendering, FooterControls, FooterSweep, FooterPageCount };
 constexpr int footerCommandFirst = 400;
 constexpr std::array<const wchar_t*, FooterPageCount> footerPageLabels{
-    L"Overview", L"LOD", L"Memory", L"Rendering", L"Controls"};
-constexpr std::array<int, FooterPageCount> footerPageWidths{88, 52, 82, 100, 88};
+    L"Overview", L"LOD", L"Memory", L"Rendering", L"Controls", L"Sweep"};
+constexpr std::array<int, FooterPageCount> footerPageWidths{88, 52, 82, 100, 88, 70};
 constexpr double pi = 3.14159265358979323846;
 constexpr double dt = 1.0 / 60.0;
 constexpr double defaultSurfaceDistance = 12.0;
@@ -68,7 +71,7 @@ Key terrainPage(Key chunk) {
 }
 
 enum Command { Mesh = 1, Grid, Dag, Vdb, Brick, Quant, TileQuant, TileAdaptive, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds,
-               RangeSettings, GraphicsSettings, InvokerOptions, UseClipmap, Density = 100, CameraTarget, TerrainStyle };
+               RangeSettings, GraphicsSettings, InvokerOptions, SweepTest, SweepStress, UseClipmap, Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
 constexpr std::array<ToolbarButton, UseClipmap> toolbarButtons{{
@@ -77,7 +80,8 @@ constexpr std::array<ToolbarButton, UseClipmap> toolbarButtons{{
     {L"Surface [F]", 104}, {L"LOD [L]", 72}, {L"Pause", 68}, {L"Drop [B]", 76}, {L"Reset", 56},
     {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Shadows [J]", 108},
     {L"Clouds [V]", 100},
-    {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}, {L"3D Clipmap", 108}
+    {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}, {L"Sweep [G]", 92},
+    {L"Sweep stress [S]", 132}, {L"3D Clipmap", 108}
 }};
 
 enum class FlightRoute { Forest, Alpine, Cloud };
@@ -528,6 +532,83 @@ Vec moveOnPlanet(const Planet& planet, Vec position, Vec tangent, double meters)
     return planet.surface(unit(unit(position) * std::cos(angle) + tangent * std::sin(angle)));
 }
 
+// Overlay primitives shared by the sweep inspection: a bare line, a minimal stroke
+// font (7-segment digits plus '-' and '.'), and the support radius of a shape along
+// a unit direction.
+void appendLine(std::vector<Vertex>& batch, Vec a, Vec b, std::uint32_t material) {
+    batch.push_back(vertex(a, {0, 0, 1}, material));
+    batch.push_back(vertex(b, {0, 0, 1}, material));
+}
+
+// Glyphs are laid out in the camera plane at the anchor, so coordinate labels stay
+// readable from any viewing angle.
+void appendStrokeText(std::vector<Vertex>& lines, Vec anchor, const std::wstring& text, double height, Vec right,
+                      Vec up, std::uint32_t material) {
+    const double width = height * 0.55;
+    const double advance = width + height * 0.26;
+    const double h2 = height * 0.5;
+    const auto cell = [&](double x, double y) { return anchor + right * x + up * y; };
+    double x = 0;
+    for (const wchar_t c : text) {
+        if (c == L' ') { x += advance * 0.7; continue; }
+        if (c == L'.') {
+            appendLine(lines, cell(x, 0), cell(x + width * 0.3, height * 0.06), material);
+            x += advance * 0.45;
+            continue;
+        }
+        int mask = 0;  // 1:A top, 2:B upper-right, 4:C lower-right, 8:D bottom,
+                       // 16:E lower-left, 32:F upper-left, 64:G middle
+        switch (c) {
+            case L'0': mask = 63; break;
+            case L'1': mask = 6; break;
+            case L'2': mask = 91; break;
+            case L'3': mask = 79; break;
+            case L'4': mask = 102; break;
+            case L'5': mask = 109; break;
+            case L'6': mask = 125; break;
+            case L'7': mask = 7; break;
+            case L'8': mask = 127; break;
+            case L'9': mask = 111; break;
+            case L'-': mask = 64; break;
+            default: x += advance * 0.4; continue;
+        }
+        if (mask & 1) appendLine(lines, cell(x, height), cell(x + width, height), material);
+        if (mask & 2) appendLine(lines, cell(x + width, height), cell(x + width, h2), material);
+        if (mask & 4) appendLine(lines, cell(x + width, h2), cell(x + width, 0), material);
+        if (mask & 8) appendLine(lines, cell(x, 0), cell(x + width, 0), material);
+        if (mask & 16) appendLine(lines, cell(x, h2), cell(x, 0), material);
+        if (mask & 32) appendLine(lines, cell(x, height), cell(x, h2), material);
+        if (mask & 64) appendLine(lines, cell(x, h2), cell(x + width, h2), material);
+        x += advance;
+    }
+}
+
+void appendNumberLabel(std::vector<Vertex>& lines, Vec point, const std::wstring& text, double height, Vec right,
+                       Vec up, std::uint32_t material) {
+    const double width = double(text.size()) * height * 0.81;
+    appendStrokeText(lines, point - right * (width * 0.5) + up * height * 0.35, text, height, right, up, material);
+}
+
+double shapeSupport(const Shape& shape, Vec direction) {
+    const double scale = length(direction);
+    if (scale < 1e-9) return 0;
+    const Vec d = direction / scale;
+    if (shape.kind == ShapeKind::Sphere) return shape.size.x;
+    if (shape.kind == ShapeKind::Capsule) return shape.size.x + std::abs(dot(d, shape.axes[2])) * shape.size.z;
+    return std::abs(dot(d, shape.axes[0])) * shape.size.x + std::abs(dot(d, shape.axes[1])) * shape.size.y +
+           std::abs(dot(d, shape.axes[2])) * shape.size.z;
+}
+
+// A sweep comparison running off the render thread: the App starts it, the frame
+// loop joins it once it is finished, and the result is then installed as the overlay.
+struct SweepJob {
+    std::thread thread;
+    std::mutex mutex;
+    std::optional<SweepComparison> result;
+    std::string error;
+    bool finished{};
+};
+
 class App {
 public:
     explicit App(Options options) : opts_(std::move(options)), planet_(opts_.seed, opts_.terrain), method_(opts_.method),
@@ -683,6 +764,7 @@ public:
                 const int value = std::exchange(pending_, 0);
                 action(value);
             }
+            if (sweepJob_) pollSweepTest();
             if (IsIconic(window_)) {
                 WaitMessage();
                 previous = Clock::now();
@@ -1383,7 +1465,466 @@ private:
                     if (chunk->lod == rangeDebugLod_) appendBox(chunk->box, chunk->lod);
             }
         }
+        if (sweepComparison_) appendSweepOverlay(lines, *sweepComparison_, camera());
         renderer_->setClipmapLines(lines);
+    }
+
+    // ---- sweep test / sweep stress ----------------------------------------
+    // The same cast list is issued on the mesh backend and on one field backend.
+    // The comparison runs off the render thread; once it reports back the overlay
+    // shows exactly one cast (worst contact gap first) and the Sweep footer page
+    // carries the tallies and the per-cast readout.
+
+    // Start pose is a muted steel path with end markers, the mesh answer is orange
+    // and the active backend's answer is cyan, each as a marker plus a floating
+    // world-coordinate label.
+    void appendSweepOverlay(std::vector<Vertex>& lines, const SweepComparison& comparison,
+                            const Camera& view) const {
+        if (sweepRanked_.empty()) return;
+        const SweepCastSample& cast = comparison.casts[focusedSweepCast()];
+        const double marker = std::max(1.0, 1.4 * comparison.density);
+        const auto startTint = color({0.42, 0.50, 0.66}, 255);
+        const auto meshTint = color({1.0, 0.55, 0.12}, 255);
+        const auto fieldTint = color({0.15, 0.85, 1.0}, 255);
+        const Vec right = unit(view.right), up = unit(view.up);
+        appendLine(lines, cast.from, cast.to, color({0.88, 0.90, 0.95}, 255));
+        appendContactMarker(lines, cast.from, marker, startTint, {});
+        const double labelHeight = std::max(0.6, 0.030 * length(cast.to - cast.from));
+        std::wostringstream text;
+        text << std::fixed << std::setprecision(0);
+        if (cast.mesh.state == Hit::State::Contact) {
+            appendContactMarker(lines, cast.mesh.position, marker, meshTint, cast.mesh.normal);
+            text.str(L"");
+            text << cast.mesh.position.x << L" " << cast.mesh.position.y << L" " << cast.mesh.position.z;
+            appendNumberLabel(lines, cast.mesh.position, text.str(), labelHeight, right, up, meshTint);
+        }
+        if (cast.field.state == Hit::State::Contact) {
+            appendContactMarker(lines, cast.field.position, marker, fieldTint, cast.field.normal);
+            text.str(L"");
+            text << cast.field.position.x << L" " << cast.field.position.y << L" " << cast.field.position.z;
+            appendNumberLabel(lines, cast.field.position + up * (labelHeight * 2.4), text.str(), labelHeight, right,
+                              up, fieldTint);
+        }
+        if (cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact)
+            appendLine(lines, cast.mesh.position, cast.field.position, color({1.0, 0.90, 0.20}, 255));
+    }
+
+    static void appendContactMarker(std::vector<Vertex>& lines, Vec point, double size, std::uint32_t material,
+                                    Vec normal) {
+        for (Vec axis : frameAt(unit(point))) appendLine(lines, point - axis * size, point + axis * size, material);
+        if (length(normal) > 1e-9) appendLine(lines, point, point + normal * (size * 2.5), material);
+    }
+
+    // One comparison runs at a time, off the render thread; the frame loop joins it
+    // and installs the overlay as soon as it reports back.
+    void startSweepTest(bool stress = false) {
+        if (sweepJob_) return;
+        sweepStressMode_ = stress;
+        const int method = method_;
+        // Mesh has no field reference, so the button always compares against one:
+        // with Mesh selected the reference pair becomes Grid vs Mesh.
+        const Method other = method == 0 ? Method::Grid : static_cast<Method>(method);
+        // Both buttons run the reference benchmark instead of mirroring the viewer's
+        // live settings, so the frontend and the command line measure the same thing:
+        //   voxel_world.exe --sweep-test --terrain mars --voxel-density 0.0625
+        //                   --invokers 32 --shapes-per-invoker 2 --frames 1 --lod0-range 64
+        // (with the 3D Clipmap switch off the pair becomes --global --voxel-density 1
+        // --lod0-range 32, see below.)
+        // --sweep-stress only swaps in the capsule boundary scenarios; the numbers are
+        // the same. The streaming layout follows the viewer's own 3D Clipmap switch, so
+        // pressing G/S compares the layout that is currently on screen; everything else
+        // (seed, Morton order, LOD0 range) follows the viewer too.
+        // The LOD0 range is capped so the adaptive backends stay inside a sane memory
+        // and time budget while the live world is still resident; both sides of the
+        // comparison share the cap, so the ratio is unaffected.
+        SweepRunSettings settings;
+        settings.seed = opts_.seed;
+        settings.terrain = TerrainPreset::Mars;
+        // 6.25 cm voxels are affordable in the clipmap layout (each invoker owns a
+        // short window stack) but not in the global adaptive layout, where the whole
+        // planet is one tree: chunk count grows with 1/spacing^2, so 16x finer voxels
+        // cost ~256x the 1 m run's few hundred MiB (measured: 0.5 m / 64 cells already
+        // takes 2.6 GiB and 86 s for one backend). The global pass therefore runs at
+        // 1 m with 32-cell LOD0 windows, and both the footer and the report say so.
+        settings.global = true;
+        settings.density = 0.0625;
+        settings.lod0Cells = lod0Cells_;
+        settings.morton = false;
+        settings.invokers = 16;
+        settings.shapesPerInvoker = 2;
+        settings.frames = 1;
+        settings.warmup = 6;  // CLI default; the listed options cover the rest
+        // Six frames at 1.5 m/frame is 9 m, negligible against the LOD0 window, so the
+        // job streams on the same cadence as the CLI instead of every frame.
+        settings.streamEvery = 6;
+        const auto placement = stress ? SweepPlacement::CapsuleStress : SweepPlacement::Standard;
+        sweepComparison_.reset();
+        sweepRanked_.clear();
+        sweepFocus_ = 0;
+        sweepReport_.clear();
+        refreshRanges();
+        auto job = std::make_shared<SweepJob>();
+        job->thread = std::thread([job, other, settings, placement] {
+            try {
+                auto comparison = compareSweepToMesh(settings, other, true, placement);
+                std::lock_guard<std::mutex> lock(job->mutex);
+                job->result = std::move(comparison);
+            } catch (const std::exception& error) {
+                std::lock_guard<std::mutex> lock(job->mutex);
+                job->error = error.what();
+            }
+            std::lock_guard<std::mutex> lock(job->mutex);
+            job->finished = true;
+        });
+        sweepJob_ = std::move(job);
+        updateFooter();
+    }
+
+    void pollSweepTest() {
+        if (!sweepJob_) return;
+        {
+            std::lock_guard<std::mutex> lock(sweepJob_->mutex);
+            if (!sweepJob_->finished) return;
+        }
+        if (sweepJob_->thread.joinable()) sweepJob_->thread.join();
+        std::optional<SweepComparison> comparison;
+        std::string error;
+        {
+            std::lock_guard<std::mutex> lock(sweepJob_->mutex);
+            comparison = std::move(sweepJob_->result);
+            error = sweepJob_->error;
+        }
+        sweepJob_.reset();
+        if (!comparison) {
+            MessageBoxA(window_, error.empty() ? "Sweep comparison failed" : error.c_str(), "Sweep test",
+                        MB_OK | MB_ICONERROR);
+            updateFooter();
+            return;
+        }
+        sweepReport_ = writeSweepReport(*comparison);
+        sweepComparison_ = std::move(comparison);
+        rankSweepCasts();
+        focusSweepCast();       // jump straight to the largest contact-point gap
+        reportSweepSummary(*sweepComparison_);
+        updateFooter();
+        selectFooterPage(FooterSweep);
+        SetFocus(viewport_);
+    }
+
+    static const wchar_t* sweepStateText(Hit::State state) {
+        return state == Hit::State::Contact ? L"hit"
+               : state == Hit::State::Unresolved ? L"unresolved" : L"miss";
+    }
+
+    // Where the backend's contact sits against the mesh surface: EA stopped short
+    // and floats above, PT pushed through, OK agrees within the slack.
+    static const wchar_t* sweepVerdict(const SweepCastSample& cast, double tolerance) {
+        if (cast.mesh.state != Hit::State::Contact || cast.field.state != Hit::State::Contact) return L"--";
+        const double normal = length(cast.mesh.normal);
+        if (normal < 1e-9) return L"OK";
+        const double gap = dot(cast.field.position - cast.mesh.position, cast.mesh.normal / normal);
+        if (std::abs(gap) <= tolerance) return L"OK";
+        return gap > 0 ? L"EA" : L"PT";
+    }
+
+    // Pairs of casts are ranked by the distance between the two contact points,
+    // largest first; the arrow keys walk down that list. Unpaired casts (mismatch /
+    // unresolved) land at the tail so browsing covers every result.
+    void rankSweepCasts() {
+        sweepRanked_.clear();
+        sweepFocus_ = 0;
+        if (!sweepComparison_) return;
+        const auto& casts = sweepComparison_->casts;
+        const auto gap = [](const SweepCastSample& cast) { return length(cast.field.position - cast.mesh.position); };
+        std::vector<std::size_t> paired, rest;
+        for (std::size_t i = 0; i < casts.size(); ++i) {
+            const auto& cast = casts[i];
+            (cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact ? paired : rest)
+                .push_back(i);
+        }
+        std::sort(paired.begin(), paired.end(), [&](std::size_t a, std::size_t b) {
+            return gap(casts[a]) > gap(casts[b]);
+        });
+        sweepRanked_ = paired;
+        sweepRanked_.insert(sweepRanked_.end(), rest.begin(), rest.end());
+    }
+
+    std::size_t focusedSweepCast() const {
+        if (sweepRanked_.empty()) return 0;
+        return sweepRanked_[std::min(sweepFocus_, sweepRanked_.size() - 1)];
+    }
+
+    // Frame the focused cast from a few metres away, looking at the midpoint of the
+    // two contact points, and switch to the free camera so the overlay is readable.
+    void focusSweepCast() {
+        if (!sweepComparison_ || sweepRanked_.empty()) return;
+        const SweepCastSample& cast = sweepComparison_->casts[focusedSweepCast()];
+        const bool paired = cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact;
+        const Vec point = paired ? (cast.mesh.position + cast.field.position) * 0.5
+                                 : cast.from + (cast.to - cast.from) * 0.5;
+        const Vec up = unit(point);
+        const Vec axis = unit(cross(up, cast.shape.axes[0]));
+        const double span = std::max(6.0, length(cast.to - cast.from));
+        const double distance = std::clamp(span * 0.35, 3.0, 40.0);
+        const Vec eye = point + up * (distance * 0.5) + axis * (distance * 0.8);
+        detachInvoker();
+        freeView_ = true;
+        flight_.reset(eye, unit(point - eye), up);
+        flightSpeed_ = std::clamp(distance * 2, 20.0, 400.0);
+        constrainFreeCamera();
+        refreshRanges();
+        updateFooter();
+    }
+
+    void stepSweepFocus(int delta) {
+        if (!sweepComparison_ || sweepRanked_.empty()) return;
+        const long count = long(sweepRanked_.size());
+        sweepFocus_ = std::size_t(((long(sweepFocus_) + delta) % count + count) % count);
+        focusSweepCast();
+    }
+
+    // Every cast of the comparison goes to CSV, so the per-cast contact distance can
+    // be inspected offline next to the drawn overlay.
+    std::filesystem::path writeSweepReport(const SweepComparison& comparison) const {
+        const bool stress = comparison.placement == SweepPlacement::CapsuleStress;
+        const std::string prefix = stress ? "sweep-stress-" : "sweep-test-";
+        // The stress report gets its own directory so it does not mix with the
+        // per-run test CSVs; the name stays terrain-neutral because the sweep
+        // defaults moved from volcanic to Mars.
+        std::filesystem::path directory;
+        if (stress) {
+            directory = std::filesystem::path("results") / "sweep-stress";
+            std::error_code ignored;
+            std::filesystem::create_directories(directory, ignored);
+        }
+        // The layout belongs in the name: the same backend measured with the 3D
+        // Clipmap switch on and off is two different runs, and the CLI benchmark
+        // already writes -clipmap/-global, so the viewer matches it.
+        const std::filesystem::path path =
+            directory / (prefix + std::string(name(comparison.other)) + (comparison.global ? "-global" : "-clipmap") +
+                         ".csv");
+        std::ofstream file(path, std::ios::trunc);
+        if (!file) return {};
+        writeSweepCsv(comparison, file);
+        return path;
+    }
+
+    // Memory is reported in the memory benchmark's terms: voxel storage is payloads
+    // plus the shared palette (or the HashDAG index), then the per-LOD chunk
+    // histogram, the render triangles the backend drew and the collision triangles its
+    // physics holds, and both triangle budgets summed.
+    static std::wstring storageLine(const wchar_t* label, const SweepStorage& storage) {
+        std::wostringstream line;
+        line << std::fixed << std::setprecision(2) << L"storage " << label << L": voxel "
+             << double(storage.voxelBytes()) / 1048576.0 << L" MiB (chunk " << double(storage.chunkFieldBytes) / 1048576.0
+             << L" + shared " << double(storage.sharedFieldBytes) / 1048576.0 << L" + dag "
+             << double(storage.dagIndexBytes) / 1048576.0 << L"), rows " << double(storage.rowBytes) / 1048576.0
+             << L" MiB\r\n  chunks " << storage.chunks << L" by LOD:";
+        // Only levels that hold chunks, so the per-LOD line stays readable.
+        int lastLod = 0;
+        for (int lod = 0; lod < lodCount; ++lod)
+            if (storage.lodChunks[std::size_t(lod)] > 0) lastLod = lod;
+        for (int lod = 0; lod <= lastLod; ++lod)
+            line << L' ' << lod << L'=' << storage.lodChunks[std::size_t(lod)];
+        line << L"\r\n  render triangles " << double(storage.renderTriangleBytes()) / 1048576.0 << L" MiB / "
+             << storage.triangles << L" tris, collision " << double(storage.collisionTriangleBytes()) / 1048576.0
+             << L" MiB, render + collision " << double(storage.geometryBytes()) / 1048576.0 << L" MiB\r\n"
+             << L"  all " << double(storage.allBytes()) / 1048576.0
+             << L" MiB (voxel + rows + render + collision)\r\n";
+        return line.str();
+    }
+
+    void reportSweepSummary(const SweepComparison& comparison) const {
+        std::ostringstream text;
+        text << std::fixed << std::setprecision(3) << name(comparison.other) << " vs mesh [sweep"
+             << (comparison.placement == SweepPlacement::CapsuleStress ? ", capsule stress]" : "]") << "\n"
+             << comparison.invokers << " invokers x " << comparison.castsPerFrame / std::max(1, comparison.invokers)
+             << " casts x " << comparison.frames << " frames, terrain refreshed every " << comparison.streamEvery
+             << " frames (" << comparison.terrainUpdates << " updates) = " << comparison.casts.size()
+             << " casts, terrain " << name(comparison.terrain) << ", spacing " << comparison.density << " m, layout "
+             << sweepLayoutName(comparison.global) << "\n"
+             << "build: mesh " << comparison.meshBuildMs << " ms, " << name(comparison.other) << ' '
+             << comparison.otherBuildMs << " ms\n"
+             << "build phases mesh: sample " << comparison.meshStats.build.sampleMs << " ms, storage "
+             << comparison.meshStats.build.storageMs << " ms, mesh " << comparison.meshStats.build.meshMs
+             << " ms, physics " << comparison.meshStats.physicsLoadMs << " ms (worker sums)\n"
+             << "build phases " << name(comparison.other) << ": sample "
+             << comparison.otherStats.build.sampleMs << " ms, storage " << comparison.otherStats.build.storageMs
+             << " ms, mesh " << comparison.otherStats.build.meshMs << " ms, physics "
+             << comparison.otherStats.physicsLoadMs << " ms (worker sums)\n"
+             << "streaming build+prepare: mesh " << comparison.meshBuildPrepareCalls << " calls, total "
+             << comparison.meshBuildPrepareMs << " ms, mean "
+             << (comparison.meshBuildPrepareCalls > 0 ? comparison.meshBuildPrepareMs / comparison.meshBuildPrepareCalls : 0.0)
+             << " ms/call; " << name(comparison.other) << ' ' << comparison.otherBuildPrepareCalls
+             << " calls, total " << comparison.otherBuildPrepareMs << " ms, mean "
+             << (comparison.otherBuildPrepareCalls > 0 ? comparison.otherBuildPrepareMs / comparison.otherBuildPrepareCalls : 0.0)
+             << " ms/call\n"
+             << "voxel storage mesh " << double(comparison.meshStorage.voxelBytes()) / 1048576.0 << " MiB (chunk "
+             << double(comparison.meshStorage.chunkFieldBytes) / 1048576.0 << " + shared "
+             << double(comparison.meshStorage.sharedFieldBytes) / 1048576.0 << " + dag "
+             << double(comparison.meshStorage.dagIndexBytes) / 1048576.0 << ") / " << name(comparison.other) << ' '
+             << double(comparison.otherStorage.voxelBytes()) / 1048576.0 << " MiB (chunk "
+             << double(comparison.otherStorage.chunkFieldBytes) / 1048576.0 << " + shared "
+             << double(comparison.otherStorage.sharedFieldBytes) / 1048576.0 << " + dag "
+             << double(comparison.otherStorage.dagIndexBytes) / 1048576.0 << "), rows "
+             << double(comparison.meshStorage.rowBytes) / 1048576.0 << " / "
+             << double(comparison.otherStorage.rowBytes) / 1048576.0 << " MiB\n"
+             << "render triangles mesh " << double(comparison.meshStorage.renderTriangleBytes()) / 1048576.0
+             << " MiB / " << name(comparison.other) << ' '
+             << double(comparison.otherStorage.renderTriangleBytes()) / 1048576.0 << " MiB, collision "
+             << double(comparison.meshStorage.collisionTriangleBytes()) / 1048576.0 << " / "
+             << double(comparison.otherStorage.collisionTriangleBytes()) / 1048576.0 << " MiB, render+collision "
+             << double(comparison.meshStorage.geometryBytes()) / 1048576.0 << " / "
+             << double(comparison.otherStorage.geometryBytes()) / 1048576.0 << " MiB\n"
+             << "all mesh " << double(comparison.meshStorage.allBytes()) / 1048576.0 << " MiB / "
+             << name(comparison.other) << ' ' << double(comparison.otherStorage.allBytes()) / 1048576.0
+             << " MiB (voxel + rows + render + collision)\n"
+             << "chunks by LOD mesh:";
+        const auto histogram = [&](const SweepStorage& storage) {
+            int lastLod = 0;
+            for (int lod = 0; lod < lodCount; ++lod)
+                if (storage.lodChunks[std::size_t(lod)] > 0) lastLod = lod;
+            std::ostringstream line;
+            for (int lod = 0; lod <= lastLod; ++lod) line << ' ' << lod << '=' << storage.lodChunks[std::size_t(lod)];
+            return line.str();
+        };
+        text << histogram(comparison.meshStorage);
+        text << "\nchunks by LOD " << name(comparison.other) << ':';
+        text << histogram(comparison.otherStorage);
+        text << '\n'
+             << "timing: mesh " << comparison.meshMicroseconds / 1000 << " ms, " << name(comparison.other) << ' '
+             << comparison.otherMicroseconds / 1000 << " ms, ratio "
+             << (comparison.meshMicroseconds > 0 ? comparison.otherMicroseconds / comparison.meshMicroseconds : 0.0)
+             << "x\n"
+             << "states mesh " << comparison.meshContact << '/' << comparison.meshMiss << '/'
+             << comparison.meshUnresolved << ", " << name(comparison.other) << ' ' << comparison.otherContact << '/'
+             << comparison.otherMiss << '/' << comparison.otherUnresolved << " (contact/miss/unresolved)\n"
+             << "mismatches " << comparison.mismatch << ", unresolved " << comparison.refusal << ", paired "
+             << comparison.paired << '\n'
+             << "contact point distance: mean " << comparison.meanPointDistance << " m, p95 "
+             << comparison.p95PointDistance << " m, max " << comparison.maxPointDistance << " m\n";
+        if (!sweepReport_.empty()) text << "csv: " << sweepReport_.string() << '\n';
+        MessageBoxA(window_, text.str().c_str(), "Sweep test", MB_OK | MB_ICONINFORMATION);
+    }
+
+    // The Sweep footer page: pass header with the inspected cast, the geometry of
+    // that cast (start, mesh answer M, backend answer S), the aggregate verdict over
+    // every cast and the keyboard/mouse help for this mode.
+    void appendSweepPage(std::wostream& out) const {
+        if (sweepJob_) {
+            out << L"Sweep comparison running" << (sweepStressMode_ ? L" (capsule stress)" : L"")
+                << L"\r\nThe background job builds its own worlds; the result installs here when it finishes.";
+            return;
+        }
+        if (!sweepComparison_) {
+            out << L"No sweep comparison yet.\r\n"
+                << L"G: sweep test (capsules ahead + towards the centre vs mesh)\r\n"
+                << L"S: sweep stress (big tilted capsules, three boundary scenarios)\r\n"
+                << L"Defaults: Mars craters, 0.0625 m voxels, 32 invokers, 2 shapes, 1 frame\r\n"
+                << L"Layout follows the 3D Clipmap switch: on = 0.0625 m / LOD0 64, off = global 1 m / LOD0 32\r\n"
+                << L"1-8: switch backend and revalidate\r\n"
+                << L"Left/Right: step through casts (contact gap descending, then unpaired)\r\n"
+                << L"Each run also writes a per-cast CSV (sweep-test-<backend>-<clipmap|global>.csv in the working\r\n"
+                << L"directory, stress runs under results\\sweep-stress\\).";
+            return;
+        }
+        static constexpr const wchar_t* shapeNames[] = {L"sphere", L"capsule", L"box"};
+        const auto& sweep = *sweepComparison_;
+        const auto& casts = sweep.casts;
+        const double tol = 0.75 * sweep.density;
+        double sumToi = 0, maxGap = 0, sumGap = 0;
+        int toiCount = 0, early = 0, penetrating = 0, exact = 0, init = 0;
+        for (const auto& cast : casts) {
+            if (cast.mesh.initial || cast.field.initial) ++init;
+            if (cast.mesh.state != Hit::State::Contact || cast.field.state != Hit::State::Contact) continue;
+            const double toi = std::abs(cast.mesh.fraction - cast.field.fraction) * length(cast.to - cast.from);
+            const double gap = length(cast.field.position - cast.mesh.position);
+            sumToi += toi;
+            maxGap = std::max(maxGap, gap);
+            sumGap += gap;
+            ++toiCount;
+            const auto verdict = sweepVerdict(cast, tol);
+            if (verdict[0] == L'E') ++early;
+            else if (verdict[0] == L'P') ++penetrating;
+            else ++exact;
+        }
+        const double meanToi = toiCount ? sumToi / toiCount : 0.0;
+
+        out << methodLabels[int(sweep.other)] << L" vs mesh";
+        if (sweep.placement == SweepPlacement::CapsuleStress) out << L" [capsule stress]";
+        out << L" | " << terrainLabels[int(sweep.terrain)] << L" | layout " << sweepLayoutName(sweep.global);
+        out << L" | " << sweep.frames << L" frames x " << sweep.castsPerFrame / std::max(1, sweep.invokers)
+            << L" casts = " << int(casts.size()) << L" casts, terrain refreshed every " << sweep.streamEvery
+            << L" frames (" << sweep.terrainUpdates << L" updates) | spacing " << std::fixed << std::setprecision(3)
+            << sweep.density << L" m\r\n";
+        out << L"build: mesh " << sweep.meshBuildMs << L" ms, " << name(sweep.other) << L' ' << sweep.otherBuildMs
+            << L" ms | timing: mesh " << sweep.meshMicroseconds / 1000 << L" ms, " << name(sweep.other) << L' '
+            << sweep.otherMicroseconds / 1000 << L" ms, ratio "
+            << (sweep.meshMicroseconds > 0 ? sweep.otherMicroseconds / sweep.meshMicroseconds : 0.0) << L"x\r\n";
+        out << L"states mesh " << sweep.meshContact << L"/" << sweep.meshMiss << L"/" << sweep.meshUnresolved
+            << L", " << name(sweep.other) << L' ' << sweep.otherContact << L"/" << sweep.otherMiss << L"/"
+            << sweep.otherUnresolved << L" (contact/miss/unresolved) | mismatches " << sweep.mismatch
+            << L", unresolved " << sweep.refusal << L", paired " << sweep.paired << L"\r\n";
+        out << L"contact point gap: mean " << sweep.meanPointDistance << L" m, p95 " << sweep.p95PointDistance
+            << L" m, max " << sweep.maxPointDistance << L" m, TOI p95 " << sweep.p95PathDistance << L" m\r\n"
+            << storageLine(L"mesh", sweep.meshStorage) << storageLine(methodLabels[int(sweep.other)], sweep.otherStorage);
+
+        if (sweepRanked_.empty()) {
+            out << L"\r\nnone of the casts could be paired | all " << int(casts.size()) << L" misses\r\n";
+        } else {
+            const auto& cast = casts[focusedSweepCast()];
+            const int perInvoker = std::max(1, sweep.shapesPerInvoker);
+            const double span = length(cast.to - cast.from);
+            out << L"\r\ncast " << sweepFocus_ + 1 << L"/" << sweepRanked_.size() << L" (frame " << cast.frame
+                << L", invoker " << cast.index / perInvoker + 1 << L", shape " << cast.index % perInvoker + 1 << L", "
+                << shapeNames[int(cast.shape.kind)] << L")";
+            if (cast.scenario >= 0) out << L" | scenario " << sweepScenarioNames[cast.scenario];
+            out << L"\r\nstart (" << std::fixed << std::setprecision(0) << cast.from.x << L' ' << cast.from.y << L' '
+                << cast.from.z << L") length " << span << L" m";
+            if (cast.mesh.state == Hit::State::Contact)
+                out << L"\r\nM (" << cast.mesh.position.x << L' ' << cast.mesh.position.y << L' ' << cast.mesh.position.z
+                    << L") toi " << std::setprecision(3) << cast.mesh.fraction * span << L" m";
+            else out << L"\r\nM " << sweepStateText(cast.mesh.state);
+            if (cast.field.state == Hit::State::Contact)
+                out << L"\r\nS (" << std::setprecision(0) << cast.field.position.x << L' ' << cast.field.position.y << L' '
+                    << cast.field.position.z << L") toi " << std::setprecision(3) << cast.field.fraction * span << L" m";
+            else out << L"\r\nS " << sweepStateText(cast.field.state);
+            if (cast.mesh.state == Hit::State::Contact && cast.field.state == Hit::State::Contact)
+                out << L"\r\ngap " << length(cast.field.position - cast.mesh.position) << L" m, toi difference "
+                    << std::abs(cast.mesh.fraction - cast.field.fraction) * span << L" m | " << sweepVerdict(cast, tol);
+            else
+                out << L"\r\nunpaired cast | " << sweepStateText(cast.mesh.state) << L" / "
+                    << sweepStateText(cast.field.state);
+            out << L"\r\nall " << int(casts.size()) << L" | worst gap " << maxGap << L" m | mean gap/path "
+                << sumGap / std::max(1, toiCount) << L"/" << meanToi << L" m | EA " << early << L" PT " << penetrating
+                << L" OK " << exact << L" init " << init;
+        }
+        out << L"\r\n\r\nLeft/Right: step through casts | 1-8: switch backend and revalidate | G/S: rerun";
+        if (!sweepReport_.empty()) out << L"\r\ncsv: " << sweepReport_.wstring();
+    }
+
+    // Solid poses for the inspected sweep cast: start pose muted steel, the mesh
+    // answer orange, the active backend's answer cyan. Real geometry, so the poses
+    // read as volumes instead of wireframe outlines.
+    //
+    // Hit::position is the *surface* point where the shape touches the terrain, not
+    // its centre, so the centre is lifted by the shape's support radius along the
+    // reported normal before the volume is drawn.
+    void appendSweepSolids() {
+        if (!sweepComparison_ || sweepRanked_.empty()) return;
+        const SweepCastSample& cast = sweepComparison_->casts[focusedSweepCast()];
+        const auto add = [&](Vec center, Vec tint) {
+            if (cast.shape.kind == ShapeKind::Box) appendBox(objects_, cast.shape, center, color(tint, 254));
+            else appendRound(objects_, cast.shape, center, color(tint, 253));
+        };
+        const auto resting = [&](const Hit& hit) {
+            const double normal = length(hit.normal);
+            const Vec outward = normal > 1e-9 ? hit.normal / normal : unit(hit.position);
+            return hit.position + outward * shapeSupport(cast.shape, outward);
+        };
+        add(cast.from, {0.42, 0.52, 0.68});
+        if (cast.mesh.state == Hit::State::Contact) add(resting(cast.mesh), {1.0, 0.55, 0.12});
+        if (cast.field.state == Hit::State::Contact) add(resting(cast.field), {0.15, 0.85, 1.0});
     }
 
     void buildObjects() {
@@ -1407,6 +1948,7 @@ private:
             appendBeacon(objects_, invokers_[i], 1.0, i == selected_);
             for (auto j = first; j < objects_.size(); ++j) objects_[j].motionId = (1ull << 63) | (i + 1);
         }
+        appendSweepSolids();
     }
 
     Camera camera() const {
@@ -3804,6 +4346,13 @@ private:
                 method_ = command - Mesh;
                 rebuild();
             } else world_->setClipmapEnabled(opts_.clipmap);
+            // Switching backend invalidates the old answer set: rerun the sweep
+            // comparison for the newly selected backend.
+            if (sweepComparison_ || sweepJob_) startSweepTest(sweepStressMode_);
+        } else if (command == SweepTest) {
+            startSweepTest(false);
+        } else if (command == SweepStress) {
+            startSweepTest(true);
         } else if (command == UseClipmap) {
             if (!clipmapMethod(methods[std::size_t(method_)])) return;
             opts_.clipmap = !opts_.clipmap;
@@ -4158,6 +4707,10 @@ private:
         else if (code == 'B') action(Drop);
         else if (code == 'R') action(Reset);
         else if (code == VK_SPACE) action(Pause);
+        else if (code == 'G') action(SweepTest);
+        else if (code == 'S') action(SweepStress);
+        else if (!sweepRanked_.empty() && (code == VK_RIGHT || code == VK_LEFT))
+            stepSweepFocus(code == VK_RIGHT ? 1 : -1);
         else if (code == VK_TAB) {
             SendMessageW(combo(CameraTarget), CB_SETCURSEL, (selected_ + 1) % invokers_.size() + 1, 0);
             action(CameraTarget);
@@ -4509,6 +5062,9 @@ private:
                  << L"\r\nF11 pick path endpoints | F12 clear path"
                  << L"\r\nStatus panel: wheel to scroll | Ctrl+A/C: select/copy | Esc: return to viewport";
         footerPages_[FooterControls] = controls.str();
+        std::wostringstream sweepInfo;
+        appendSweepPage(sweepInfo);
+        footerPages_[FooterSweep] = sweepInfo.str();
         refreshFooterText();
         RECT footer{};
         GetClientRect(window_, &footer);
@@ -4820,6 +5376,13 @@ private:
     std::map<InstanceId, ModelRenderPage> modelRenderPages_;
     double yaw_{0.13}, pitch_{0.16}, orbitDistance_{2.5 * planetRadius}, bearing_{0.42}, elevation_{0.90}, surfaceDistance_{defaultSurfaceDistance};
     double followDistance_{defaultFollowDistance};
+    // Sweep test / sweep stress state, installed by pollSweepTest().
+    bool sweepStressMode_{};
+    std::shared_ptr<SweepJob> sweepJob_;
+    std::optional<SweepComparison> sweepComparison_;
+    std::vector<std::size_t> sweepRanked_;
+    std::size_t sweepFocus_{};
+    std::filesystem::path sweepReport_;
 };
 
 }  // namespace

@@ -841,6 +841,7 @@ WorldStats World::publish(Batch batch) {
         --lodCounts_[old->second->lod];
         fieldBytes_ -= old->second->fieldBytes;
         meshBytes_ -= old->second->meshMemoryBytes();
+        batch.stats.build.removedTriangles += old->second->triangleCount();
         if (auto collider = physics.removeTerrain(key)) retiredColliders_.push_back(std::move(collider));
         retiredChunks_.insert(retiredChunks_.end(), chunks.extract(old));
         ++batch.stats.build.removed;
@@ -852,6 +853,7 @@ WorldStats World::publish(Batch batch) {
         ++lodCounts_[chunk.lod];
         fieldBytes_ += chunk.fieldBytes;
         meshBytes_ += chunk.meshMemoryBytes();
+        batch.stats.build.addedTriangles += chunk.triangleCount();
         const auto collider = batch.colliders.find(chunk.key);
         if (collider != batch.colliders.end()) physics.addTerrain(chunk, std::move(collider->second));
     }
@@ -977,6 +979,13 @@ std::array<int, lodCount> World::lodCounts() const {
     return lodCounts_;
 }
 
+std::array<std::size_t, lodCount> World::lodTriangles() const {
+    std::array<std::size_t, lodCount> triangles{};
+    for (const auto& entry : chunks)
+        triangles[entry.second->lod] += entry.second->triangleCount();
+    return triangles;
+}
+
 TerrainMemory World::terrainMemory() const {
     // Quant payloads live in one palette for the whole world; charging them once
     // here keeps every chunk's own bytes() free of double counting.
@@ -1015,6 +1024,14 @@ std::vector<Vec> invokerPositions(const Planet& planet, int count, double frame)
     std::vector<Vec> result;
     result.reserve(std::size_t(count));
     for (int i = 0; i < count; ++i) result.push_back(planet.surface(planet.invokerDirection(i, frame)));
+    return result;
+}
+
+std::vector<Vec> invokerOrbitPositions(const Planet& planet, int count, double frame, double metersPerFrame) {
+    std::vector<Vec> result;
+    result.reserve(std::size_t(count));
+    for (int i = 0; i < count; ++i)
+        result.push_back(planet.surface(planet.invokerOrbitDirection(i, frame, metersPerFrame)));
     return result;
 }
 
