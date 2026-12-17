@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brick / Quant / TileQuant 原理与内存对比</title>
+<style>
+  :root{
+    --bg:#16181d; --card:#1e2128; --card2:#232730; --line:#2e333d;
+    --text:#e6e9ee; --muted:#9aa3b0; --faint:#6c7684;
+    --teal:#3ec6b8; --teal-dim:#1f4a46; --amber:#e8a85c; --amber-dim:#4a3a22;
+    --red:#e07a7a; --green:#7cc47f; --mono:"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif}
+  .wrap{max-width:1120px;margin:0 auto;padding:32px 28px 64px}
+  header h1{font-size:26px;margin:0 0 8px}
+  header p{color:var(--muted);margin:0 0 4px}
+  .sub{color:var(--faint);font-size:12.5px}
+  nav{display:flex;gap:18px;flex-wrap:wrap;margin:22px 0 30px;padding-bottom:14px;border-bottom:1px solid var(--line)}
+  nav a{color:var(--muted);text-decoration:none;font-size:13px}
+  nav a:hover{color:var(--teal)}
+  section{margin:34px 0}
+  h2{font-size:19px;margin:0 0 6px}
+  h3{font-size:15px;margin:18px 0 8px}
+  .lead{color:var(--muted);max-width:820px}
+  .grid{display:grid;gap:16px}
+  .g3{grid-template-columns:repeat(3,1fr)}
+  .g2{grid-template-columns:repeat(2,1fr)}
+  @media(max-width:900px){.g3,.g2{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
+  .card h3{margin-top:0}
+  .tag{display:inline-block;font-size:11px;padding:2px 9px;border-radius:999px;margin-right:6px;letter-spacing:.02em}
+  .tag.teal{background:var(--teal-dim);color:var(--teal)}
+  .tag.amber{background:var(--amber-dim);color:var(--amber)}
+  .tag.red{background:#4a2626;color:var(--red)}
+  .tag.gray{background:#2b3038;color:var(--muted)}
+  .muted{color:var(--muted)}
+  .faint{color:var(--faint)}
+  code{font-family:var(--mono);font-size:12px;background:#14161a;padding:1px 5px;border-radius:5px;color:#c8d2dc}
+  .ref{color:var(--faint);font-size:11.5px}
+  table{border-collapse:collapse;width:100%;font-size:12.5px}
+  th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+  th:first-child,td:first-child{text-align:left}
+  th{color:var(--muted);font-weight:600;font-size:11.5px}
+  tr:nth-child(even) td{background:#1b1e24}
+  td.l{text-align:left}
+  .num{font-family:var(--mono)}
+  .good{color:var(--green)}
+  .bad{color:var(--red)}
+  .callout{border-left:3px solid var(--teal);background:var(--card2);border-radius:0 12px 12px 0;padding:14px 16px;margin:16px 0}
+  .callout.warn{border-left-color:var(--amber)}
+  .callout p{margin:6px 0}
+  ul{margin:8px 0;padding-left:20px}
+  li{margin:6px 0}
+  .kv{display:grid;grid-template-columns:150px 1fr;gap:4px 14px;font-size:12.5px}
+  .kv dt{color:var(--muted)}
+  .kv dd{margin:0}
+  .scale{display:flex;gap:10px;flex-wrap:wrap;margin-top:10px}
+  .scale div{flex:1;min-width:150px;background:#14161a;border:1px solid var(--line);border-radius:10px;padding:12px;text-align:center}
+  .scale .big{font-size:18px;font-family:var(--mono)}
+  .scale .cap{color:var(--muted);font-size:11.5px}
+  .footnote{margin-top:26px;padding-top:16px;border-top:1px solid var(--line);color:var(--faint);font-size:12px}
+  .pillrow{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+  svg{display:block;max-width:100%}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>Brick / Quant / TileQuant 存储原理与内存对比</h1>
+  <p>结合 <code>src/storage.cpp</code>、<code>src/terrain.hpp</code>、<code>src/world.cpp</code> 与两轮 sweep / bench2 实测数据，回答两个问题：</p>
+  <p class="sub">① 为什么全局（global）布局下 TileQuant 比 HashDAG 更省内存；② 为什么非全局（3D clipmap）、0.0625 m 间距下，TileQuant 反而比 Brick 更耗内存。</p>
+  <nav>
+    <a href="#principle">三种表示原理</a>
+    <a href="#granularity">编码粒度对比</a>
+    <a href="#vs-dag">global：TileQuant 省于 HashDAG</a>
+    <a href="#vs-brick">clipmap：TileQuant 重于 Brick</a>
+    <a href="#summary">结论速查</a>
+  </nav>
+</header>
+
+<!-- ================= 原理 ================= -->
+<section id="principle">
+  <h2>一、三种表示的原理</h2>
+  <p class="lead">三者都建立在 <b>窄带（narrow band）</b> 之上：距离场表面以外的样本不需要精确距离，只保留符号、读回 ±band；只有跨零面（band 内）的块才保存样本。差异在于「块内样本怎么存」和「重复内容怎么共享」。</p>
+
+  <div class="grid g3">
+    <!-- Brick -->
+    <div class="card">
+      <span class="tag gray">Brick</span>
+      <h3>稠密窄带块 · 无量化</h3>
+      <p class="muted">8³ = 512 样本一块。窄带外的块只占一个 4 B 符号标签（outside / inside）；窄带内块把 512 个 IEEE <code>float32</code> 原始值整段存下来。</p>
+      <dl class="kv">
+        <dt>块内载荷</dt><dd>512 × 4 B = <span class="num">2048 B</span>（窄带块）</dd>
+        <dt>共享机制</dt><dd>无调色板、无哈希索引、无逐砖表</dd>
+        <dt>查询</dt><dd>一次标签读取 + 连续平面对读取</dd>
+        <dt>代码</dt><dd class="ref"><code>storage.cpp:179–262</code>，bytes <code>:246–248</code></dd>
+      </dl>
+      <div class="pillrow">
+        <span class="tag teal">实现最简单</span>
+        <span class="tag gray">位宽最宽</span>
+      </div>
+    </div>
+
+    <!-- Quant -->
+    <div class="card">
+      <span class="tag amber">Quant</span>
+      <h3>整砖 int16 调色板</h3>
+      <p class="muted">同样 8³ 块；样本按 <code>band / 32767</code> 量化成 <code>int16</code>（2 B/样本，符号强制保留），<b>整砖 512×2 = 1024 B 作为一个整体</b>送内容寻址调色板，块里只存槽号。</p>
+      <dl class="kv">
+        <dt>槽位载荷</dt><dd>8³ × int16 = <span class="num">1024 B</span> / 槽（QuantPalette）</dd>
+        <dt>共享粒度</dt><dd>整砖（brick）级别身份去重</dd>
+        <dt>查询</dt><dd>标签 → 槽号 → View 解码，一次调色板查找</dd>
+        <dt>代码</dt><dd class="ref"><code>storage.cpp:281–405</code>；<code>terrain.hpp:515</code></dd>
+      </dl>
+      <div class="pillrow">
+        <span class="tag amber">整砖去重</span>
+        <span class="tag red">连续场命中率低</span>
+      </div>
+    </div>
+
+    <!-- TileQuant -->
+    <div class="card">
+      <span class="tag teal">TileQuant</span>
+      <h3>细 tile int16 调色板 + 每砖打包表</h3>
+      <p class="muted">8³ 块再切成 <b>4³ = 64 个 2³ = 8 样本</b> 的 tile；tile 载荷 8×int16 = <span class="num">16 B</span>，送 TilePalette 跨砖跨窗共享重复平台。每块砖按不同 tile 数选最窄固定布局。</p>
+      <dl class="kv">
+        <dt>槽位载荷</dt><dd>2³ × int16 = <span class="num">16 B</span> / 槽（TilePalette）</dd>
+        <dt>砖内表</dt><dd>24 / 40 / 64 / 128 B 四档（见下表）</dd>
+        <dt>内联优化</dt><dd>均匀 tile 内联进条目；整砖均匀折叠进标签（4 B 无表）</dd>
+        <dt>代码</dt><dd class="ref"><code>storage.cpp:435–731</code>；表结构 <code>:654–657</code>；<code>terrain.hpp:517</code></dd>
+      </dl>
+      <div class="pillrow">
+        <span class="tag teal">细粒度共享</span>
+        <span class="tag amber">带逐砖表开销</span>
+      </div>
+    </div>
+  </div>
+
+  <h3>TileQuant 每砖打包表四档（<code>storage.cpp:654–657</code>）</h3>
+  <table>
+    <thead><tr><th>类别</th><th>不同 tile 数</th><th>调色板</th><th>索引编码</th><th>砖表字节</th><th>结构</th></tr></thead>
+    <tbody>
+      <tr><td class="l">class 1</td><td>≤ 4</td><td>4 × 16-bit</td><td>16 × 2-bit</td><td class="num">24 B</td><td class="l">Brick2</td></tr>
+      <tr><td class="l">class 2</td><td>≤ 8</td><td>8 × 16-bit</td><td>25 × 3-bit</td><td class="num">40 B</td><td class="l">Brick3</td></tr>
+      <tr><td class="l">class 3</td><td>≤ 16</td><td>16 × 16-bit</td><td>32 × 4-bit</td><td class="num">64 B</td><td class="l">Brick4</td></tr>
+      <tr><td class="l">class 0</td><td>&gt; 16</td><td colspan="2">64 × 16-bit 槽号直存</td><td class="num">128 B</td><td class="l">Brick16</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ================= 粒度 ================= -->
+<section id="granularity">
+  <h2>二、编码粒度与共享命中率</h2>
+  <p class="lead">压缩能不能省内存，取决于「更细的粒度换来多少重复命中」，能不能盖过「更细粒度带来的索引 / 表 / 探针成本」。三个后端正好落在这条权衡曲线的不同位置。</p>
+  <div class="scale">
+    <div><div class="big">8³ 砖</div><div class="cap">Brick：整段稠密 float32，不共享</div></div>
+    <div><div class="big">8³ 砖</div><div class="cap">Quant：整砖 int16 入调色板，整砖身份去重</div></div>
+    <div><div class="big">2³ tile</div><div class="cap">TileQuant：细 tile int16 入调色板 + 砖内打包表</div></div>
+  </div>
+  <div class="callout">
+    <p><b>调色板是世界级 append-only arena</b>（<code>terrain.hpp:266–398</code>）：相同载荷只占一个槽，身份在构建期用签名 + 字节比较解决；查询路径只保留一个无锁 View。调色板自己的字节 = 载荷 slab + 槽位指针表 + 开放寻址探针 Entry（签名 4 B + 槽号 4 B）。</p>
+    <p><b>voxel_MiB 的记账口径</b>（<code>world.cpp:989–1003</code>）= 块内字段 <code>fieldBytes_</code> + 世界级共享调色板 <code>sharedFieldBytes</code> + DAG 索引；不含渲染网格、碰撞代理、窗口元数据（rows）。</p>
+  </div>
+</section>
+
+<!-- ================= vs DAG ================= -->
+<section id="vs-dag">
+  <h2>三、为什么 global 布局下 TileQuant 比 HashDAG 省内存</h2>
+  <p class="lead">实测来自 64 invoker、mars、sweep 流式全局布局（<code>out\sweep64-global</code> / <code>out\sweep64-refined</code>）。</p>
+
+  <table>
+    <thead>
+      <tr><th>后端</th><th>间距</th><th>voxel MiB</th><th>块内 chunk</th><th>共享调色板</th><th>DAG 索引</th><th>唯一 payload</th><th>引用数</th><th>复用倍数</th></tr>
+    </thead>
+    <tbody>
+      <tr><td class="l">HashDAG</td><td class="num">0.25 m</td><td class="num">3277.541</td><td class="num">3274.598</td><td class="num">0</td><td class="num">2.943</td><td class="num">127,070</td><td class="num">190,751</td><td class="num">1.50×</td></tr>
+      <tr><td class="l">HashDAG</td><td class="num">0.125 m</td><td class="num">5080.095</td><td class="num">5073.473</td><td class="num">0</td><td class="num">6.622</td><td class="num">261,702</td><td class="num">352,332</td><td class="num">1.35×</td></tr>
+      <tr><td class="l good">TileQuant</td><td class="num">0.25 m</td><td class="num good">1233.848</td><td class="num">266.645</td><td class="num">967.203</td><td class="num">0</td><td class="num">29,766,428</td><td class="num">86,020,402</td><td class="num">2.89×</td></tr>
+      <tr><td class="l good">TileQuant</td><td class="num">0.125 m</td><td class="num good">2527.995</td><td class="num">545.870</td><td class="num">1982.125</td><td class="num">0</td><td class="num">62,660,558</td><td class="num">190,986,695</td><td class="num">3.05×</td></tr>
+    </tbody>
+  </table>
+
+  <div class="grid g2">
+    <div class="card">
+      <h3>HashDAG 侧的成本结构</h3>
+      <ul>
+        <li><b>叶节点保留 float32</b>：一个 2³ 叶 = 8 × 4 B = <span class="num">32 B</span>；SVDAG 走精确 IEEE 样本，不做 int16 量化（<code>storage.cpp:1333–1364</code>）。</li>
+        <li><b>共享粒度粗</b>：只对整棵 8 子节点子树 / 整叶做哈希内联；0.25 / 0.125 去重率只有 <span class="num">33.4% / 25.7%</span>，多数叶与内部节点按块独占存储。</li>
+        <li><b>八叉树结构开销</b>：内部节点是 8 个子节点 ID 数组，在全局自适应金字塔上逐层累积；块内字段（3274 / 5073 MiB）几乎全是节点 + 叶存储，没有世界级共享调色板。</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>TileQuant 为什么更轻</h3>
+      <ul>
+        <li><b>样本位宽减半</b>：tile 8 × int16 = <span class="num">16 B</span>，相对 DAG 叶 32 B 直接少一倍。</li>
+        <li><b>共享粒度细、复用高</b>：2³ tile 平台跨砖共享，复用 <span class="num">2.89–3.05×</span>；重复的距离场平台在世界级调色板里只存一份。</li>
+        <li><b>没有整棵八叉树</b>：用扁平块标签 + 小包表替代 DAG 节点树，块内字段仅 267 / 546 MiB；重复部分进世界级调色板。</li>
+        <li><b>全局布局摊薄索引</b>：一个调色板覆盖全部窗口与全部 LOD 级，粗 LOD 上大量常数 / 同值平台折叠成 uniform tile / 砖，探针表被庞大的引用量摊薄。</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="callout">
+    <p>0.25 m：TileQuant 1233.8 MiB ≈ HashDAG 3277.5 MiB 的 <b>37.6%</b>；0.125 m：2528.0 MiB ≈ 5080.1 MiB 的 <b>49.8%</b>。间距越细，DAG 叶与节点数增长越陡，TileQuant 的位宽 + 细粒度共享优势越明显。</p>
+  </div>
+</section>
+
+<!-- ================= vs Brick ================= -->
+<section id="vs-brick">
+  <h2>四、为什么 clipmap 0.0625 m 下 TileQuant 反而比 Brick 重</h2>
+  <p class="lead">实测来自 600 invoker、mars、3D clipmap 非全局布局（<code>out\bench2-600-clipmap</code>），间距 0.0625 m。</p>
+
+  <table>
+    <thead>
+      <tr><th>后端</th><th>voxel MiB</th><th>块内 chunk</th><th>共享调色板</th><th>唯一 payload</th><th>引用数</th><th>复用 / 去重</th><th>备注</th></tr>
+    </thead>
+    <tbody>
+      <tr><td class="l good">Brick</td><td class="num good">1540.611</td><td class="num">1540.611</td><td class="num">0</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="l">稠密 float32 窄带块，无调色板</td></tr>
+      <tr><td class="l bad">Quant</td><td class="num bad">3040.093</td><td class="num">510.281</td><td class="num">2529.812</td><td class="num">2,522,916</td><td class="num">2,637,682</td><td class="num">1.05× / 4.4%</td><td class="l">整砖粒度，命中率最低</td></tr>
+      <tr><td class="l bad">TileQuant</td><td class="num bad">2204.303</td><td class="num">596.905</td><td class="num">1607.398</td><td class="num">38,102,048</td><td class="num">116,423,899</td><td class="num">3.06× / 67.3%</td><td class="l">细 tile 调色板 + 每砖打包表</td></tr>
+    </tbody>
+  </table>
+
+  <div class="grid g2">
+    <div class="card">
+      <h3>TileQuant 在这里背了哪些 Brick 没有的成本</h3>
+      <ul>
+        <li><b>调色板探针 / 槽表按唯一 tile 计费</b>：0.0625 m 下有 <span class="num">38.1 M</span> 唯一 tile。除 16 B/tile 载荷外，开放寻址探针 Entry（签名 + 槽号，表容量约 2×）与 slab 指针表占了共享 1607 MiB 的大头。3.06× 复用摊薄了载荷，却摊不薄这份索引。</li>
+        <li><b>每砖打包表 + 本地槽位是纯额外开销</b>：<span class="num">2.638 M</span> 块窄带砖，平均 <span class="num">17.8</span> 个不同 tile、均 <span class="num">74.89 B/砖</span>；其中 class4 与 wide 两档（64–128 B）合计约 <span class="num">1.62 M</span> 块，占 <span class="num">62%</span>。Brick 完全没有这层表。</li>
+        <li><b>细间距 + 多独立窗</b>：0.0625 m 下窄带薄、窗口数多、表面细节强，边界 tile 多为非均匀；不同 invoker 窗口的局部距离场很少重复，tile 平台跨窗命中有限。</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>Brick 为什么这时更轻</h3>
+      <ul>
+        <li>窄带块直接存稠密 float32 数组，<b>无哈希、无探针、无逐砖表</b>；账面只有标签 + 载荷两段。</li>
+        <li>在引用高度分散、唯一 tile 极多的工作负载里，压缩引入的簿记（索引 + 表）超过了位宽节省，朴素稠密数组反而更省。</li>
+        <li>旁证：Quant 整砖粒度更粗、去重仅 4.4%，共享调色板 2529.8 MiB，总量 3040.1 MiB，比 TileQuant 还重——粒度选择是「共享命中率」与「索引/表开销」之间的权衡。</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="callout warn">
+    <p><b>不要把两组负载混在一起比</b>：第三节是 64 invoker 的全局布局，第四节是 600 invoker 的 3D clipmap；上表结论只在同一负载内横向成立。TileQuant 相对 Brick 的胜负，取决于重复 tile 能否被反复命中，从而摊薄调色板索引与砖表成本。</p>
+  </div>
+
+  <h3>TileQuant 砖表分布（clipmap 0.0625 m，<code>storage.cpp:547–557</code>）</h3>
+  <table>
+    <thead><tr><th>类别</th><th>砖数</th><th>布局字节</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td class="l">class 2（≤8 tile）</td><td class="num">477,702</td><td class="num">40 B</td><td class="l">最省的一档</td></tr>
+      <tr><td class="l">class 3（≤16 tile）</td><td class="num">537,841</td><td class="num">64 B</td><td class="l">中档位</td></tr>
+      <tr><td class="l">class 4（&gt;16 tile）</td><td class="num">690,041</td><td class="num">64 B 索引 + 16-bit 槽</td><td class="l">明细砖</td></tr>
+      <tr><td class="l">wide（超 65534 条目）</td><td class="num">932,090</td><td class="num">128 B 宽表</td><td class="l">最重的一档</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<!-- ================= 结论 ================= -->
+<section id="summary">
+  <h2>五、结论速查</h2>
+  <table>
+    <thead><tr><th>问题</th><th>结论</th><th>关键依据</th></tr></thead>
+    <tbody>
+      <tr>
+        <td class="l">global 下 TileQuant 为何省于 HashDAG</td>
+        <td class="good">位宽减半（int16 vs float32）+ 细 tile 复用率高（2.9–3.1×）+ 无八叉树节点开销，重复平台世界级只存一份</td>
+        <td class="l">0.25 m 1233.8 / 3277.5 MiB；0.125 m 2528.0 / 5080.1 MiB</td>
+      </tr>
+      <tr>
+        <td class="l">clipmap 0.0625 下 TileQuant 为何重于 Brick</td>
+        <td class="bad">38.1M 唯一 tile 的探针/槽表 + 2.64M 砖的打包表是 Brick 没有的固定成本；细间距多窗下复用有限，簿记超过位宽节省</td>
+        <td class="l">Brick 1540.6 MiB；TileQuant 2204.3 MiB（共享 1607.4 + 块内 596.9）</td>
+      </tr>
+      <tr>
+        <td class="l">Quant 处在什么位置</td>
+        <td class="l">整砖粒度去重率最低（4.4%），调色板索引几乎摊不薄，三档里最重</td>
+        <td class="l">3040.1 MiB（共享 2529.8 + 块内 510.3）</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="footnote">
+    <p>口径备注：voxel_MiB = 块内字段 + 世界级共享调色板 + DAG 索引，跨所有常驻 LOD 级汇总，不只 LOD0；不含渲染网格、碰撞代理与窗口元数据。代码位置：Brick <code>storage.cpp:179–262</code>、Quant <code>:281–405</code>、TileQuant <code>:435–731</code>、HashDAG <code>:1245 起</code>、调色板 <code>terrain.hpp:266–398</code>、内存记账 <code>world.cpp:989–1003</code>。</p>
+  </div>
+</section>
+
+</div>
+</body>
+</html>
