@@ -44,7 +44,7 @@ Checked verify(const Planet& planet, TerrainPreset preset, std::uint64_t seed, d
     const auto palettes = std::make_shared<AdaptivePalettes>();
     const auto dense = makeStorage(Method::Grid, count, values, false, spacing, origin);
     const auto adaptive = makeStorage(Method::TileAdaptive, count, values, false, spacing, origin, nullptr,
-                                      DagEncoding::Svdag, {}, {}, palettes);
+                                      DagEncoding::Svdag, {}, palettes);
 
     const double tolerance = spacing * ratio;
     const double band = bandOf(spacing);

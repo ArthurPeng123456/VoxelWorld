@@ -953,8 +953,7 @@ std::size_t reuseInteriorDagSamples(const TerrainDag& dag, const Chunk& chunk, s
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
                                   Method method, bool morton, BuildStats& stats, const Chunk* previous,
                                   std::uint64_t samplingEpoch, const AdaptiveLayout* adaptive, const TerrainDag* previousDag,
-                                  DagEncoding encoding, const std::shared_ptr<QuantPalette>& palette,
-                                  const std::shared_ptr<TilePalette>& tiles,
+                                   DagEncoding encoding, const std::shared_ptr<TilePalette>& tiles,
                                   const std::shared_ptr<AdaptivePalettes>& tilesAdaptive, bool buildMesh) {
     const int lod = layout.at(key);
     const int cells = chunkCells(key, lod);
@@ -967,7 +966,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     auto start = Clock::now();
     const auto storeUniform = [&](float value, const Planet* deferred = nullptr) {
         if (method != Method::Mesh) {
-            chunk->field = makeStorage(method, count, {value}, morton, chunk->spacing, box.lo, deferred, encoding, palette,
+            chunk->field = makeStorage(method, count, {value}, morton, chunk->spacing, box.lo, deferred, encoding,
                                        tiles, tilesAdaptive);
             const auto solidMask = value < 0 ? std::uint32_t((std::uint64_t(1) << cells) - 1) : 0;
             chunk->rows.assign(1, CellRow{0, solidMask});
@@ -1109,7 +1108,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     // Every clipmap backend instead stores right here, before Marching Cubes.
     const bool deferredStorage = method == Method::Dag || method == Method::TileAdaptive;
     if (!deferredStorage) chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, nullptr,
-                                                     encoding, palette, tiles, tilesAdaptive);
+                                                     encoding, tiles, tilesAdaptive);
     stats.storageMs += milliseconds(start);
     start = Clock::now();
     const bool reuseInterior = priorStride == stride && previous->cells == cells && previous->rows.size() > 1 && previous->interiorMeshValid;
@@ -1155,7 +1154,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
             } else deferred += deferNonSurfaceDistances(*chunk, samples, hasCoarserEdge);
         }
         chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, deferred ? &planet : nullptr,
-                                   encoding, palette, tiles, tilesAdaptive);
+                                   encoding, tiles, tilesAdaptive);
         stats.storageMs += milliseconds(start);
     }
     stats.deferredSamples += deferred;

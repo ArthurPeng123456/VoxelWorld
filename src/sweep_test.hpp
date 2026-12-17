@@ -57,7 +57,7 @@ struct SweepRunSettings {
 };
 
 // What one world occupies, computed the way the memory benchmark does it:
-//   voxelBytes  unique chunk field payloads + the world-wide Quant/TileQuant or
+//   voxelBytes  unique chunk field payloads + the world-wide TileQuant or
 //               TileAdaptive palette (or the HashDAG payloads and index for the
 //               adaptive backends, counted once instead of once per chunk).
 //   rowBytes    the narrow-band row mask; resident per chunk, never shared.

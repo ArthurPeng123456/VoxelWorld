@@ -121,9 +121,8 @@ public:
     // Render triangles currently published per LOD level (snapshot histogram).
     std::array<std::size_t, lodCount> lodTriangles() const;
     TerrainMemory terrainMemory() const;
-    // Field payload that lives outside any single chunk: the world-wide Quant
-    // palette. Chunk bytes() deliberately skip it, so any total that walks the
-    // chunk map has to add this exactly once.
+    // Field payload that lives outside any single chunk, such as the shared
+    // TileQuant and TileAdaptive palettes.
     std::size_t sharedFieldBytes() const;
     // Quant sharing diagnostics: unique bricks vs. build-time references. Equal
     // values mean content dedup merged nothing for this scene.
@@ -181,7 +180,6 @@ private:
     Method method_;
     DagEncoding dagEncoding_;
     bool morton_;
-    std::shared_ptr<QuantPalette> quantPalette_;
     std::shared_ptr<TilePalette> tilePalette_;
     // Two shared float palettes for TileAdaptive: one per leaf shape it interns.
     std::shared_ptr<AdaptivePalettes> adaptivePalettes_;

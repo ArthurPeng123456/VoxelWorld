@@ -129,7 +129,7 @@
       <p class="muted">8³ 块再切成 <b>4³ = 64 个 2³ = 8 样本</b> 的 tile；tile 载荷 8×int16 = <span class="num">16 B</span>，送 TilePalette 跨砖跨窗共享重复平台。每块砖按不同 tile 数选最窄固定布局。</p>
       <dl class="kv">
         <dt>槽位载荷</dt><dd>2³ × int16 = <span class="num">16 B</span> / 槽（TilePalette）</dd>
-        <dt>砖内表</dt><dd>24 / 40 / 64 / 128 B 四档（见下表）</dd>
+        <dt>砖内表</dt><dd>24 / 41 / 64 / 128 B 四档（见下表）</dd>
         <dt>内联优化</dt><dd>均匀 tile 内联进条目；整砖均匀折叠进标签（4 B 无表）</dd>
         <dt>代码</dt><dd class="ref"><code>storage.cpp:435–731</code>；表结构 <code>:654–657</code>；<code>terrain.hpp:517</code></dd>
       </dl>
@@ -145,7 +145,7 @@
     <thead><tr><th>类别</th><th>不同 tile 数</th><th>调色板</th><th>索引编码</th><th>砖表字节</th><th>结构</th></tr></thead>
     <tbody>
       <tr><td class="l">class 1</td><td>≤ 4</td><td>4 × 16-bit</td><td>16 × 2-bit</td><td class="num">24 B</td><td class="l">Brick2</td></tr>
-      <tr><td class="l">class 2</td><td>≤ 8</td><td>8 × 16-bit</td><td>25 × 3-bit</td><td class="num">40 B</td><td class="l">Brick3</td></tr>
+      <tr><td class="l">class 2</td><td>≤ 8</td><td>8 × 16-bit</td><td>25 × 3-bit</td><td class="num">41 B</td><td class="l">Brick3</td></tr>
       <tr><td class="l">class 3</td><td>≤ 16</td><td>16 × 16-bit</td><td>32 × 4-bit</td><td class="num">64 B</td><td class="l">Brick4</td></tr>
       <tr><td class="l">class 0</td><td>&gt; 16</td><td colspan="2">64 × 16-bit 槽号直存</td><td class="num">128 B</td><td class="l">Brick16</td></tr>
     </tbody>
@@ -205,7 +205,7 @@
   </div>
 
   <div class="callout">
-    <p>0.25 m：TileQuant 1233.8 MiB ≈ HashDAG 3277.5 MiB 的 <b>37.6%</b>；0.125 m：2528.0 MiB ≈ 5080.1 MiB 的 <b>49.8%</b>。间距越细，DAG 叶与节点数增长越陡，TileQuant 的位宽 + 细粒度共享优势越明显。</p>
+    <p>0.25 m：TileQuant 1233.8 MiB ≈ HashDAG 3277.5 MiB 的 <b>37.6%</b>；0.125 m：2528.0 MiB ≈ 5080.1 MiB 的 <b>49.8%</b>。这里占比不降反升：间距从 0.25 细化到 0.125，TileQuant 体素 ×2.05、chunks ×2.32，DAG 分别 ×1.55、×1.85——TileQuant 增长更陡，细间距下唯一 tile 数与砖表放大、调色板索引成本上升，位宽 + 细粒度共享带来的<b>相对优势其实在收窄，而非扩大</b>。</p>
   </div>
 </section>
 
@@ -252,10 +252,10 @@
   <table>
     <thead><tr><th>类别</th><th>砖数</th><th>布局字节</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td class="l">class 2（≤8 tile）</td><td class="num">477,702</td><td class="num">40 B</td><td class="l">最省的一档</td></tr>
-      <tr><td class="l">class 3（≤16 tile）</td><td class="num">537,841</td><td class="num">64 B</td><td class="l">中档位</td></tr>
-      <tr><td class="l">class 4（&gt;16 tile）</td><td class="num">690,041</td><td class="num">64 B 索引 + 16-bit 槽</td><td class="l">明细砖</td></tr>
-      <tr><td class="l">wide（超 65534 条目）</td><td class="num">932,090</td><td class="num">128 B 宽表</td><td class="l">最重的一档</td></tr>
+      <tr><td class="l">class 2（≤8 tile）</td><td class="num">477,702</td><td class="num">41 B</td><td class="l">最省的一档（Brick3）</td></tr>
+      <tr><td class="l">class 3（≤16 tile）</td><td class="num">537,841</td><td class="num">64 B</td><td class="l">中档位（Brick4）</td></tr>
+      <tr><td class="l">class 0（&gt;16 tile）</td><td class="num">690,041</td><td class="num">128 B（64 × 16-bit 直存）</td><td class="l">明细砖（Brick16）</td></tr>
+      <tr><td class="l">wide（超 65534 条目）</td><td class="num">932,090</td><td class="num">256 B（64 × 32-bit）</td><td class="l">最重的一档（WideTable）</td></tr>
     </tbody>
   </table>
 </section>

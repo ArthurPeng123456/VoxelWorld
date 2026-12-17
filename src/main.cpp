@@ -1929,15 +1929,15 @@ void sweepTest(const Options& opts, bool stress, int backend, const fs::path& ou
 // report what the terrain occupies. Two independent quantities, selected with
 // --memory-kind:
 //   voxel  the sample storage only: unique chunk field payloads plus the
-//          world-wide Quant/TileQuant palette exactly once. No colliders, no
+//          world-wide TileQuant/TileAdaptive palettes exactly once. No colliders, no
 //          meshes, no chunk table. This is the number that compares backends.
 //   mesh   the Marching Cubes output only: sum of every chunk's meshMemoryBytes()
 //          (indexed vertices + indices), with triangle and vertex counts so the
 //          bytes per triangle can be checked. Backend independent by
 //          construction, so a mesh run only needs one backend.
 // Content sharing is reported next to the size: for HashDAG the unique payloads
-// and branches against the references interned for them, for Quant/TileQuant the
-// palette bricks against the build references. That is the dedup rate.
+// and branches against the references interned for them, for TileQuant the
+// palette tiles against the build references. That is the dedup rate.
 struct ProcessMemory { std::size_t workingSet{}, peakWorkingSet{}, privateBytes{}; };
 
 ProcessMemory processMemory() {

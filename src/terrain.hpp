@@ -511,8 +511,6 @@ private:
     mutable std::mutex build_;
 };
 
-// 8^3 brick payloads: the Quant backend.
-using QuantPalette = Palette<8>;
 // 2^3 tile payloads: the TileQuant backend interns each eight-sample cell.
 using TilePalette = Palette<2>;
 // Float corner lattices for TileAdaptive. Leaves store IEEE samples, so the
@@ -524,8 +522,8 @@ using AdaptivePlatePalette = Palette<3, float>;
 // is cheaper than eight exact plates (8 * 27) whenever nothing coarsens.
 using AdaptiveHalfPalette = Palette<5, float>;
 
-// One shared pair per world, the way QuantPalette/TilePalette are shared:
-// TileAdaptive chunks reference slots and never own payload memory.
+// One shared pair per world: TileAdaptive chunks reference slots and never own
+// payload memory.
 struct AdaptivePalettes {
     std::shared_ptr<AdaptiveCellPalette> cells = std::make_shared<AdaptiveCellPalette>();
     std::shared_ptr<AdaptivePlatePalette> plates = std::make_shared<AdaptivePlatePalette>();
@@ -595,7 +593,6 @@ public:
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
                                      bool morton, double spacing, Vec origin, const Planet* deferred = nullptr,
                                      DagEncoding encoding = DagEncoding::Svdag,
-                                     const std::shared_ptr<QuantPalette>& palette = {},
                                      const std::shared_ptr<TilePalette>& tiles = {},
                                      const std::shared_ptr<AdaptivePalettes>& tilesAdaptive = {});
 std::size_t dagFieldHash(const Storage& field);
@@ -751,7 +748,6 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
                                   Method method, bool morton, BuildStats& stats, const Chunk* previous,
                                   std::uint64_t samplingEpoch, const AdaptiveLayout* adaptive,
                                   const TerrainDag* previousDag, DagEncoding encoding,
-                                  const std::shared_ptr<QuantPalette>& palette,
                                   const std::shared_ptr<TilePalette>& tiles,
                                   const std::shared_ptr<AdaptivePalettes>& tilesAdaptive, bool buildMesh);
 // Sample storage without Marching Cubes: memory benchmarks use this overload so a
@@ -760,11 +756,10 @@ inline std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& lay
                                          Method method, bool morton, BuildStats& stats, const Chunk* previous = nullptr,
                                          std::uint64_t samplingEpoch = 0, const AdaptiveLayout* adaptive = nullptr,
                                          const TerrainDag* previousDag = nullptr, DagEncoding encoding = DagEncoding::Svdag,
-                                         const std::shared_ptr<QuantPalette>& palette = {},
                                          const std::shared_ptr<TilePalette>& tiles = {},
                                          const std::shared_ptr<AdaptivePalettes>& tilesAdaptive = {}) {
     return buildChunk(planet, layout, key, method, morton, stats, previous, samplingEpoch, adaptive, previousDag,
-                      encoding, palette, tiles, tilesAdaptive, true);
+                      encoding, tiles, tilesAdaptive, true);
 }
 void meshChunk(Chunk& chunk, bool indexField = true, const Chunk* previous = nullptr);
 void indexCollisionCells(Chunk& chunk);

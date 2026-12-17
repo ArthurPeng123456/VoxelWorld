@@ -1,240 +1,9 @@
-<!DOCTYPE html>
-<!-- saved from url=(0052)https://xcnu8yj8grwn.doubao.link/app/app_17m4wweft7b -->
-<html lang="zh-CN" data-inspector-id="html:0c076d65:0" style="transition: all, padding-right 300ms, padding-top 240ms cubic-bezier(0.4, 0, 0.2, 1) !important;"><head data-inspector-id="html:0c076d65:1"><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><script id="ccm-html-header-ssr-bootstrap">(function parentBootstrap(material, options) {
-  if (window.__CCM_HEADER_SSR__ || document.getElementById('miaoda-html-comment')) {
-    return;
-  }
-  const mobile = /\b(Android|iOS|iPadOS|iPhone|iPad|iPod|HarmonyOS|Mobile)\b/i.test(navigator.userAgent) ||
-    (navigator.maxTouchPoints > 1 && /Macintosh/i.test(navigator.userAgent));
-  const frame = document.createElement('iframe');
-  frame.id = 'miaoda-html-comment';
-  frame.title = '评论';
-  frame.allow = 'clipboard-write; clipboard-read';
-  frame.referrerPolicy = 'no-referrer';
-  frame.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;border:0;background:transparent;z-index:2147482000;clip-path:inset(100%);color-scheme:light';
-  // Appended without moving or rewriting any user nodes, even before body.
-  frame.src = options.src;
-  document.documentElement.appendChild(frame);
-  if (mobile) {
-    return;
-  }
-  const page = document.documentElement;
-  const originalPadding = page.style.getPropertyValue('padding-top');
-  const originalPriority = page.style.getPropertyPriority('padding-top');
-  const originalBoxSizing = page.style.getPropertyValue('box-sizing');
-  const originalBoxSizingPriority = page.style.getPropertyPriority('box-sizing');
-  let nativePadding = getComputedStyle(page).paddingTop;
-  const COLLAPSED_STORAGE_KEY = 'ccm.html-header.collapsed.v1';
-  function readSavedCollapsed() {
-    try {
-      const saved = window.localStorage && window.localStorage.getItem(COLLAPSED_STORAGE_KEY);
-      return saved === '1' ? true : saved === '0' ? false : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  function writeSavedCollapsed(value) {
-    try {
-      if (window.localStorage) {
-        window.localStorage.setItem(COLLAPSED_STORAGE_KEY, value ? '1' : '0');
-      }
-    } catch {
-      /* Ignore storage access errors in restricted browsing modes. */
-    }
-  }
-  const defaultCollapsed = options.collapsed !== false;
-  const savedCollapsed = defaultCollapsed ? undefined : readSavedCollapsed();
-  let collapsed = savedCollapsed !== undefined ? savedCollapsed : defaultCollapsed;
-  let touched = savedCollapsed !== undefined;
-  let userTouched = false;
-  let active = true;
-  let transferred = false;
-  const host = document.createElement('div');
-  host.id = 'ccm-html-header-ssr';
-  host.setAttribute('data-miaoda-overlay', '');
-  host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147482100;pointer-events:none';
-  const shadow = host.attachShadow({ mode: 'open' });
-  const style = document.createElement('style');
-  style.textContent = ':host{all:initial}*{box-sizing:border-box}' + material.css;
-  shadow.appendChild(style);
-  const template = document.createElement('template');
-  template.innerHTML = material.markup;
-  shadow.appendChild(template.content.cloneNode(true));
-  const root = shadow.querySelector('.ccm-header-shell');
-  const header = shadow.querySelector('.ccm-header');
-  const restore = shadow.querySelector('[data-header-restore]');
-  const surface = options.surface === 'feishu' || options.surface === 'doubao'
-    ? options.surface
-    : location.hostname.toLowerCase().endsWith('.feishu.link') ? 'feishu' : 'doubao';
-  root.setAttribute('data-surface', surface);
-  let initialTheme = (page.getAttribute('data-theme') || '').toLowerCase();
-  if (initialTheme !== 'dark' && initialTheme !== 'light') {
-    try {
-      const prefKey = `ccm.html-header.presentation.v1:${location.origin}${location.pathname}`;
-      const savedPref = window.sessionStorage && window.sessionStorage.getItem(prefKey);
-      const parsedPref = savedPref && savedPref.length <= 1024 ? JSON.parse(savedPref) : null;
-      if (parsedPref && parsedPref.version === 1 && (parsedPref.mode === 'dark' || parsedPref.mode === 'light')) {
-        initialTheme = parsedPref.mode;
-      }
-    } catch {
-      /* Ignore storage access errors in restricted browsing modes. */
-    }
-  }
-  if (initialTheme === 'dark' || initialTheme === 'light') {
-    root.setAttribute('data-theme', initialTheme);
-  }
-  const chinese = navigator.language.toLowerCase().startsWith('zh');
-  const t = key => material.wording[key][chinese ? 0 : 1];
-  shadow.querySelector('.ccm-header-title').textContent = options.title || t('webpage');
-  restore.setAttribute('aria-label', t('restore'));
-  const brand = shadow.querySelector('.ccm-header-watermark-brand');
-  if (chinese) {
-    const image = document.createElement('img');
-    image.src = material.watermarkImage;
-    image.alt = t('watermark');
-    brand.appendChild(image);
-  } else {
-    brand.textContent = t('watermark');
-  }
-  function restoreProperty(name, value, priority) {
-    if (value) {
-      page.style.setProperty(name, value, priority);
-    } else {
-      page.style.removeProperty(name);
-    }
-  }
-  function reserve() {
-    if (transferred) {
-      return;
-    }
-    if (collapsed) {
-      restoreProperty('padding-top', originalPadding, originalPriority);
-      restoreProperty('box-sizing', originalBoxSizing, originalBoxSizingPriority);
-    } else {
-      page.style.setProperty('padding-top', `calc(${nativePadding} + 64px)`, 'important');
-      page.style.setProperty('box-sizing', 'border-box', 'important');
-    }
-  }
-  function publishState() {
-    frame.contentWindow?.postMessage(
-      {
-        type: 'ccm-header-state',
-        version: 1,
-        collapsed,
-        touched,
-        persisted: !userTouched && touched,
-        userAction: userTouched,
-      },
-      options.origin,
-    );
-  }
-  function setCollapsed(value, userAction) {
-    if (!active) {
-      return;
-    }
-    collapsed = value;
-    if (userAction) {
-      touched = true;
-      userTouched = true;
-      if (!defaultCollapsed) {
-        writeSavedCollapsed(collapsed);
-      }
-      root.toggleAttribute('data-header-no-transition', false);
-    }
-    root.toggleAttribute('data-header-collapsed', collapsed);
-    header.hidden = collapsed;
-    restore.hidden = !collapsed;
-    reserve();
-    publishState();
-  }
-  function onEscape(event) {
-    if (event.key === 'Escape' && !event.defaultPrevented && collapsed) {
-      setCollapsed(false, true);
-    }
-  }
-  function onMessage(event) {
-    if (event.source !== frame.contentWindow || event.origin !== options.origin) {
-      return;
-    }
-    if (event.data?.type === 'ccm-header-ready' && event.data.version === 1) {
-      publishState();
-    }
-    if (event.data?.channel === 'ccm-comment-bootstrap' && event.data.type === 'error') {
-      release(false);
-    }
-  }
-  function captureNative() {
-    if (!active) {
-      return;
-    }
-    // Author CSS and the parsed html inline style are now present. Remove our
-    // own override only within this task, so no intermediate frame is painted.
-    restoreProperty('padding-top', originalPadding, originalPriority);
-    nativePadding = getComputedStyle(page).paddingTop;
-    reserve();
-  }
-  function stop() {
-    active = false;
-    clearTimeout(timer);
-    document.removeEventListener('keydown', onEscape);
-    document.removeEventListener('DOMContentLoaded', captureNative);
-    window.removeEventListener('message', onMessage);
-    host.remove();
-    if (window.__CCM_HEADER_SSR__ === coordinator) {
-      delete window.__CCM_HEADER_SSR__;
-    }
-  }
-  function release(transfer) {
-    const state = { version: 1, collapsed, touched, height: collapsed ? 0 : 64,
-      originalPadding, originalPriority, nativePadding, originalBoxSizing, originalBoxSizingPriority,
-      title: options.title || t('webpage') };
-    if (active) {
-      if (transfer) {
-        transferred = true;
-        root.toggleAttribute('data-header-handing-off', true);
-        document.removeEventListener('DOMContentLoaded', captureNative);
-      } else {
-        stop();
-        restoreProperty('padding-top', originalPadding, originalPriority);
-        restoreProperty('box-sizing', originalBoxSizing, originalBoxSizingPriority);
-      }
-    }
-    return state;
-  }
-  const coordinator = {
-    version: 1,
-    getState: () => ({ active, transferred, collapsed, touched, userAction: userTouched, height: collapsed ? 0 : 64 }),
-    takeOver: () => release(true),
-    completeTakeOver: () => {
-      if (active) {
-        stop();
-      }
-    },
-    release: () => release(false),
-  };
-  window.__CCM_HEADER_SSR__ = coordinator;
-  restore.addEventListener('click', () => setCollapsed(false, true));
-  document.addEventListener('keydown', onEscape);
-  document.addEventListener('DOMContentLoaded', captureNative, { once: true });
-  window.addEventListener('message', onMessage);
-  root.toggleAttribute('data-header-no-transition', true);
-  document.documentElement.appendChild(host);
-  setCollapsed(collapsed, false);
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => {
-      if (active) {
-        root.toggleAttribute('data-header-no-transition', false);
-      }
-    });
-  }
-  const timer = window.setTimeout(() => release(false), 30000);
-  performance.mark('ccm-html-header-ssr-visible');
-})({"version":1,"sources":["src/header/ssr-style.css","src/header/restore-icon.ts","src/header/i18n.ts","src/header/watermark.ts"],"sourceHash":"37d2463a4f486e5c6d606affb8e881ae847dcfc333c150634f5258044a0034e7","css":"/* Public first-frame Header skeleton, restore control, and watermark styles. */\n.ccm-header-shell {\n  --ccm-header-bg: #fff;\n  --ccm-header-text: #1f2329;\n  --ccm-header-subtext: #646a73;\n  --ccm-header-icon: #8f959e;\n  --ccm-header-border: #dee0e3;\n  --ccm-header-hover: rgba(31, 35, 41, 8%);\n  --ccm-header-shadow: 0 4px 8px -8px rgba(31, 35, 41, 6%), 0 6px 12px rgba(31, 35, 41, 4%),\n    0 8px 24px 8px rgba(31, 35, 41, 4%);\n\n  position: fixed;\n  z-index: 100;\n  inset: 0;\n  pointer-events: none;\n  font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;\n  color: var(--ccm-header-text);\n}\n\n@media (prefers-color-scheme: dark) {\n  .ccm-header-shell {\n    --ccm-header-bg: #1a1a1a;\n    --ccm-header-text: #ebebeb;\n    --ccm-header-subtext: #a6a6a6;\n    --ccm-header-icon: #ebebeb;\n    --ccm-header-border: rgba(235, 235, 235, 15%);\n    --ccm-header-hover: rgba(235, 235, 235, 8%);\n  }\n}\n\n.ccm-header-shell [hidden] {\n  display: none !important;\n}\n\n.ccm-header-shell button {\n  font: inherit;\n  color: inherit;\n  cursor: pointer;\n  border: 0;\n  background: none;\n  box-sizing: border-box;\n}\n\n.ccm-header-shell button:focus-visible {\n  outline: 2px solid #1456f0;\n  outline-offset: 2px;\n}\n\n.ccm-header-shell svg {\n  width: 18px;\n  height: 18px;\n  fill: none;\n  stroke: currentcolor;\n  stroke-width: 1.7;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n}\n\n.ccm-header {\n  height: 64px;\n  box-sizing: border-box;\n  border-bottom: 0.5px solid var(--ccm-header-border);\n  background: var(--ccm-header-bg);\n  pointer-events: auto;\n  transform: translateY(0);\n  opacity: 1;\n  visibility: visible;\n  transition:\n    transform 240ms cubic-bezier(0.4, 0, 0.2, 1),\n    visibility 0s linear 0s;\n}\n\n.ccm-header-shell[data-header-collapsed] .ccm-header,\n.ccm-header-shell .ccm-header[hidden] {\n  display: block !important;\n  transform: translateY(-100%);\n  opacity: 1;\n  visibility: hidden;\n  pointer-events: none;\n  transition:\n    transform 240ms cubic-bezier(0.4, 0, 0.2, 1),\n    visibility 0s linear 240ms;\n}\n\n.ccm-header-shell[data-header-ssr][data-header-collapsed] .ccm-header,\n.ccm-header-shell[data-header-ssr] .ccm-header[hidden] {\n  display: grid !important;\n}\n\n.ccm-header-shell[data-header-no-transition] .ccm-header {\n  transition: none !important;\n}\n\n.ccm-header-shell:not([data-header-collapsed]) ~ #ccm-comment-root {\n  top: 64px;\n  height: calc(100% - 64px);\n}\n\n.ccm-header-shell[data-header-collapsed] ~ #ccm-comment-root {\n  top: 0;\n  height: 100%;\n}\n\n.ccm-header-main {\n  height: 40px;\n  display: flex;\n  align-items: center;\n  gap: 12px;\n  padding: 4px 20px 0;\n  box-sizing: border-box;\n}\n\n.ccm-header-title-group {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  min-width: 0;\n  flex: 1;\n}\n\n.ccm-header-title {\n  overflow: hidden;\n  white-space: nowrap;\n  text-overflow: ellipsis;\n  font-weight: 500;\n}\n\n.ccm-header-actions {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-shrink: 0;\n}\n\n.ccm-header-icon-button {\n  width: 32px;\n  height: 32px;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  padding: 0;\n  border-radius: 6px;\n}\n\n.ccm-header-icon-button svg {\n  fill: currentcolor;\n  stroke: none;\n}\n\n.ccm-header-icon-button:hover {\n  background: var(--ccm-header-hover);\n}\n\n.ccm-header-details {\n  padding: 0 20px;\n  height: 23px;\n  display: flex;\n  align-items: center;\n  gap: 12px;\n  font-size: 12px;\n  color: var(--ccm-header-subtext);\n}\n\n.ccm-header-restore {\n  position: fixed;\n  top: 0;\n  left: 50%;\n  transform: translateX(-50%);\n  width: 50px;\n  height: 20px;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  border-radius: 0 0 8px 8px;\n  background: var(--ccm-header-bg) !important;\n  color: var(--ccm-header-icon);\n  border: 0.5px solid var(--ccm-header-border) !important;\n  border-top: 0 !important;\n  box-shadow: var(--ccm-header-shadow);\n  pointer-events: auto;\n}\n\n.ccm-header-restore svg {\n  width: 12px;\n  height: 12px;\n  fill: currentcolor;\n  stroke: none;\n}\n\n.ccm-header-watermark {\n  position: fixed;\n  bottom: 20px;\n  right: 20px;\n  height: 24px;\n  border-radius: 6px;\n  display: flex;\n  align-items: center;\n  background: rgba(77, 77, 77, 70%);\n  color: #fff;\n  pointer-events: auto;\n  box-shadow: none;\n}\n\n.ccm-header-watermark-brand {\n  display: flex;\n  align-items: center;\n  padding: 0 8px;\n  height: 24px;\n  color: #fff;\n  white-space: nowrap;\n  font-size: 12px !important;\n  font-weight: 400;\n  line-height: 12px;\n}\n\n.ccm-header-watermark-brand img {\n  display: block;\n  width: auto;\n  height: 12px;\n  max-width: none;\n}\n\n.ccm-header-shell[data-header-ssr] {\n  --ccm-header-sk-base: rgba(31, 35, 41, 7%);\n  --ccm-header-sk-highlight: rgba(31, 35, 41, 13%);\n}\n\n@media (prefers-color-scheme: dark) {\n  .ccm-header-shell[data-header-ssr] {\n    --ccm-header-sk-base: rgba(235, 235, 235, 9%);\n    --ccm-header-sk-highlight: rgba(235, 235, 235, 16%);\n  }\n}\n\n.ccm-header-shell[data-header-ssr][data-theme='dark'] {\n  --ccm-header-bg: #1a1a1a;\n  --ccm-header-text: #ebebeb;\n  --ccm-header-subtext: #a6a6a6;\n  --ccm-header-icon: #ebebeb;\n  --ccm-header-border: rgba(235, 235, 235, 15%);\n  --ccm-header-hover: rgba(235, 235, 235, 8%);\n  --ccm-header-sk-base: rgba(235, 235, 235, 9%);\n  --ccm-header-sk-highlight: rgba(235, 235, 235, 16%);\n}\n\n.ccm-header-shell[data-header-ssr][data-theme='light'] {\n  --ccm-header-bg: #fff;\n  --ccm-header-text: #1f2329;\n  --ccm-header-subtext: #646a73;\n  --ccm-header-icon: #8f959e;\n  --ccm-header-border: #dee0e3;\n  --ccm-header-hover: rgba(31, 35, 41, 8%);\n  --ccm-header-sk-base: rgba(31, 35, 41, 7%);\n  --ccm-header-sk-highlight: rgba(31, 35, 41, 13%);\n}\n\n.ccm-header-shell[data-header-handing-off],\n.ccm-header-shell[data-header-handing-off] * {\n  pointer-events: none !important;\n}\n\n@keyframes ccm-header-sk-shimmer {\n  0% {\n    background-position: 100% 0;\n  }\n\n  100% {\n    background-position: -100% 0;\n  }\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) auto;\n  grid-template-rows: 26px 18px;\n  align-items: center;\n  gap: 4px 12px;\n  padding: 8px 20px;\n}\n\n.ccm-header-shell[data-header-ssr][data-surface='feishu'] .ccm-header {\n  grid-template-columns: auto minmax(0, 1fr) auto;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-main {\n  display: contents;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-skeleton-home {\n  display: none;\n  align-items: center;\n  gap: 12px;\n  grid-column: 1;\n  grid-row: 1 / 3;\n  align-self: center;\n}\n\n.ccm-header-shell[data-header-ssr][data-surface='feishu'] .ccm-header-skeleton-home {\n  display: flex;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-title-group {\n  grid-column: 1;\n  grid-row: 1;\n  overflow: hidden;\n}\n\n.ccm-header-shell[data-header-ssr][data-surface='feishu'] .ccm-header-title-group {\n  grid-column: 2;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-title {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  padding: 0;\n  margin: -1px;\n  overflow: hidden;\n  clip: rect(0, 0, 0, 0);\n  white-space: nowrap;\n  border: 0;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-details {\n  grid-column: 1;\n  grid-row: 2;\n  height: auto;\n  padding: 0;\n  gap: 10px;\n  min-width: 0;\n  overflow: hidden;\n}\n\n.ccm-header-shell[data-header-ssr][data-surface='feishu'] .ccm-header-details {\n  grid-column: 2;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-actions {\n  grid-column: 2;\n  grid-row: 1 / 3;\n  align-self: center;\n}\n\n.ccm-header-shell[data-header-ssr][data-surface='feishu'] .ccm-header-actions {\n  grid-column: 3;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-icon-button {\n  width: 28px;\n  height: 28px;\n  color: var(--ccm-header-subtext);\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-sk {\n  display: inline-block;\n  flex-shrink: 0;\n  border-radius: 4px;\n  background: linear-gradient(\n    90deg,\n    var(--ccm-header-sk-base) 25%,\n    var(--ccm-header-sk-highlight) 50%,\n    var(--ccm-header-sk-base) 75%\n  );\n  background-size: 200% 100%;\n  animation: ccm-header-sk-shimmer 1.4s ease-in-out infinite;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-sk-home {\n  width: 24px;\n  height: 24px;\n  border-radius: 6px;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-sk-tenant {\n  width: 60px;\n  height: 14px;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-sk-title {\n  width: 168px;\n  max-width: 36vw;\n  height: 16px;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-sk-mini {\n  width: 16px;\n  height: 16px;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-sk-meta-sm {\n  width: 54px;\n  height: 12px;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-sk-meta-md {\n  width: 112px;\n  height: 12px;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-sk-meta-lg {\n  width: 152px;\n  height: 12px;\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-sk-divider {\n  display: inline-block;\n  flex-shrink: 0;\n  width: 1px;\n  height: 16px;\n  background: var(--ccm-header-border);\n}\n\n.ccm-header-shell[data-header-ssr] .ccm-header-sk-feishu-only {\n  display: none;\n}\n\n.ccm-header-shell[data-header-ssr][data-surface='feishu'] .ccm-header-sk-feishu-only {\n  display: inline-block;\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .ccm-header,\n  .ccm-header-shell[data-header-collapsed] .ccm-header,\n  .ccm-header-shell .ccm-header[hidden],\n  .ccm-header-shell[data-header-ssr] .ccm-header-sk {\n    transition: none;\n    animation: none;\n  }\n}\n\n@media (max-width: 768px) {\n  .ccm-header-shell[data-header-ssr] .ccm-header {\n    padding: 8px 12px;\n  }\n\n  .ccm-header-shell[data-header-ssr] .ccm-header-sk-hide-compact {\n    display: none !important;\n  }\n}\n","markup":"\u003cdiv class=\"ccm-header-shell\" data-header-collapsed data-header-ssr>\u003cheader class=\"ccm-header\" aria-busy=\"true\">\u003cdiv class=\"ccm-header-main\">\u003cdiv class=\"ccm-header-skeleton-home\" aria-hidden=\"true\">\u003cspan class=\"ccm-header-sk ccm-header-sk-home\">\u003c/span>\u003cspan class=\"ccm-header-sk-divider\">\u003c/span>\u003c/div>\u003cdiv class=\"ccm-header-title-group\">\u003cspan class=\"ccm-header-title\">\u003c/span>\u003cspan class=\"ccm-header-sk ccm-header-sk-tenant\" aria-hidden=\"true\">\u003c/span>\u003cspan class=\"ccm-header-sk ccm-header-sk-title\" aria-hidden=\"true\">\u003c/span>\u003cspan class=\"ccm-header-sk ccm-header-sk-mini\" aria-hidden=\"true\">\u003c/span>\u003cspan class=\"ccm-header-sk ccm-header-sk-mini ccm-header-sk-feishu-only\" aria-hidden=\"true\">\u003c/span>\u003c/div>\u003cnav class=\"ccm-header-actions\">\u003c/nav>\u003c/div>\u003cdiv class=\"ccm-header-details\" aria-hidden=\"true\">\u003cspan class=\"ccm-header-sk ccm-header-sk-meta-sm\">\u003c/span>\u003cspan class=\"ccm-header-sk ccm-header-sk-meta-md\">\u003c/span>\u003cspan class=\"ccm-header-sk ccm-header-sk-meta-lg ccm-header-sk-hide-compact\">\u003c/span>\u003c/div>\u003c/header>\u003cbutton type=\"button\" class=\"ccm-header-restore\" data-header-restore>\u003csvg viewBox=\"0 0 24 24\" aria-hidden=\"true\">\u003cpath d=\"M2.293 7.707a1 1 0 0 1 1.414 0L12 16l8.293-8.293a1 1 0 1 1 1.414 1.414l-8.293 8.293a2 2 0 0 1-2.828 0L2.293 9.121a1 1 0 0 1 0-1.414Z\">\u003c/path>\u003c/svg>\u003c/button>\u003cdiv class=\"ccm-header-watermark\">\u003cspan class=\"ccm-header-watermark-brand\">\u003c/span>\u003c/div>\u003c/div>","wording":{"webpage":["网页","Webpage"],"fullScreen":["全屏","Full screen"],"restore":["显示工具栏","Show toolbar"],"watermark":["豆包 AI 生成","Generated by Doubao AI"]},"watermarkImage":"https://lf3-static.bytednsdoc.com/obj/eden-cn/LMfspH/ljhwZthlaukjlkulzlp/miaoda-ui/Doubao_watermark_aigc.svg"},{"src":"https://comment.doubao.link/iframe","origin":"https://comment.doubao.link","title":"tilequant-explained","collapsed":true,"surface":"doubao"});</script><!--<base href="/app/app_17m4wweft7b/">--><base href="."><script src="./tilequant-explain_files/browser.cn.js.下载" crossorigin="anonymous"></script><script>if(window.Slardar){Slardar("context.merge",{app_id:"app_17m4wweft7b",user_id:"",tenant_id:"6313365922",app_type:"9",arch_type:"4"});Slardar("init",{bid:"flow_web",env:"cn-release-production-samantha"});Slardar("start")}</script><script>(function(e,t){e.LogAnalyticsObject=t;if(!e[t]){function c(){c.q.push(arguments)}c.q=[];e[t]=c}e[t].l=+new Date})(window,"collectEvent");var s=document.createElement("script");s.src="https://lf3-cdn-tos.bytescm.com/obj/static/log-sdk/collect/5.1/collect.js";s.crossOrigin="anonymous";s.async=true;s.onerror=function(){console.warn("Failed to load Tea script")};document.head.appendChild(s)</script><script src="./tilequant-explain_files/collect.js.下载" crossorigin="anonymous" async=""></script><script>window.appId="app_17m4wweft7b";window.userId="";window.tenantId="6313365922";window.csrfToken="e81ffcdd381eb864f074077f70dc39135b3936fe6b8f5cdca6341437280d0671";window.appEnv="runtime";window.__teaChannelDomain__="https://mcs-bd.feishu.cn";window.__miaodaCommentIframeOrigin__="https://comment.doubao.link";globalThis.CLIENT_BASE_PATH="/app/app_17m4wweft7b";globalThis.ENVIRONMENT="online"</script><script>"use strict";var MiaodaRuntime=(()=>{var Ne=Object.create;var M=Object.defineProperty;var Fe=Object.getOwnPropertyDescriptor;var He=Object.getOwnPropertyNames;var xe=Object.getPrototypeOf,Oe=Object.prototype.hasOwnProperty;var D=(t,e)=>()=>(e||t((e={exports:{}}).exports,e),e.exports),G=(t,e)=>{for(var o in e)M(t,o,{get:e[o],enumerable:!0})},Q=(t,e,o,h)=>{if(e&&typeof e=="object"||typeof e=="function")for(let l of He(e))!Oe.call(t,l)&&l!==o&&M(t,l,{get:()=>e[l],enumerable:!(h=Fe(e,l))||h.enumerable});return t};var Z=(t,e,o)=>(o=t!=null?Ne(xe(t)):{},Q(e||!t||!t.__esModule?M(o,"default",{value:t,enumerable:!0}):o,t)),De=t=>Q(M({},"__esModule",{value:!0}),t);var ee=D((Y,B)=>{"use strict";(function(t){"use strict";function e(n,m){var r=(n&65535)+(m&65535),I=(n>>16)+(m>>16)+(r>>16);return I<<16|r&65535}function o(n,m){return n<<m|n>>>32-m}function h(n,m,r,I,k,S){return e(o(e(e(m,n),e(I,S)),k),r)}function l(n,m,r,I,k,S,E){return h(m&r|~m&I,n,m,k,S,E)}function p(n,m,r,I,k,S,E){return h(m&I|r&~I,n,m,k,S,E)}function f(n,m,r,I,k,S,E){return h(m^r^I,n,m,k,S,E)}function g(n,m,r,I,k,S,E){return h(r^(m|~I),n,m,k,S,E)}function v(n,m){n[m>>5]|=128<<m%32,n[(m+64>>>9<<4)+14]=m;var r,I,k,S,E,c=1732584193,s=-271733879,d=-1732584194,a=271733878;for(r=0;r<n.length;r+=16)I=c,k=s,S=d,E=a,c=l(c,s,d,a,n[r],7,-680876936),a=l(a,c,s,d,n[r+1],12,-389564586),d=l(d,a,c,s,n[r+2],17,606105819),s=l(s,d,a,c,n[r+3],22,-1044525330),c=l(c,s,d,a,n[r+4],7,-176418897),a=l(a,c,s,d,n[r+5],12,1200080426),d=l(d,a,c,s,n[r+6],17,-1473231341),s=l(s,d,a,c,n[r+7],22,-45705983),c=l(c,s,d,a,n[r+8],7,1770035416),a=l(a,c,s,d,n[r+9],12,-1958414417),d=l(d,a,c,s,n[r+10],17,-42063),s=l(s,d,a,c,n[r+11],22,-1990404162),c=l(c,s,d,a,n[r+12],7,1804603682),a=l(a,c,s,d,n[r+13],12,-40341101),d=l(d,a,c,s,n[r+14],17,-1502002290),s=l(s,d,a,c,n[r+15],22,1236535329),c=p(c,s,d,a,n[r+1],5,-165796510),a=p(a,c,s,d,n[r+6],9,-1069501632),d=p(d,a,c,s,n[r+11],14,643717713),s=p(s,d,a,c,n[r],20,-373897302),c=p(c,s,d,a,n[r+5],5,-701558691),a=p(a,c,s,d,n[r+10],9,38016083),d=p(d,a,c,s,n[r+15],14,-660478335),s=p(s,d,a,c,n[r+4],20,-405537848),c=p(c,s,d,a,n[r+9],5,568446438),a=p(a,c,s,d,n[r+14],9,-1019803690),d=p(d,a,c,s,n[r+3],14,-187363961),s=p(s,d,a,c,n[r+8],20,1163531501),c=p(c,s,d,a,n[r+13],5,-1444681467),a=p(a,c,s,d,n[r+2],9,-51403784),d=p(d,a,c,s,n[r+7],14,1735328473),s=p(s,d,a,c,n[r+12],20,-1926607734),c=f(c,s,d,a,n[r+5],4,-378558),a=f(a,c,s,d,n[r+8],11,-2022574463),d=f(d,a,c,s,n[r+11],16,1839030562),s=f(s,d,a,c,n[r+14],23,-35309556),c=f(c,s,d,a,n[r+1],4,-1530992060),a=f(a,c,s,d,n[r+4],11,1272893353),d=f(d,a,c,s,n[r+7],16,-155497632),s=f(s,d,a,c,n[r+10],23,-1094730640),c=f(c,s,d,a,n[r+13],4,681279174),a=f(a,c,s,d,n[r],11,-358537222),d=f(d,a,c,s,n[r+3],16,-722521979),s=f(s,d,a,c,n[r+6],23,76029189),c=f(c,s,d,a,n[r+9],4,-640364487),a=f(a,c,s,d,n[r+12],11,-421815835),d=f(d,a,c,s,n[r+15],16,530742520),s=f(s,d,a,c,n[r+2],23,-995338651),c=g(c,s,d,a,n[r],6,-198630844),a=g(a,c,s,d,n[r+7],10,1126891415),d=g(d,a,c,s,n[r+14],15,-1416354905),s=g(s,d,a,c,n[r+5],21,-57434055),c=g(c,s,d,a,n[r+12],6,1700485571),a=g(a,c,s,d,n[r+3],10,-1894986606),d=g(d,a,c,s,n[r+10],15,-1051523),s=g(s,d,a,c,n[r+1],21,-2054922799),c=g(c,s,d,a,n[r+8],6,1873313359),a=g(a,c,s,d,n[r+15],10,-30611744),d=g(d,a,c,s,n[r+6],15,-1560198380),s=g(s,d,a,c,n[r+13],21,1309151649),c=g(c,s,d,a,n[r+4],6,-145523070),a=g(a,c,s,d,n[r+11],10,-1120210379),d=g(d,a,c,s,n[r+2],15,718787259),s=g(s,d,a,c,n[r+9],21,-343485551),c=e(c,I),s=e(s,k),d=e(d,S),a=e(a,E);return[c,s,d,a]}function L(n){var m,r="",I=n.length*32;for(m=0;m<I;m+=8)r+=String.fromCharCode(n[m>>5]>>>m%32&255);return r}function w(n){var m,r=[];for(r[(n.length>>2)-1]=void 0,m=0;m<r.length;m+=1)r[m]=0;var I=n.length*8;for(m=0;m<I;m+=8)r[m>>5]|=(n.charCodeAt(m/8)&255)<<m%32;return r}function C(n){return L(v(w(n),n.length*8))}function T(n,m){var r,I=w(n),k=[],S=[],E;for(k[15]=S[15]=void 0,I.length>16&&(I=v(I,n.length*8)),r=0;r<16;r+=1)k[r]=I[r]^909522486,S[r]=I[r]^1549556828;return E=v(k.concat(w(m)),512+m.length*8),L(v(S.concat(E),640))}function _(n){var m="0123456789abcdef",r="",I,k;for(k=0;k<n.length;k+=1)I=n.charCodeAt(k),r+=m.charAt(I>>>4&15)+m.charAt(I&15);return r}function R(n){return unescape(encodeURIComponent(n))}function i(n){return C(R(n))}function u(n){return _(i(n))}function b(n,m){return T(R(n),R(m))}function y(n,m){return _(b(n,m))}function P(n,m,r){return m?r?b(m,n):y(m,n):r?i(n):u(n)}typeof define=="function"&&define.amd?define(function(){return P}):typeof B=="object"&&B.exports?B.exports=P:t.md5=P})(Y)});var ne=D((N,te)=>{"use strict";(function(t,e){typeof N=="object"?te.exports=N=e():typeof define=="function"&&define.amd?define([],e):t.CryptoJS=e()})(N,function(){var t=t||(function(e,o){var h=Object.create||(function(){function i(){}return function(u){var b;return i.prototype=u,b=new i,i.prototype=null,b}})(),l={},p=l.lib={},f=p.Base=(function(){return{extend:function(i){var u=h(this);return i&&u.mixIn(i),(!u.hasOwnProperty("init")||this.init===u.init)&&(u.init=function(){u.$super.init.apply(this,arguments)}),u.init.prototype=u,u.$super=this,u},create:function(){var i=this.extend();return i.init.apply(i,arguments),i},init:function(){},mixIn:function(i){for(var u in i)i.hasOwnProperty(u)&&(this[u]=i[u]);i.hasOwnProperty("toString")&&(this.toString=i.toString)},clone:function(){return this.init.prototype.extend(this)}}})(),g=p.WordArray=f.extend({init:function(i,u){i=this.words=i||[],u!=o?this.sigBytes=u:this.sigBytes=i.length*4},toString:function(i){return(i||L).stringify(this)},concat:function(i){var u=this.words,b=i.words,y=this.sigBytes,P=i.sigBytes;if(this.clamp(),y%4)for(var n=0;n<P;n++){var m=b[n>>>2]>>>24-n%4*8&255;u[y+n>>>2]|=m<<24-(y+n)%4*8}else for(var n=0;n<P;n+=4)u[y+n>>>2]=b[n>>>2];return this.sigBytes+=P,this},clamp:function(){var i=this.words,u=this.sigBytes;i[u>>>2]&=4294967295<<32-u%4*8,i.length=e.ceil(u/4)},clone:function(){var i=f.clone.call(this);return i.words=this.words.slice(0),i},random:function(i){for(var u=[],b=(function(r){var r=r,I=987654321,k=4294967295;return function(){I=36969*(I&65535)+(I>>16)&k,r=18e3*(r&65535)+(r>>16)&k;var S=(I<<16)+r&k;return S/=4294967296,S+=.5,S*(e.random()>.5?1:-1)}}),y=0,P;y<i;y+=4){var n=b((P||e.random())*4294967296);P=n()*987654071,u.push(n()*4294967296|0)}return new g.init(u,i)}}),v=l.enc={},L=v.Hex={stringify:function(i){for(var u=i.words,b=i.sigBytes,y=[],P=0;P<b;P++){var n=u[P>>>2]>>>24-P%4*8&255;y.push((n>>>4).toString(16)),y.push((n&15).toString(16))}return y.join("")},parse:function(i){for(var u=i.length,b=[],y=0;y<u;y+=2)b[y>>>3]|=parseInt(i.substr(y,2),16)<<24-y%8*4;return new g.init(b,u/2)}},w=v.Latin1={stringify:function(i){for(var u=i.words,b=i.sigBytes,y=[],P=0;P<b;P++){var n=u[P>>>2]>>>24-P%4*8&255;y.push(String.fromCharCode(n))}return y.join("")},parse:function(i){for(var u=i.length,b=[],y=0;y<u;y++)b[y>>>2]|=(i.charCodeAt(y)&255)<<24-y%4*8;return new g.init(b,u)}},C=v.Utf8={stringify:function(i){try{return decodeURIComponent(escape(w.stringify(i)))}catch{throw new Error("Malformed UTF-8 data")}},parse:function(i){return w.parse(unescape(encodeURIComponent(i)))}},T=p.BufferedBlockAlgorithm=f.extend({reset:function(){this._data=new g.init,this._nDataBytes=0},_append:function(i){typeof i=="string"&&(i=C.parse(i)),this._data.concat(i),this._nDataBytes+=i.sigBytes},_process:function(i){var u=this._data,b=u.words,y=u.sigBytes,P=this.blockSize,n=P*4,m=y/n;i?m=e.ceil(m):m=e.max((m|0)-this._minBufferSize,0);var r=m*P,I=e.min(r*4,y);if(r){for(var k=0;k<r;k+=P)this._doProcessBlock(b,k);var S=b.splice(0,r);u.sigBytes-=I}return new g.init(S,I)},clone:function(){var i=f.clone.call(this);return i._data=this._data.clone(),i},_minBufferSize:0}),_=p.Hasher=T.extend({cfg:f.extend(),init:function(i){this.cfg=this.cfg.extend(i),this.reset()},reset:function(){T.reset.call(this),this._doReset()},update:function(i){return this._append(i),this._process(),this},finalize:function(i){i&&this._append(i);var u=this._doFinalize();return u},blockSize:512/32,_createHelper:function(i){return function(u,b){return new i.init(b).finalize(u)}},_createHmacHelper:function(i){return function(u,b){return new R.HMAC.init(i,b).finalize(u)}}}),R=l.algo={};return l})(Math);return t})});var oe=D((F,re)=>{"use strict";(function(t,e){typeof F=="object"?re.exports=F=e(ne()):typeof define=="function"&&define.amd?define(["./core"],e):e(t.CryptoJS)})(F,function(t){return(function(){var e=t,o=e.lib,h=o.WordArray,l=o.Hasher,p=e.algo,f=[],g=p.SHA1=l.extend({_doReset:function(){this._hash=new h.init([1732584193,4023233417,2562383102,271733878,3285377520])},_doProcessBlock:function(v,L){for(var w=this._hash.words,C=w[0],T=w[1],_=w[2],R=w[3],i=w[4],u=0;u<80;u++){if(u<16)f[u]=v[L+u]|0;else{var b=f[u-3]^f[u-8]^f[u-14]^f[u-16];f[u]=b<<1|b>>>31}var y=(C<<5|C>>>27)+i+f[u];u<20?y+=(T&_|~T&R)+1518500249:u<40?y+=(T^_^R)+1859775393:u<60?y+=(T&_|T&R|_&R)-1894007588:y+=(T^_^R)-899497514,i=R,R=_,_=T<<30|T>>>2,T=C,C=y}w[0]=w[0]+C|0,w[1]=w[1]+T|0,w[2]=w[2]+_|0,w[3]=w[3]+R|0,w[4]=w[4]+i|0},_doFinalize:function(){var v=this._data,L=v.words,w=this._nDataBytes*8,C=v.sigBytes*8;return L[C>>>5]|=128<<24-C%32,L[(C+64>>>9<<4)+14]=Math.floor(w/4294967296),L[(C+64>>>9<<4)+15]=w,v.sigBytes=L.length*4,this._process(),this._hash},clone:function(){var v=l.clone.call(this);return v._hash=this._hash.clone(),v}});e.SHA1=l._createHelper(g),e.HmacSHA1=l._createHmacHelper(g)})(),t.SHA1})});var wt={};G(wt,{TrackKey:()=>V,comments:()=>O,name:()=>vt,reportTeaEvent:()=>j,version:()=>gt});var ue=Z(ee(),1),fe=Z(oe(),1);function A(){return window.appId||null}function U(){var o;let t="suda-csrf-token",e=document.cookie.split("; ");for(let h of e){let[l,p]=h.split("=");if(l===t)return decodeURIComponent(p)}return(o=window.csrfToken)!=null?o:null}function $(){let t=globalThis.CLIENT_BASE_PATH||"/";return/^\/app\/[^/]/.test(t)}function ie(){switch(globalThis.ENVIRONMENT){case"gray":return"PRE";case"online":return"ONLINE";default:return"BOE"}}function se(){return window.appEnv!=null?window.appEnv==="runtime":!0}function ae(){let t=navigator.userAgent,e=/(phone|pad|pod|iPhone|iPod|ios|iPad|Android|Mobile|BlackBerry|IEMobile|MQQBrowser|JUC|Fennec|wOSBrowser|BrowserNG|WebOS|Symbian|Windows Phone)/i.test(t),o=/iPad|Tab|Tablet/i.test(t)&&navigator.maxTouchPoints>1;return e||o}async function ce(){var h;let t=A();if(!t)return{code:1,msg:"appId is required",data:{}};let e=$()?`/app/${t}/__runtime__/api/v1/studio/lark/user_info`:`/spark/b/${t}/lark/user_info`;return await(await fetch(e,{headers:{"X-Suda-Csrf-Token":(h=U())!=null?h:""}})).json()}var V={VIEW:"aily_agent_artifact_page_view"},Ue="08a441",$e="42b91e";function de(t){let e=String(t);return(0,fe.default)(Ue+(0,ue.default)(e+$e)).toString()}var W=!1;async function We(){var p,f,g,v;let{data:t}=await ce(),{tenantID:e,userID:o}=t||{},h=o&&o!=="0"?de(o):void 0,l=e&&e!=="0"?de(e):void 0;(p=window.collectEvent)==null||p.call(window,"init",{app_id:788827,channel:"cn",disable_auto_pv:!1,enable_ab_test:!1,enable_debug:!1,enable_stay_duration:!0,reportTime:1e3}),(g=window.collectEvent)==null||g.call(window,"config",{user_unique_id:h,device_type:ae()?"mobile":"pc",evtParams:{open_from:(f=new URLSearchParams(window.location.search).get("open-from"))!=null?f:void 0,env:ie(),user_id:h,tenant_id:l}}),W=!0,(v=window.collectEvent)==null||v.call(window,"start")}async function j({trackKey:t,trackParams:e={}}){var o;try{W||(W=!0,await We()),(o=window.collectEvent)==null||o.call(window,t,e)}catch(h){console.error(h)}}function le(){return j({trackKey:V.VIEW,trackParams:{artifact_uid:A(),agent_id:"agent_miaoda",url:window.location.href}})}function pe(){if(typeof crypto!="undefined"&&crypto.getRandomValues){let e=new Uint8Array(8);return crypto.getRandomValues(e),Array.from(e).map(o=>o.toString(16).padStart(2,"0")).join("")}let t="";for(let e=0;e<16;e++)t+=Math.floor(Math.random()*16).toString(16);return t}var me="x_sdk_device_id";function Ve(){try{let t=localStorage.getItem(me);return t||(t=pe(),localStorage.setItem(me,t)),t}catch{return pe()}}function je(){let t=typeof navigator!="undefined"?navigator.userAgent:"";return t&&(/Android/i.test(t)&&/Mobile/i.test(t)||/iPhone|iPod/i.test(t)||/BlackBerry|IEMobile|Opera Mini/i.test(t))?"mobile":"desktop"}var ze="pageSessionID";function Je(){try{return new URLSearchParams(window.location.search).get(ze)||""}catch{return""}}function Xe(t={}){let e=t.pvId||Je();return{app_id:window.appId||"",tenant_id:window.tenantId||"",user_id:window.userId||"",did:Ve(),module:"app_web",app_env:"runtime",source_type:"user",device_type:je(),release_commit_id:window.__RELEASE_COMMIT_ID__||"",...e?{pv_id:e}:{}}}function he(t){let e=Math.round(t);if(!Number.isFinite(e))throw new RangeError(`toNanoString: \u975E\u6CD5\u65F6\u95F4\u6233 ${t}`);return typeof BigInt!="function"?e===0?"0":`${e}000000`:String(BigInt(e)*BigInt(1e6))}var Ke="1.0.2";function qe(t,e){let o=Xe(e),h=he(Date.now());return{metricsData:{resource:{attributes:{sdk_version:Ke,sdk_lang:"javascript",sdk_type:"client-frontend"}},metrics:[{name:"apaas_internal_metrics_pv_uv",description:"Count of page views",unit:"",scopeName:"apaas_internal_metrics_pv_uv",sum:{aggregationTemporality:1,isMonotonic:!0,dataPoints:t.map(l=>({attributes:{...o,url:l.url,path:l.path,referrer:l.referrer},startTimeUnixNano:he(l.timestampMs),timeUnixNano:h,asDouble:1}))}}]}}}function Ge(t,e,o={},h){if(e.length===0)return;let l;try{l=JSON.stringify(qe(e,h))}catch{return}try{fetch(t,{method:"POST",headers:{"Content-Type":"application/json","X-Suda-Csrf-Token":window.csrfToken||"",...o},body:l,keepalive:!0}).catch(()=>{})}catch{}}var z="__APAAS_PV_TRACKER_STARTED__";function Qe(){try{let t=window;return t[z]?!1:(t[z]=!0,!0)}catch{return!0}}function ge(){try{window[z]=!1}catch{}}var Ze=class ve{constructor(){this.started=!1,this.disposers=[],this.holdsPvReporting=!1,this.buffer=[]}static get instance(){return this._instance||(this._instance=new ve),this._instance}start(e){var o;if(!this.started&&Qe()){this.holdsPvReporting=!0,this.config=e,this.started=!0;try{this.listenRouteChanges(),this.registerLifecycleListeners();let h=(o=e.flushIntervalMs)!=null?o:1e4;this.flushTimer=setInterval(()=>this.flush(),h)}catch(h){throw this.started=!1,this.flushTimer&&(clearInterval(this.flushTimer),this.flushTimer=void 0),this.holdsPvReporting=!1,ge(),h}}}shutdown(){this.flush(),this.flushTimer&&(clearInterval(this.flushTimer),this.flushTimer=void 0),this.firstFlushTimer&&(clearTimeout(this.firstFlushTimer),this.firstFlushTimer=void 0),this.started=!1;for(let e of this.disposers.splice(0))try{e()}catch{}this.holdsPvReporting&&(this.holdsPvReporting=!1,ge())}pageKey(){let{origin:e,pathname:o,search:h}=window.location;return`${e}${o}${h}`}scheduleFirstFlush(){var e;let o=(e=this.config)==null?void 0:e.firstFlushDelayMs;o==null||this.firstFlushTimer||(this.firstFlushTimer=setTimeout(()=>this.flush(),o))}recordPv(){let e=this.pageKey();this.lastKey!==e&&(this.lastKey=e,this.buffer.push({url:window.location.href,path:window.location.pathname,referrer:document.referrer,timestampMs:Date.now()}),this.scheduleFirstFlush())}flush(){if(!this.config||this.buffer.length===0)return;let e=this.buffer.splice(0);Ge(this.config.collectorUrl,e,this.config.headers,{pvId:this.config.pvId})}listenRouteChanges(){this.recordPv();let e=()=>this.recordPv();window.addEventListener("popstate",e),this.disposers.push(()=>window.removeEventListener("popstate",e)),this.patchHistory("pushState"),this.patchHistory("replaceState")}patchHistory(e){let o=history[e],h=()=>this.recordPv();history[e]=function(...l){let p=o.apply(this,l);return h(),p},this.disposers.push(()=>{history[e]=o})}registerLifecycleListeners(){let e=()=>{document.visibilityState==="hidden"&&this.flush()};document.addEventListener("visibilitychange",e),this.disposers.push(()=>document.removeEventListener("visibilitychange",e));let o=()=>this.flush();window.addEventListener("pagehide",o),this.disposers.push(()=>window.removeEventListener("pagehide",o))}},we=Ze.instance;function ye(){var o;let t=(o=A())!=null?o:"",e=$()?`/app/${t}/__runtime__/api/v1/observability/metrics/collect`:`/spark/app/${t}/runtime/api/v1/observability/metrics/collect`;we.start({collectorUrl:e})}var Ye=/\bLark\//i;function _e(){var e,o,h,l;let t=window;return typeof((h=(o=(e=t.webkit)==null?void 0:e.messageHandlers)==null?void 0:o.invokeNative)==null?void 0:h.postMessage)=="function"||typeof((l=t.Lark_Bridge)==null?void 0:l.invokeNative)=="function"?!0:Ye.test(navigator.userAgent)}function be({messageIds:t,token:e,docType:o=113}){var g,v;if(t.length===0||!e)return!1;let h={apiName:"markMiaodaFeedMessagesRead",data:{__v2__:!0,messageIds:t.map(String),token:e,docType:o}},l=window,p=(v=(g=l.webkit)==null?void 0:g.messageHandlers)==null?void 0:v.invokeNative;if(p!=null&&p.postMessage)return p.postMessage(h),!0;let f=l.Lark_Bridge;return f!=null&&f.invokeNative?(f.invokeNative(JSON.stringify(h)),!0):!1}var et=113,tt="/app/",nt="/__runtime__/api/v1/devops/read_lark_messages";function rt(t){if(!t||typeof t!="object")return[];let{data:e}=t;return Array.isArray(e)?e.map(String):e&&Array.isArray(e.message_ids)?e.message_ids.map(String):[]}var Ie=!1;async function ot(t){var h;let e=await fetch(`${tt}${t}${nt}`,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json","X-Suda-Csrf-Token":(h=U())!=null?h:""}});if(!e.ok)return[];let o=await e.json();return rt(o)}async function Se(){if(Ie||!_e())return;Ie=!0;let t=A();if(t)try{let e=await ot(t);if(!e.length)return;be({messageIds:e,token:t,docType:et})}catch{}}function Ee(){let t="inspector-id";document.addEventListener("DOMContentLoaded",()=>{let e=window.Babel;if(!e||!e.registerPlugin)return;let o=null,h=()=>{let p={},f=0;return document.querySelectorAll('script[type="text/babel"],script[type="text/jsx"]').forEach(g=>{let v=g.getAttribute("src");if(v){let L=v.split("?")[0],w=L.split("/").pop()||L;p[w]=w in p?"":L}else{f++;let L=f===1?"Inline Babel script":`Inline Babel script (${f})`;p[L]=g.getAttribute("data-filename")||`inline-${f-1}`}}),p};e.availablePlugins&&delete e.availablePlugins[t],e.registerPlugin(t,({types:p})=>({visitor:{JSXOpeningElement(f,g){let v=f.node;if(v.name&&v.name.type==="JSXMemberExpression")return;for(let y=0;y<v.attributes.length;y++){let P=v.attributes[y];if(P.type==="JSXAttribute"&&P.name&&P.name.name==="data-inspector-id")return}let L=g.file&&g.file.opts&&g.file.opts.filename||"?";o===null&&(o=h());let w=L.split("?")[0],C=w.split("/").pop()||w,T=o[L]||o[C]||w.replace(/^\/?[a-z][a-z0-9+.-]*:\/{1,2}[^/]+/i,"").replace(/^\/+/,"")||L,_=v.loc&&v.loc.start,R=_?_.line:0,i=_?_.column+1:0,u=v.name&&v.name.type==="JSXIdentifier"?v.name.name:T,b=`jsx:${T}:${u}:${R}:${i}`;v.attributes.push(p.jsxAttribute(p.jsxIdentifier("data-inspector-id"),p.stringLiteral(b)))}}}));let l="";try{let p=document.getElementById("__srcmap");if(p&&p.textContent){let f=JSON.parse(p.textContent),g=f==null?void 0:f.file;typeof g=="string"&&(l=g)}}catch{}document.querySelectorAll('script[type="text/babel"],script[type="text/jsx"]').forEach((p,f)=>{let g=p.getAttribute("data-plugins")||"";if(g.indexOf(t)<0&&p.setAttribute("data-plugins",g?`${g},${t}`:t),!p.hasAttribute("data-filename")){let v=l?`${l}#inline-${f}`:`inline-${f}`;p.setAttribute("data-filename",p.getAttribute("src")||v)}})})}var O={};G(O,{destroy:()=>ut,init:()=>X,version:()=>dt});var it=new Set(["https://comment.feishuapp.cn","https://comment.aiforce.cloud","https://comment.doubaoapps.com","https://comment.feishu.link","https://comment.feishuapp.com","https://comment.doubaowork.link","https://comment.doubao.link"]);function H(t,e){try{let o=new URL(t.src,document.URL);return!t.isConnected||t.hasAttribute("srcdoc")||!(e?o.origin===e:it.has(o.origin))||o.username||o.password?void 0:o}catch{return}}function x(){try{let t=window.__miaodaCommentIframeOrigin__;if(!t)return;let e=new URL(t);return e.protocol==="https:"&&!e.username&&!e.password&&e.origin===t?t:void 0}catch{return}}var ke="ccm-comment-bootstrap",st=x();function Ce(){return(t,e,o)=>{let h=H(t,st);return h?new Promise((l,p)=>{var C;let f=()=>{clearTimeout(w),window.removeEventListener("message",L),o.removeEventListener("abort",v)},g=T=>{f(),p(T)},v=()=>g(new Error("Comment session destroyed")),L=T=>{let _=T.data;if(T.source!==t.contentWindow||T.origin!==h.origin||(_==null?void 0:_.channel)!==ke||_.version!==1||_.type!=="waiting"||_.bootstrapSource===void 0)return;if(typeof _.bootstrapSource!="string"||!_.bootstrapSource.length||_.bootstrapSource.length>65536||typeof _.bootstrapVersion!="string"||!/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9]+(?:\.[a-zA-Z0-9]+)*)?$/.test(_.bootstrapVersion)||_.bootstrapVersion.length>64||typeof _.buildId!="string"||!_.buildId.length||_.buildId.length>128){g(new Error("Invalid comment bootstrap payload"));return}f();let R=window,i=R.CCMCommentBootstrap,u=document.createElement("script");e&&(u.nonce=e),u.textContent=_.bootstrapSource;try{R.CCMCommentBootstrap=void 0,document.head.appendChild(u);let b=R.CCMCommentBootstrap;if(!b||typeof b.init!="function"||b.version!==_.bootstrapVersion||b.buildId!==_.buildId)throw new Error("Comment bootstrap blocked or version/buildId mismatch");l(b)}catch(b){R.CCMCommentBootstrap=i,p(b)}finally{u.remove()}},w=setTimeout(()=>g(new Error("Comment bootstrap announcement timed out")),15e3);if(window.addEventListener("message",L),o.addEventListener("abort",v,{once:!0}),o.aborted){v();return}(C=t.contentWindow)==null||C.postMessage({channel:ke,version:1,type:"request-bootstrap"},h.origin)}):Promise.reject(new Error("Untrusted comment iframe"))}}function Pe(t){let e;function o(){e==null||e.session.destroy()}function h(l){let{iframe:p}=l;if(!(p instanceof HTMLIFrameElement))throw new Error("A comment iframe is required");if((e==null?void 0:e.iframe)===p)return e.session;o();let f=new AbortController,g,v=new Promise((C,T)=>{let _=()=>{i(),C()},R=()=>{i(),T(new Error("Comment session destroyed"))},i=()=>{document.removeEventListener("DOMContentLoaded",_),f.signal.removeEventListener("abort",R)};f.signal.addEventListener("abort",R,{once:!0}),document.readyState==="loading"?document.addEventListener("DOMContentLoaded",_,{once:!0}):_()}).then(async()=>{if(f.signal.aborted)throw new Error("Comment session destroyed");let C=await t(l,f.signal);if(g=C,f.signal.aborted)throw C.destroy(),new Error("Comment session destroyed");return C.ready}),L=C=>{C.persisted||w.destroy()},w={ready:v,destroy(){f.abort(),g==null||g.destroy(),window.removeEventListener("pagehide",L),(e==null?void 0:e.session)===w&&(e=void 0)}};return e={iframe:p,session:w},window.addEventListener("pagehide",L),v.catch(()=>w.destroy()),w}return{init:h,destroy:o}}var at=document.currentScript instanceof HTMLScriptElement?document.currentScript.nonce:void 0,Te="__miaodaCommentRuntime__",Re=window,ct=Ce(),Le,J=(Le=Re[Te])!=null?Le:Pe(async(t,e)=>{let o=await ct(t.iframe,t.nonce,e);if(e.aborted)throw new Error("Comment session destroyed");return o.init(t)});Re[Te]=J;var dt="alpha.20261125112151";function X({iframe:t,nonce:e=at}){return J.init({iframe:t,nonce:e})}var ut=J.destroy;function Ae(){let t=()=>{let e=document.getElementById("miaoda-html-comment");if(e instanceof HTMLIFrameElement)try{X({iframe:e}).ready.catch(o=>{console.warn("[MiaodaComments] initialization failed",o)})}catch(o){console.warn("[MiaodaComments] initialization failed",o)}};document.readyState==="loading"?document.addEventListener("DOMContentLoaded",t,{once:!0}):t()}var ft=/^[MmLlHhVvCcSsQqTtAaZz0-9.,\- ]+$/,lt=/^app_[a-zA-Z0-9]+$/;function Me(t){return typeof t=="string"&&lt.test(t)?t:""}function pt(t,e){try{let o=new URL(String(t)),h=e?"https://accounts.doubao.com":"https://open.feishu.cn",l=e?"/authorize":"/open-apis/authen/v1/authorize";return o.protocol==="https:"&&!o.username&&!o.password&&o.origin===h&&o.pathname===l?o.href:""}catch{return""}}function mt(t){if(!t||typeof t!="object")return!1;let e=t;return[e.top,e.right,e.bottom,e.left].every(o=>typeof o=="number"&&Number.isFinite(o)&&o>=0)}function ht(t,e={}){var m,r,I,k;let o=H(t,e.trustedOrigin);if(!o)return()=>{};let h=(m=e.location)!=null?m:window.location,l=(r=e.fetch)!=null?r:window.fetch.bind(window),p=(I=e.navigate)!=null?I:(S=>window.location.assign(S)),f=Me((k=e.appId)!=null?k:window.appId),g=document.documentElement,v=g.style.getPropertyValue("overflow"),L=g.style.getPropertyPriority("overflow"),w=!1,C=!1,T=!1,_=!1,R=()=>{var S;(S=t.contentWindow)==null||S.postMessage({type:"ccm-share-init",pageUrl:h.href},o.origin)},i=S=>{S&&!w?(w=!0,g.style.setProperty("overflow","hidden")):!S&&w&&(w=!1,v?g.style.setProperty("overflow",v,L):g.style.removeProperty("overflow"))},u=async()=>{var s;if(C||!f)return;let S=h.hostname.toLowerCase(),E=S.endsWith(".doubao.link"),c=S.endsWith(".feishu.link");if(!(!E&&!c)){C=!0;try{let d=E?`${o.origin}/iframe/login?app_id=${encodeURIComponent(f)}&redirect_uri=${encodeURIComponent(h.href)}`:`/app/${encodeURIComponent(f)}/__runtime__/api/v1/account/login/url?acceptedPolicy=true&redirectURI=${encodeURIComponent(h.href)}`,a=await l(d,{credentials:"include",cache:"no-store"});if(!a.ok)throw new Error("LOGIN_URL_REQUEST_FAILED");let K=await a.json(),q=pt(K.status_code==="0"?(s=K.data)==null?void 0:s.loginURL:void 0,E);if(!q)throw new Error("INVALID_LOGIN_URL");p(q)}catch{C=!1}}},b=()=>{T||!f||(T=!0,p(`/app/${encodeURIComponent(f)}/runtime/page/logout?redirect=${encodeURIComponent(h.href)}`))},y=S=>{if(S.source!==t.contentWindow||S.origin!==o.origin)return;let E=S.data||{};if(E.version===1&&E.type==="ccm-share-login"){u();return}if(E.version===1&&E.type==="ccm-share-logout"){b();return}if(E.type==="ccm-share-ready"){R();return}if(E.type==="ccm-share-clip"){if(E.mode==="none")t.style.clipPath="none";else if(E.mode==="inset"&&mt(E.rect)){let{top:c,right:s,bottom:d,left:a}=E.rect;t.style.clipPath=`inset(${c}px ${s}px ${d}px ${a}px)`}else E.mode==="path"&&typeof E.path=="string"&&ft.test(E.path)&&(t.style.clipPath=`path("${E.path}")`);return}E.type==="ccm-share-scroll-lock"&&typeof E.locked=="boolean"&&i(E.locked)},P=()=>{_||(_=!0,t.removeEventListener("load",R),window.removeEventListener("message",y),window.removeEventListener("pagehide",n),i(!1))},n=S=>{S.persisted||P()};return t.addEventListener("load",R),window.addEventListener("message",y),window.addEventListener("pagehide",n),R(),P}function Be(t={}){let e=Me(window.appId),o=x();if(!e||!o)return()=>{};let h=!1,l=()=>{},p=()=>{if(h)return;let f=document.getElementById("miaoda-html-comment");f instanceof HTMLIFrameElement&&(l=ht(f,{...t,appId:e,trustedOrigin:o}))};return document.readyState==="loading"?document.addEventListener("DOMContentLoaded",p,{once:!0}):p(),()=>{h=!0,document.removeEventListener("DOMContentLoaded",p),l()}}var gt="alpha.20261125112151",vt="@lark-apaas/miaoda-coding-sdk";Ee();Be();se()&&(le(),ye());Se();Ae();return De(wt);})();
-</script><meta property="og:title" content="tilequant-explained"><meta property="og:image" content="https://lf3-static.bytednsdoc.com/obj/eden-cn/ylcylz_fsph_ryhs/ljhwZthlaukjlkulzlp/feisuda/avatar/9.svg"><link rel="icon" href="https://lf3-static.bytednsdoc.com/obj/eden-cn/ylcylz_fsph_ryhs/ljhwZthlaukjlkulzlp/feisuda/avatar/9.svg"><script type="application/json" id="__srcmap">{"gen":"0c076d65","file":"index.html","entries":[]}</script>
-
-<meta name="viewport" content="width=device-width,initial-scale=1" data-inspector-id="html:0c076d65:3">
-<title>tilequant-explained</title>
-<link rel="stylesheet" href="./tilequant-explain_files/css2" data-inspector-id="html:0c076d65:4">
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TileQuant 原理：从构建到查询取值</title>
 <style>
 *{box-sizing:border-box}
 :root{
@@ -242,50 +11,37 @@
   --txt:#dfe6f2;--dim:#8b97ab;--cy:#5ad1e0;--am:#ffb454;--pk:#ff7a9c;--gr:#7ee787;--vi:#a78bfa;
 }
 html{scroll-behavior:smooth}
-body{
-  margin:0;background:#0a0c12;color:var(--txt);font-size:16px;line-height:1.85;
+body{margin:0;background:var(--bg);color:var(--txt);font-size:16px;line-height:1.85;
   font-family:"Noto Sans SC",system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-  -webkit-font-smoothing:antialiased;
-}
-body::before{
-  content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+  -webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
   background:radial-gradient(1100px 620px at 50% -8%,rgba(90,209,224,.10),transparent 60%),
-             radial-gradient(900px 500px at 90% 18%,rgba(167,139,250,.08),transparent 60%);
-}
-.wrap{position:relative;z-index:1;max-width:960px;margin:0 auto;padding:0 22px 110px}
-
-header{padding:66px 0 30px;border-bottom:1px solid var(--line);margin-bottom:44px}
+             radial-gradient(900px 500px at 90% 18%,rgba(167,139,250,.08),transparent 60%)}
+.wrap{position:relative;z-index:1;max-width:980px;margin:0 auto;padding:0 22px 110px}
+header{padding:66px 0 30px;border-bottom:1px solid var(--line);margin-bottom:40px}
 .eyebrow{font-size:12.5px;letter-spacing:3px;color:var(--cy);text-transform:uppercase;margin-bottom:16px}
-h1{font-family:"Noto Serif SC",Georgia,serif;font-size:35px;line-height:1.38;margin:0 0 16px;font-weight:700;letter-spacing:.3px}
+h1{font-family:"Noto Serif SC",Georgia,serif;font-size:33px;line-height:1.38;margin:0 0 16px;font-weight:700;letter-spacing:.3px}
 h1 em{font-style:normal;color:var(--cy)}
-.sub{color:var(--dim);font-size:15.5px;margin:0;max-width:660px}
+.sub{color:var(--dim);font-size:15.5px;margin:0;max-width:680px}
 .src{margin-top:14px;font-size:12.5px;color:#5d6a80;font-family:ui-monospace,Menlo,monospace}
-
 .tldr{margin:26px 0 0;padding:20px 22px;border:1px solid rgba(90,209,224,.25);border-radius:14px;background:rgba(90,209,224,.055)}
 .tldr h3{margin:0 0 10px;font-size:14px;letter-spacing:1.5px;color:var(--cy);font-weight:700}
 .tldr ol{margin:0;padding-left:20px;font-size:15px}
 .tldr li{margin:7px 0}
 .tldr b{color:#fff}
-
-nav.toc{margin:34px 0 0;display:flex;flex-wrap:wrap;gap:8px}
-nav.toc a{
-  font-size:13px;color:var(--dim);text-decoration:none;border:1px solid var(--line);
-  padding:5px 12px;border-radius:20px;transition:.2s;background:var(--panel2)
-}
+nav.toc{margin:30px 0 0;display:flex;flex-wrap:wrap;gap:8px}
+nav.toc a{font-size:13px;color:var(--dim);text-decoration:none;border:1px solid var(--line);
+  padding:5px 12px;border-radius:20px;transition:.2s;background:var(--panel2)}
 nav.toc a:hover{color:var(--cy);border-color:rgba(90,209,224,.5);transform:translateY(-1px)}
-
-section{margin:0 0 58px;scroll-margin-top:20px}
+section{margin:0 0 56px;scroll-margin-top:20px}
 .snum{display:inline-block;font-family:"Noto Serif SC",serif;font-size:13px;color:var(--cy);
   border:1px solid rgba(90,209,224,.35);border-radius:6px;padding:1px 9px;margin-bottom:12px;letter-spacing:2px}
-h2{font-family:"Noto Serif SC",Georgia,serif;font-size:25px;line-height:1.45;margin:0 0 16px;font-weight:700}
+h2{font-family:"Noto Serif SC",Georgia,serif;font-size:24px;line-height:1.45;margin:0 0 16px;font-weight:700}
 h3{font-size:17px;margin:26px 0 10px;color:#fff;font-weight:700}
 h3::before{content:"";display:inline-block;width:3px;height:14px;background:var(--cy);margin-right:9px;border-radius:2px;vertical-align:-1px}
 p{margin:0 0 14px}
 strong{color:#fff;font-weight:700}
-.hl{color:var(--cy);font-weight:500}
-.tag-am{color:var(--am);font-weight:500}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13.2px;background:#161d2c;padding:1px 6px;border-radius:4px;color:#cfd8e8}
-
 .note{border-left:3px solid var(--am);background:rgba(255,180,84,.07);padding:14px 18px;border-radius:0 10px 10px 0;margin:22px 0;font-size:15px}
 .note b{color:var(--am)}
 .note.cy{border-left-color:var(--cy);background:rgba(90,209,224,.06)}
@@ -297,39 +53,52 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13.2px;ba
 .card.bad h4{color:var(--pk)}
 .card.good h4{color:var(--gr)}
 .card p{margin:0;font-size:14.5px;color:#c3ccdb;line-height:1.75}
-.card .big{display:block;font-family:"Noto Serif SC",serif;font-size:22px;color:#fff;margin-bottom:2px}
+.card .big{display:block;font-family:"Noto Serif SC",serif;font-size:21px;color:#fff;margin-bottom:2px}
 ul.tight{margin:10px 0 16px;padding-left:22px}
 ul.tight li{margin:6px 0}
-
-figure.demo{margin:24px 0 30px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px 14px 0;overflow:hidden}
-figure.demo canvas{display:block;width:100%;border-radius:10px;background:#080b12}
-figcaption{font-size:13.5px;color:var(--dim);padding:12px 4px 13px;line-height:1.75}
-figcaption b{color:var(--cy);font-weight:500}
-figcaption em{color:var(--am);font-style:normal}
-
-.pipe{display:flex;gap:6px;align-items:stretch;flex-wrap:wrap;margin:22px 0 8px}
-.pipe .step{
-  flex:1;min-width:104px;background:var(--panel2);border:1px solid var(--line);border-radius:11px;
-  padding:12px 9px;text-align:center;position:relative
-}
-.pipe .step .t{font-size:13px;font-weight:700;color:#e6ecf7;line-height:1.4}
-.pipe .step .s{font-size:11.5px;color:#66748c;margin-top:4px;line-height:1.5}
-.pipe .step.hot{border-color:rgba(90,209,224,.45);background:rgba(90,209,224,.07)}
-.pipe .step.warm{border-color:rgba(255,180,84,.4);background:rgba(255,180,84,.06)}
-
+.kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:16px 0}
+.kv .item{background:var(--panel2);border:1px solid var(--line);border-radius:11px;padding:13px 15px}
+.kv .item .k{font-size:12px;color:var(--dim);letter-spacing:.5px}
+.kv .item .v{font-size:17px;color:#fff;font-weight:700;margin-top:3px}
 .tbl-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
-table{width:100%;border-collapse:collapse;margin:20px 0 8px;font-size:14px}
+table{width:100%;border-collapse:collapse;margin:18px 0 8px;font-size:14px}
 th,td{padding:11px 12px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--cy);font-weight:700;font-size:12.5px;letter-spacing:.8px;background:rgba(90,209,224,.05);white-space:nowrap}
 td:first-child{color:#fff;font-weight:500;white-space:nowrap}
 tr:last-child td{border-bottom:none}
-.swipe-hint{display:none;font-size:11.5px;color:#5d6a80;text-align:center;padding:0 0 8px;letter-spacing:.5px}
+/* ===== 端到端动画 ===== */
+.flow{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:20px 18px 16px;margin:22px 0}
+.flow .lane-label{font-size:12.5px;letter-spacing:1.5px;color:var(--dim);margin:6px 0 10px}
+.flow .lane-label.build{color:var(--cy)}
+.flow .lane-label.query{color:var(--am)}
+.lane{display:flex;align-items:stretch;gap:0;flex-wrap:wrap;margin-bottom:14px}
+.node{flex:1;min-width:120px;background:var(--panel2);border:1px solid var(--line);border-radius:11px;
+  padding:11px 10px;text-align:center;transition:border-color .25s,background .25s,transform .25s}
+.node .t{font-size:13px;font-weight:700;color:#e6ecf7;line-height:1.4}
+.node .s{font-size:11px;color:#66748c;margin-top:4px;line-height:1.5}
+.node.on{border-color:rgba(90,209,224,.6);background:rgba(90,209,224,.09);transform:translateY(-2px)}
+.query-lane .node.on{border-color:rgba(255,180,84,.6);background:rgba(255,180,84,.09)}
+.arr{display:flex;align-items:center;justify-content:center;min-width:26px;color:#3a465c;font-size:18px;transition:color .25s}
+.arr.on{color:var(--cy)}
+.query-lane .arr.on{color:var(--am)}
+.flow-caption{margin-top:6px;padding:13px 16px;background:var(--panel2);border:1px dashed var(--line);border-radius:11px;min-height:64px}
+.flow-caption .ct{font-weight:700;color:#fff;font-size:14.5px;margin-bottom:3px}
+.flow-caption .cn{font-size:13.5px;color:var(--dim);line-height:1.7}
+.flow-dots{display:flex;gap:6px;justify-content:center;margin-top:12px}
+.flow-dots i{width:7px;height:7px;border-radius:50%;background:#2a3549;transition:.2s}
+.flow-dots i.on{background:var(--cy)}
+/* ===== 位域 ===== */
+.bits{margin:18px 0}
+.bits svg{width:100%;height:auto;display:block}
+.bit-legend{display:flex;flex-wrap:wrap;gap:16px;margin-top:12px;font-size:13px;color:var(--dim)}
+.bit-legend span{display:inline-flex;align-items:center;gap:7px}
+.bit-legend i{width:13px;height:13px;border-radius:4px;display:inline-block}
 .final{background:linear-gradient(180deg,rgba(126,231,135,.07),rgba(126,231,135,.02));border:1px solid rgba(126,231,135,.22);border-radius:14px;padding:20px 22px}
 .final h3::before{background:var(--gr)}
 .final ol{margin:6px 0 0;padding-left:20px}
 .final li{margin:8px 0;font-size:15px}
 footer{margin-top:70px;padding-top:22px;border-top:1px solid var(--line);color:#5d6a80;font-size:12.5px;line-height:1.8}
-
+code.mono{font-size:12.5px}
 @media(max-width:700px){
   h1{font-size:24px;line-height:1.42}
   h2{font-size:20px}
@@ -337,310 +106,328 @@ footer{margin-top:70px;padding-top:22px;border-top:1px solid var(--line);color:#
   body{font-size:15px}
   .wrap{padding:0 14px 80px}
   header{padding:44px 0 24px}
-  figure.demo{padding:10px 0 0;overflow-x:auto;-webkit-overflow-scrolling:touch}
-  figure.demo canvas{min-width:620px;border-radius:0}
-  figure.demo figcaption{padding:12px 14px 14px;min-width:0}
-  .swipe-hint{display:block}
-  .tbl-scroll table{min-width:560px}
+  .lane{flex-direction:column}
+  .arr{transform:rotate(90deg);min-height:18px}
 }
 </style>
-<style id="__miaoda_comment_text_highlight">::highlight(miaoda-comment){text-decoration:underline;text-decoration-color:rgb(255, 198, 10);text-decoration-thickness:2px;text-underline-offset:4px;}::highlight(miaoda-comment-focus){text-decoration:underline;text-decoration-color:rgb(255, 198, 10);text-decoration-thickness:2px;text-underline-offset:4px;background-color:rgba(255, 198, 10, 0.25);}</style><script src="./tilequant-explain_files/common-monitors.1.16.10.js.下载" crossorigin="anonymous"></script></head><iframe id="miaoda-html-comment" title="评论" allow="clipboard-write; clipboard-read" referrerpolicy="no-referrer" src="./tilequant-explain_files/iframe.html" style="display: block; position: fixed; inset: 0px; width: 100%; height: 100%; border: 0px; background: none; color-scheme: light; pointer-events: auto; z-index: 10000003; visibility: visible; clip-path: path(&quot;M 1773.58 876 H 1897 V 956 H 1773.58 Z M 0 0 H 1897 V 20 H 0 Z&quot;);"></iframe>
-<body data-inspector-id="html:0c076d65:5">
-<div class="wrap" data-inspector-id="html:0c076d65:6">
+</head>
+<body>
+<div class="wrap">
 
-<header data-inspector-id="html:0c076d65:7">
-  <div class="eyebrow" data-inspector-id="html:0c076d65:8">Voxel Storage / SDF Compression</div>
-  <h1 data-inspector-id="html:0c076d65:9">TileQuant：把 1 KiB 的砖<br data-inspector-id="html:0c076d65:10">敲成 <em data-inspector-id="html:0c076d65:11">16 B</em> 的瓦片</h1>
-  <p class="sub" data-inspector-id="html:0c076d65:12">一个 8³ 的窄带砖存的是 512 个 int16。Quant 拿整砖做内容寻址，几乎从不命中；TileQuant 把砖切成 64 片 2³ 的小瓦片分别去重，再给每个砖配一张按"不同瓦片数"定宽的小表。下面每一节都配可动图解。</p>
-  <p class="src" data-inspector-id="html:0c076d65:13">storage.cpp · class TileQuant（第 435 行起） / TilePalette / World::sharedFieldReferences</p>
-
-  <div class="tldr" data-inspector-id="html:0c076d65:14">
-    <h3 data-inspector-id="html:0c076d65:15">先给结论</h3>
-    <ol data-inspector-id="html:0c076d65:16">
-      <li data-inspector-id="html:0c076d65:17">TileQuant 的聪明之处不在"压缩采样"，而在<b data-inspector-id="html:0c076d65:18">换了一个去重粒度</b>：整砖 1024 B 的身份太苛刻，切成 8 个样本（16 B）一片后，平台、缓坡、重复的窄带截面就能在世界范围内互相复用。</li>
-      <li data-inspector-id="html:0c076d65:19">真正的成本中心随之变成<b data-inspector-id="html:0c076d65:20">每砖那张 64 项的索引表</b>：老老实实存 64 个 16-bit id 要 128 B。所以它按"这一砖到底有几种瓦片"在 <b data-inspector-id="html:0c076d65:21">24 / 41 / 64 / 128 B</b> 四档定宽布局里挑最窄的。</li>
-      <li data-inspector-id="html:0c076d65:22">读路径是 <b data-inspector-id="html:0c076d65:23">tag → 表 → 局部 id → 世界级 palette</b> 的短依赖链，全程没有哈希表；代价是角点查询（<code data-inspector-id="html:0c076d65:24">corners()</code>）必须退化成 8 次单点查找。</li>
-    </ol>
-  </div>
-
-  <nav class="toc" data-inspector-id="html:0c076d65:25">
-    <a href="https://xcnu8yj8grwn.doubao.link/app/app_17m4wweft7b/#s0" data-inspector-id="html:0c076d65:26">00 全景</a>
-    <a href="https://xcnu8yj8grwn.doubao.link/app/app_17m4wweft7b/#s1" data-inspector-id="html:0c076d65:27">01 整砖去重为什么失效</a>
-    <a href="https://xcnu8yj8grwn.doubao.link/app/app_17m4wweft7b/#s2" data-inspector-id="html:0c076d65:28">02 切成 64 片瓦片</a>
-    <a href="https://xcnu8yj8grwn.doubao.link/app/app_17m4wweft7b/#s3" data-inspector-id="html:0c076d65:29">03 瓦片的三种形态</a>
-    <a href="https://xcnu8yj8grwn.doubao.link/app/app_17m4wweft7b/#s4" data-inspector-id="html:0c076d65:30">04 四档定宽表</a>
-    <a href="https://xcnu8yj8grwn.doubao.link/app/app_17m4wweft7b/#s5" data-inspector-id="html:0c076d65:31">05 32 位 tag 位域</a>
-    <a href="https://xcnu8yj8grwn.doubao.link/app/app_17m4wweft7b/#s6" data-inspector-id="html:0c076d65:32">06 一次查询走多远</a>
-    <a href="https://xcnu8yj8grwn.doubao.link/app/app_17m4wweft7b/#s7" data-inspector-id="html:0c076d65:33">07 精度与窄带边界</a>
-    <a href="https://xcnu8yj8grwn.doubao.link/app/app_17m4wweft7b/#s8" data-inspector-id="html:0c076d65:34">08 代价与失效点</a>
-    <a href="https://xcnu8yj8grwn.doubao.link/app/app_17m4wweft7b/#s9" data-inspector-id="html:0c076d65:35">09 与 TileAdaptive 的分界</a>
-  </nav>
+<header>
+  <div class="eyebrow">VoxelWorld · 存储后端 · TileQuant</div>
+  <h1>TileQuant 原理：<em>2³ 瓦片去重</em>、四档定宽表，以及一次查询到底碰了几次内存</h1>
+  <p class="sub">本文对照 <code>src/storage.cpp</code> 中 <code>class TileQuant</code> 的真实代码梳理：先讲构建期怎样把一块 8³ 砖拆成瓦片、折叠进世界级调色板；再沿查询期 <code>get()</code> 的真实路径逐步取回一个样本。字节数、位域、档位边界、上限均从源码读出，不是估算。</p>
+  <p class="src">源码定位：storage.cpp · TileQuant 435–627；表结构 654–658；tag 常量 663–668；terrain.hpp · Palette 266–398；world.cpp · sharedFieldBytes 998–1003</p>
 </header>
 
-<!-- ============ 00 ============ -->
-<section id="s0" data-inspector-id="html:0c076d65:36">
-  <div class="snum" data-inspector-id="html:0c076d65:37">00</div>
-  <h2 data-inspector-id="html:0c076d65:38">一张图看完：数据在 TileQuant 里被折了几次</h2>
-  <p data-inspector-id="html:0c076d65:39">同一个 SDF 采样块，从原始 float 到"一次查询能读回来"，中间被折了六次。每一次折叠都回答一个问题：<b data-inspector-id="html:0c076d65:40">这层信息对下游还有没有用？</b>没用的直接扔掉，有用的换成更窄的编码。</p>
+<div class="tldr">
+  <h3>一句话骨架</h3>
+  <ol>
+    <li><b>窄带 + 符号</b>：带外只留符号，读回来答 <code>±band</code>；带内才存真实幅值。</li>
+    <li><b>int16 量化</b>：幅值映射到 ±32767，误差一个量化步，舍入到 0 时按原符号给 ±1，保证不跨表面。</li>
+    <li><b>2³ 瓦片 + 世界级调色板</b>：去重粒度从「整砖 1024 B」降到「8 样本 16 B」，平台与缓坡可跨砖、跨 chunk 复用。</li>
+    <li><b>四档定宽表 + 32 位 tag</b>：每块砖一张随复杂度变宽的表，读路径 tag → 表 → 槽三步走完，运行时没有哈希表。</li>
+  </ol>
+</div>
 
-  <div class="pipe" data-inspector-id="html:0c076d65:41">
-    <div class="step" data-inspector-id="html:0c076d65:42"><div class="t" data-inspector-id="html:0c076d65:43">planet.sdf()</div><div class="s" data-inspector-id="html:0c076d65:44">float 采样<br data-inspector-id="html:0c076d65:45">8³ = 512 个</div></div>
-    <div class="step hot" data-inspector-id="html:0c076d65:46"><div class="t" data-inspector-id="html:0c076d65:47">窄带 + 符号</div><div class="s" data-inspector-id="html:0c076d65:48">|d| &gt; band 只留 ±</div></div>
-    <div class="step hot" data-inspector-id="html:0c076d65:49"><div class="t" data-inspector-id="html:0c076d65:50">int16 量化</div><div class="s" data-inspector-id="html:0c076d65:51">整数值域 32767 级</div></div>
-    <div class="step warm" data-inspector-id="html:0c076d65:52"><div class="t" data-inspector-id="html:0c076d65:53">2³ 瓦片</div><div class="s" data-inspector-id="html:0c076d65:54">8 样本 = 16 B<br data-inspector-id="html:0c076d65:55">独立去重</div></div>
-    <div class="step warm" data-inspector-id="html:0c076d65:56"><div class="t" data-inspector-id="html:0c076d65:57">定宽表</div><div class="s" data-inspector-id="html:0c076d65:58">24/41/64/128 B<br data-inspector-id="html:0c076d65:59">每砖一张</div></div>
-    <div class="step" data-inspector-id="html:0c076d65:60"><div class="t" data-inspector-id="html:0c076d65:61">32 位 tag</div><div class="s" data-inspector-id="html:0c076d65:62">class + 表号</div></div>
-  </div>
-  <p style="font-size:14px;color:var(--dim);margin-top:10px" data-inspector-id="html:0c076d65:63">青色是 Quant 已有的两步（窄带、量化），琥珀色是 TileQuant 新加的两步（瓦片粒度、定宽表）。后面所有篇幅都在解释这两步为什么值钱、代价在哪。</p>
-
-  <div class="note cy" data-inspector-id="html:0c076d65:64">
-    <b data-inspector-id="html:0c076d65:65">一句话定位：</b>Quant 是"砖级内容寻址 + int16 量化"，TileQuant 是"瓦片级内容寻址 + int16 量化 + 每砖一张变宽表"。它没有改变精度模型，只改变了<b data-inspector-id="html:0c076d65:66">复用发生在哪一层</b>。
-  </div>
-</section>
+<nav class="toc">
+  <a href="#s1">01 结构参数</a>
+  <a href="#s2">02 端到端动画</a>
+  <a href="#s3">03 三级折叠</a>
+  <a href="#s4">04 四档定宽表</a>
+  <a href="#s5">05 32 位 tag</a>
+  <a href="#s6">06 查询路径</a>
+  <a href="#s7">07 精度模型</a>
+  <a href="#s8">08 横向对比</a>
+  <a href="#s9">09 源码索引</a>
+</nav>
 
 <!-- ============ 01 ============ -->
-<section id="s1" data-inspector-id="html:0c076d65:67">
-  <div class="snum" data-inspector-id="html:0c076d65:68">01</div>
-  <h2 data-inspector-id="html:0c076d65:69">起点：一块砖的身份是 1024 字节，这太苛刻了</h2>
-
-  <p data-inspector-id="html:0c076d65:70">Quant 的 payload 是一个 8³ 块的 512 个 int16，也就是 <strong data-inspector-id="html:0c076d65:71">1024 B</strong>。它把这些 payload 交给 <code data-inspector-id="html:0c076d65:72">QuantPalette</code> 做内容寻址：只有 1024 字节<b data-inspector-id="html:0c076d65:73">逐位相同</b>，两块砖才算同一种，才能共用同一个槽。</p>
-
-  <p data-inspector-id="html:0c076d65:74">问题在于距离场是连续的。相邻两块砖哪怕只差一个采样点、只差一个量化步（<code data-inspector-id="html:0c076d65:75">band / 32767</code>，量级是 3×10⁻⁵ 倍 band），哈希就完全不同。<span class="hl" data-inspector-id="html:0c076d65:76">整砖级别的"逐位相同"在连续场里几乎不存在。</span>下面这张图就是这件事：两块砖 64 片瓦片里有 60 多片一模一样，但作为"一块砖"，它们永远撞不上。</p>
-
-  <figure class="demo" data-inspector-id="html:0c076d65:77">
-    <div class="swipe-hint" data-inspector-id="html:0c076d65:78">← 左右滑动查看完整图解 →</div>
-    <canvas id="cv-quant" data-inspector-id="html:0c076d65:79" width="886" height="443" style="height: 443px;"></canvas>
-    <figcaption data-inspector-id="html:0c076d65:80"><b data-inspector-id="html:0c076d65:81">看这里：</b>两块相邻的砖（每块 8×8 个采样截面，格子里是量化后的 int16 幅值）。<b data-inspector-id="html:0c076d65:82">绿框</b>是逐位相同的瓦片，<em data-inspector-id="html:0c076d65:83">琥珀框</em>是差了一两个量化步的瓦片——整张图里只有寥寥几片不同。但 Quant 的判定是把 512 个 int16 拼成一个身份，只要有一处不同，这一整块 1024 B 就必须重新存一份。</figcaption>
-  </figure>
-
-  <p data-inspector-id="html:0c076d65:84">结果就是 <code data-inspector-id="html:0c076d65:85">QuantPalette</code> 在一张连续距离场上几乎一直在 miss：每次 miss 都要新开一个 1024 B 的槽，<code data-inspector-id="html:0c076d65:86">dedupHits()</code> 长期贴着零。TileQuant 的注释把这件事说得很直接：<b data-inspector-id="html:0c076d65:87">"the byte-exact 1 KiB brick identity that QuantPalette almost never hits on a continuous distance field also throws away the structure inside a brick."</b>后半句才是关键——它不只是没命中，它连砖内部的重复结构都一起浪费了。</p>
+<section id="s1">
+  <div class="snum">01</div>
+  <h2>先把结构参数钉死</h2>
+  <p>TileQuant 的砖沿用 <code>side = 8</code> 的 8³ 体素块；去重粒度是 <code>tileSide = 2</code> 的 2³ 瓦片。一块砖在三个方向上各切 4 片，共 <strong>64 片瓦片</strong>，每片 <strong>8 个样本</strong>。</p>
+  <div class="kv">
+    <div class="item"><div class="k">砖体积</div><div class="v">8³ = 512 样本</div></div>
+    <div class="item"><div class="k">瓦片体积</div><div class="v">2³ = 8 样本</div></div>
+    <div class="item"><div class="k">每砖瓦片数</div><div class="v">4³ = 64 片</div></div>
+    <div class="item"><div class="k">瓦片载荷</div><div class="v">8 × int16 = 16 B / 槽</div></div>
+    <div class="item"><div class="k">窄带 band</div><div class="v">max(2h, √3·h + 0.04)</div></div>
+    <div class="item"><div class="k">局部 id 上限</div><div class="v">65534（0xfffe）</div></div>
+  </div>
+  <p>对照同门：Brick 每块砖存 512 个 float32；Quant 把整砖 512 个 int16 作为一个 <strong>1024 B</strong> 载荷进整砖调色板；TileQuant 则把这 512 个样本拆成 64 片 16 B 的小载荷再去重。去重粒度小了一个量级，这是它一切省内存的起点。</p>
 </section>
 
-<!-- ============ 02 ============ -->
-<section id="s2" data-inspector-id="html:0c076d65:88">
-  <div class="snum" data-inspector-id="html:0c076d65:89">02</div>
-  <h2 data-inspector-id="html:0c076d65:90">第一刀：把砖切成 64 片 2³ 的瓦片</h2>
+<!-- ============ 02 端到端动画 ============ -->
+<section id="s2">
+  <div class="snum">02</div>
+  <h2>端到端：从采样构建到查询取值（动画）</h2>
+  <p>下面这条链路就是代码本身。<b>上排是构建期</b>，每个 chunk 生成时跑一遍；<b>下排是查询期</b>，每次 <code>get(x,y,z)</code> 沿这条路取一个样本。节点会按顺序逐个点亮，下方说明同步切换。</p>
 
-  <p data-inspector-id="html:0c076d65:91">8³ 的砖沿每个轴切 4 刀，得到 <strong data-inspector-id="html:0c076d65:92">4×4×4 = 64</strong> 片瓦片。每片是 2×2×2 = 8 个采样，乘 int16 正好 <strong data-inspector-id="html:0c076d65:93">16 B</strong>——一个很小的、可以独立做内容寻址的单位。</p>
+  <div class="flow">
+    <div class="lane-label build">构建期 · chunk 生成一次（TileQuant::TileQuant）</div>
+    <div class="lane" id="buildLane">
+      <div class="node" data-i="0"><div class="t">① 采样 SDF</div><div class="s">遍历砖内 512 个格点取原始距离值</div></div>
+      <div class="arr">→</div>
+      <div class="node" data-i="1"><div class="t">② 窄带判定</div><div class="s">|f| ≤ band 存幅值；带外只留符号位</div></div>
+      <div class="arr">→</div>
+      <div class="node" data-i="2"><div class="t">③ int16 量化</div><div class="s">q = round(f/band · 32767)，保符号</div></div>
+      <div class="arr">→</div>
+      <div class="node" data-i="3"><div class="t">④ 切 2³ 瓦片</div><div class="s">8 样本一组，64 片/砖，Morton 序排布</div></div>
+      <div class="arr">→</div>
+      <div class="node" data-i="4"><div class="t">⑤ 瓦片折叠</div><div class="s">整片常量内联；其余 intern 进世界级 TilePalette</div></div>
+      <div class="arr">→</div>
+      <div class="node" data-i="5"><div class="t">⑥ 本地字典选档</div><div class="s">entry → 16-bit 局部 id；数 distinct 选表档</div></div>
+      <div class="arr">→</div>
+      <div class="node" data-i="6"><div class="t">⑦ 打包表 + tag</div><div class="s">定宽表入 chunk 向量；tag 记形态/表号</div></div>
+    </div>
 
-  <p data-inspector-id="html:0c076d65:94">这一刀换掉了三件事：</p>
-  <ul class="tight" data-inspector-id="html:0c076d65:95">
-    <li data-inspector-id="html:0c076d65:96"><b data-inspector-id="html:0c076d65:97">去重的粒度。</b>身份从"512 个 int16"变成"8 个 int16"。命中率从"几乎为零"变成"看场有多平"。</li>
-    <li data-inspector-id="html:0c076d65:98"><b data-inspector-id="html:0c076d65:99">复用的范围。</b>palette 是<b data-inspector-id="html:0c076d65:100">世界级</b>的（<code data-inspector-id="html:0c076d65:101">World::sharedFieldBytes()</code> 里由 <code data-inspector-id="html:0c076d65:102">tilePalette_</code> 统一记账），所以 A 砖的缓坡和 B 砖的悬崖边上一片完全相同的瓦片会共用同一个槽，跨越千个 chunk 也一样。</li>
-    <li data-inspector-id="html:0c076d65:103"><b data-inspector-id="html:0c076d65:104">浪费的形态。</b>以前一块砖里只要有一片不同，整块 1024 B 都得重存；现在只重存那一片 16 B。</li>
-  </ul>
+    <div class="lane-label query">查询期 · 每次 get()（TileQuant::get）</div>
+    <div class="lane query-lane" id="queryLane">
+      <div class="node" data-i="0"><div class="t">① 读 tag</div><div class="s">tag = tags_[block(x,y,z)]，4 B 一次读</div></div>
+      <div class="arr">→</div>
+      <div class="node" data-i="1"><div class="t">② 判形态</div><div class="s">均匀砖 / 带外 / 宽表 / 定宽表，分路</div></div>
+      <div class="arr">→</div>
+      <div class="node" data-i="2"><div class="t">③ 定位瓦片</div><div class="s">cell = tileOf(x,y,z)，算出片内序号</div></div>
+      <div class="arr">→</div>
+      <div class="node" data-i="3"><div class="t">④ 码流取码</div><div class="s">按档位 2/3/4/16-bit 读出 code，查调色板得局部 id</div></div>
+      <div class="arr">→</div>
+      <div class="node" data-i="4"><div class="t">⑤ 取条目/槽</div><div class="s">entry = slots_[id]；判常量瓦片或进 View 取样本</div></div>
+      <div class="arr">→</div>
+      <div class="node" data-i="5"><div class="t">⑥ 解码</div><div class="s">v = q · (band / 32767)，还原 float 距离</div></div>
+    </div>
 
-  <p data-inspector-id="html:0c076d65:105">看下面的图：左边两块砖的 64 片瓦片被同一张世界级调色板上色，<b data-inspector-id="html:0c076d65:106">颜色相同就是同一个 slot</b>，右边是调色板里实际存了几种。瓦片顺序（<code data-inspector-id="html:0c076d65:107">tileOf</code>）是砖内 z→y→x 主序，片上（<code data-inspector-id="html:0c076d65:108">tileLocal</code>）是 Morton 序 <code data-inspector-id="html:0c076d65:109">x | y&lt;&lt;1 | z&lt;&lt;2</code>——这样扫掠和角点查询的相邻采样在 payload 里也相邻。</p>
+    <div class="flow-caption">
+      <div class="ct" id="flowTitle">准备</div>
+      <div class="cn" id="flowNote">链路已就绪，动画将从构建期第一步开始逐阶段推进。</div>
+    </div>
+    <div class="flow-dots" id="flowDots"></div>
+  </div>
 
-  <figure class="demo" data-inspector-id="html:0c076d65:110">
-    <div class="swipe-hint" data-inspector-id="html:0c076d65:111">← 左右滑动查看完整图解 →</div>
-    <canvas id="cv-tiles" data-inspector-id="html:0c076d65:112" width="886" height="425" style="height: 425px;"></canvas>
-    <figcaption data-inspector-id="html:0c076d65:113"><b data-inspector-id="html:0c076d65:114">看这里：</b>左边两块相邻的砖（各取一层 4×4 的瓦片切面，共 32 片），每一小格是一片瓦片（8 样本 / 16 B），内部四个点是被压平后的采样亮度。<b data-inspector-id="html:0c076d65:115">格子颜色 = 它落在调色板的第几个槽</b>。右边是这块区域共用到的槽列表和各自的引用次数。<br data-inspector-id="html:0c076d65:116">注意那些<b data-inspector-id="html:0c076d65:117">整片纯色</b>的格子：它们 8 个样本量化后是同一个值，走的是 uniform 快路，<em data-inspector-id="html:0c076d65:118">根本不占调色板槽</em>，直接以 int16 内联在索引里——第 3 节讲这个。</figcaption>
-  </figure>
-
-  <div class="note" data-inspector-id="html:0c076d65:119">
-    <b data-inspector-id="html:0c076d65:120">为什么不是 1³？</b>1³ 的瓦片只剩 2 B，索引开销（每片至少 2 bit、多则 16 bit）会盖过 payload 本身，而且相邻采样再也无法共享结构；2³ 是"16 B payload / 2~4 bit 索引"这个比例最划算的档。为什么不是 4³？32 B 的瓦片又把粒度拉回粗糙，命中率掉得很快。
+  <div class="note cy">
+    <b>为什么查询期没有哈希表？</b>瓦片身份的哈希/去重全部在构建期 <code>intern()</code> 做完；运行时只剩「槽号 → 槽」的直接下标。<code>View</code> 是 append-only 调色板 arena 的快照，后建 chunk 把调色板撑大也不会让老 chunk 的槽号失效。
   </div>
 </section>
 
-<!-- ============ 03 ============ -->
-<section id="s3" data-inspector-id="html:0c076d65:121">
-  <div class="snum" data-inspector-id="html:0c076d65:122">03</div>
-  <h2 data-inspector-id="html:0c076d65:123">一片瓦片的三种形态：内联、槽、还是干脆整砖消掉</h2>
-
-  <p data-inspector-id="html:0c076d65:124">构建时每一片瓦片先被单独量化成 8 个 int16，然后落入三种形态之一：</p>
-
-  <div class="grid3" data-inspector-id="html:0c076d65:125">
-    <div class="card good" data-inspector-id="html:0c076d65:126">
-      <h4 data-inspector-id="html:0c076d65:127">① 常量瓦片（内联）</h4>
-      <p data-inspector-id="html:0c076d65:128"><span class="big" data-inspector-id="html:0c076d65:129">0 B</span>8 个样本量化后完全相等 → 不占调色板槽，直接把 int16 塞进索引条目的高半区（最高位标记为 uniform）。平台区、远离表面的同号区域全是这种。</p>
+<!-- ============ 03 三级折叠 ============ -->
+<section id="s3">
+  <div class="snum">03</div>
+  <h2>三级折叠：平瓦片、平砖块、以及 16 B 载荷槽</h2>
+  <p>一块砖的 64 片瓦片在打包时，按「平到什么程度」分成三种处理。代码里这三级是逐级判定的，越平越省。</p>
+  <div class="grid3">
+    <div class="card good">
+      <h4>① 常量瓦片（片内 8 样本全同）</h4>
+      <p><span class="big">0 B 调色板槽</span>不进世界级调色板，条目直接记 <code>tagUniform | int16(value)</code>，值内联在条目里。一片平瓦片只占条目里的位。</p>
     </div>
-    <div class="card" data-inspector-id="html:0c076d65:130">
-      <h4 data-inspector-id="html:0c076d65:131">② 普通瓦片</h4>
-      <p data-inspector-id="html:0c076d65:132"><span class="big" data-inspector-id="html:0c076d65:133">16 B / 槽</span>8 个样本一起 <code data-inspector-id="html:0c076d65:134">intern()</code> 进世界级 <code data-inspector-id="html:0c076d65:135">TilePalette</code>，返回一个 32 位条目号；砖里只记这个条目号。</p>
+    <div class="card">
+      <h4>② 普通瓦片（片内不全同）</h4>
+      <p><span class="big">16 B / 槽</span>8 个 int16 一起 <code>intern()</code> 进世界级 <code>TilePalette</code>，返回一个条目号；砖里只记这个条目号。相同瓦片跨砖、跨 chunk 只存一份。</p>
     </div>
-    <div class="card bad" data-inspector-id="html:0c076d65:136">
-      <h4 data-inspector-id="html:0c076d65:137">③ 整砖常量</h4>
-      <p data-inspector-id="html:0c076d65:138"><span class="big" data-inspector-id="html:0c076d65:139">4 B</span>64 片全是同一个值 → 连表都不建，把值折进 tag 的 bit31 + 低 16 位。一块砖的代价降到 4 字节。</p>
+    <div class="card bad">
+      <h4>③ 整砖常量（64 片全同值）</h4>
+      <p><span class="big">整砖只占 4 B</span>连表都不建，值折进 tag 的 bit31 + 低 16 位，<code>tag = tagUniform | int16(brickValue)</code>。一块砖的代价降到一个 32 位整数。</p>
     </div>
   </div>
-
-  <p data-inspector-id="html:0c076d65:140">形态 ① 和 ③ 是"结构上就该这么省"的两级折叠：<b data-inspector-id="html:0c076d65:141">一片平 → 不占槽；一整砖平 → 不占表</b>。它们让窄带里那些远离表面的砖几乎不花钱，也让表空间的分布严重偏斜——这正是第 4 节那张变宽表存在的理由。</p>
-
-  <p data-inspector-id="html:0c076d65:142">有一处细节值得单独说：填充采样。瓦片在 chunk 边界上会伸出真实数据，<code data-inspector-id="html:0c076d65:143">payload[c] = 0</code> 之后仍然继续把剩下的样本填完，而不是提前 break。这样<b data-inspector-id="html:0c076d65:144">已存在样本在瓦片里的位置不变</b>，索引计算不用为边界写特例，代价只是边界那几片永远不会被判成 uniform。</p>
+  <p>① 和 ③ 是「结构上就该这么省」的两级折叠：<b>一片平 → 不占槽；一整砖平 → 不占表</b>。窄带里远离表面的大片平台区几乎不花钱，也让表空间分布严重偏斜——这正是下一节「按需变宽表」存在的理由。</p>
+  <div class="note">
+    <b>边界填充采样。</b>瓦片在 chunk 边界上会伸出真实数据之外：超出格点的样本 <code>payload[c] = 0</code>，但仍然把整片填完，而不是提前 break。这样已存在样本在瓦片里的位置不变，索引计算不用写边界特例；代价只是边界那几片永远不会被判成常量。
+  </div>
 </section>
 
-<!-- ============ 04 ============ -->
-<section id="s4" data-inspector-id="html:0c076d65:145">
-  <div class="snum" data-inspector-id="html:0c076d65:146">04</div>
-  <h2 data-inspector-id="html:0c076d65:147">第二刀：每砖一张表，而且要按需变宽</h2>
+<!-- ============ 04 四档定宽表 ============ -->
+<section id="s4">
+  <div class="snum">04</div>
+  <h2>第二刀：每砖一张表，按需变宽的四档定宽布局</h2>
+  <p>瓦片共享之后，新的成本中心是：<b>每块砖都得记住自己 64 片各是哪一片</b>。最直白的写法是 64 个 16-bit 局部 id，<strong>128 B</strong>——对一块载荷本来就不大的砖是一笔固定税，而且大多数砖用不了这么多 id。代码按这一砖引用的不同瓦片数 <code>distinct</code>，选下面四档定宽结构之一：</p>
 
-  <p data-inspector-id="html:0c076d65:148">瓦片共享之后，新的成本中心立刻浮出来：<b data-inspector-id="html:0c076d65:149">每块砖都得记住自己那 64 片各是哪一片</b>。最直白的写法是 64 个 16-bit 局部 id，<strong data-inspector-id="html:0c076d65:150">128 B</strong>——对一块 payload 本来只有 64×16 B 的砖来说，这是 12.5% 的固定税，而且大多数砖根本用不了这么多 id。</p>
-
-  <p data-inspector-id="html:0c076d65:151">代码里的经验量级是：一块窄带砖平均只引用 <b data-inspector-id="html:0c076d65:152">~17 种</b>不同瓦片。于是 TileQuant 准备了四档<b data-inspector-id="html:0c076d65:153">定宽</b>布局，靠 tag 里的 2 个 class 位选择：</p>
-
-  <div class="tbl-scroll" data-inspector-id="html:0c076d65:154">
-  <table data-inspector-id="html:0c076d65:155">
-    <thead data-inspector-id="html:0c076d65:156"><tr data-inspector-id="html:0c076d65:157"><th data-inspector-id="html:0c076d65:158">class</th><th data-inspector-id="html:0c076d65:159">能装几种瓦片</th><th data-inspector-id="html:0c076d65:160">调色板</th><th data-inspector-id="html:0c076d65:161">索引码</th><th data-inspector-id="html:0c076d65:162">总字节</th></tr></thead>
-    <tbody data-inspector-id="html:0c076d65:163">
-      <tr data-inspector-id="html:0c076d65:164"><td data-inspector-id="html:0c076d65:165">1</td><td data-inspector-id="html:0c076d65:166">≤ 4</td><td data-inspector-id="html:0c076d65:167">4 × uint16 = 8 B</td><td data-inspector-id="html:0c076d65:168">64 × 2 bit = 16 B</td><td data-inspector-id="html:0c076d65:169"><strong data-inspector-id="html:0c076d65:170">24 B</strong></td></tr>
-      <tr data-inspector-id="html:0c076d65:171"><td data-inspector-id="html:0c076d65:172">2</td><td data-inspector-id="html:0c076d65:173">≤ 8</td><td data-inspector-id="html:0c076d65:174">8 × uint16 = 16 B</td><td data-inspector-id="html:0c076d65:175">64 × 3 bit = 25 B（跨字节读）</td><td data-inspector-id="html:0c076d65:176"><strong data-inspector-id="html:0c076d65:177">41 B</strong></td></tr>
-      <tr data-inspector-id="html:0c076d65:178"><td data-inspector-id="html:0c076d65:179">3</td><td data-inspector-id="html:0c076d65:180">≤ 16</td><td data-inspector-id="html:0c076d65:181">16 × uint16 = 32 B</td><td data-inspector-id="html:0c076d65:182">64 × 4 bit = 32 B</td><td data-inspector-id="html:0c076d65:183"><strong data-inspector-id="html:0c076d65:184">64 B</strong></td></tr>
-      <tr data-inspector-id="html:0c076d65:185"><td data-inspector-id="html:0c076d65:186">0</td><td data-inspector-id="html:0c076d65:187">&gt; 16</td><td data-inspector-id="html:0c076d65:188">—（直接存 id）</td><td data-inspector-id="html:0c076d65:189">64 × 16 bit = 128 B</td><td data-inspector-id="html:0c076d65:190"><strong data-inspector-id="html:0c076d65:191">128 B</strong></td></tr>
+  <div class="tbl-scroll">
+  <table>
+    <thead><tr><th>class</th><th>不同瓦片数</th><th>调色板（局部 id 表）</th><th>索引码流</th><th>表结构</th><th>总字节</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>≤ 4</td><td>4 × uint16 = 8 B</td><td>64 × 2 bit = 16 B</td><td><code>Brick2</code></td><td><strong>24 B</strong></td></tr>
+      <tr><td>2</td><td>≤ 8</td><td>8 × uint16 = 16 B</td><td>64 × 3 bit = 25 B（跨字节读）</td><td><code>Brick3</code></td><td><strong>41 B</strong></td></tr>
+      <tr><td>3</td><td>≤ 16</td><td>16 × uint16 = 32 B</td><td>64 × 4 bit = 32 B</td><td><code>Brick4</code></td><td><strong>64 B</strong></td></tr>
+      <tr><td>0</td><td>&gt; 16</td><td>—（直接存局部 id）</td><td>64 × 16 bit = 128 B</td><td><code>Brick16</code></td><td><strong>128 B</strong></td></tr>
+      <tr><td>宽表</td><td>局部 id ≥ 65534</td><td>—</td><td>64 × 32 bit</td><td><code>WideTable</code></td><td><strong>256 B</strong></td></tr>
     </tbody>
   </table>
   </div>
 
-  <p data-inspector-id="html:0c076d65:192">选档逻辑很朴素：<code data-inspector-id="html:0c076d65:193">classBits = ceil(log2(distinct))</code>，然后 class 1/2/3/0 分别对应 2/3/4/16 bit。因为表是<b data-inspector-id="html:0c076d65:194">定宽定长</b>的，指针全免、结构体可以平凡拷贝（<code data-inspector-id="html:0c076d65:195">std::array</code>，无堆分配），读的时候只是一次基址加偏移。</p>
-
-  <figure class="demo" data-inspector-id="html:0c076d65:196">
-    <div class="swipe-hint" data-inspector-id="html:0c076d65:197">← 左右滑动查看完整图解 →</div>
-    <canvas id="cv-classes" data-inspector-id="html:0c076d65:198" width="886" height="408" style="height: 408px;"></canvas>
-    <figcaption data-inspector-id="html:0c076d65:199"><b data-inspector-id="html:0c076d65:200">看这里：</b>横轴是"这一砖有几种不同瓦片"，四条色带是四档表的实际字节数，虚线是 128 B 的直表基线。指示器扫过去时你能看到<b data-inspector-id="html:0c076d65:201">台阶</b>：4→5 种时从 24 B 跳到 41 B，8→9 种跳到 64 B，<em data-inspector-id="html:0c076d65:202">16→17 种直接跳回 128 B</em>。右侧是当前这一档实际长什么样：调色板几个 uint16、码流多少位。</figcaption>
-  </figure>
-
-  <div class="note" data-inspector-id="html:0c076d65:203">
-    <b data-inspector-id="html:0c076d65:204">注意那个 16→17 的断崖。</b>注释说窄带砖平均 ~17 种瓦片，而第 4 档的边界正好是 16——也就是说相当一部分砖其实落在 128 B 那一档，白省了。这是这套定宽布局唯一的硬伤：它只有四档，而且最高档和"不优化"完全一样。想再挤出来，就得加 5 或 6 bit 的中间档，或者回到变长编码（代价是解析变慢、不能平凡拷贝）。
-  </div>
-</section>
-
-<!-- ============ 05 ============ -->
-<section id="s5" data-inspector-id="html:0c076d65:205">
-  <div class="snum" data-inspector-id="html:0c076d65:206">05</div>
-  <h2 data-inspector-id="html:0c076d65:207">每块砖只有一个 32 位整数</h2>
-
-  <p data-inspector-id="html:0c076d65:208">砖的元信息不是结构体数组，而是<b data-inspector-id="html:0c076d65:209">一个 <code data-inspector-id="html:0c076d65:210">uint32</code></b>：<code data-inspector-id="html:0c076d65:211">tags_</code> 的长度就是砖数，一块砖 4 字节。所有形态都靠位域区分，四个低值（带外 / 带内 / 有数据）与任何表号都不重叠。</p>
-
-  <figure class="demo" data-inspector-id="html:0c076d65:212">
-    <div class="swipe-hint" data-inspector-id="html:0c076d65:213">← 左右滑动查看完整图解 →</div>
-    <canvas id="cv-tag" data-inspector-id="html:0c076d65:214" width="886" height="319" style="height: 319px;"></canvas>
-    <figcaption data-inspector-id="html:0c076d65:215"><b data-inspector-id="html:0c076d65:216">看这里：</b>32 个方块就是 tag 的 32 位（左高位、右低位）。<b data-inspector-id="html:0c076d65:217">每 3.2 秒换一种形态</b>：带外（0）、带内（1）、整砖常量（bit31）、class 1/2/3、以及宽表（bit30）。<br data-inspector-id="html:0c076d65:218">特别留意 <em data-inspector-id="html:0c076d65:219">表号被左移了 2 位</em>：这样第 0 张表不会和 <code data-inspector-id="html:0c076d65:220">tagData = 2</code> 撞车，四个低位值就永远留给"符号 / 数据"标记。</figcaption>
-  </figure>
-
-  <p data-inspector-id="html:0c076d65:221">位域分工：</p>
-  <ul class="tight" data-inspector-id="html:0c076d65:222">
-    <li data-inspector-id="html:0c076d65:223"><b data-inspector-id="html:0c076d65:224">bit 31</b>：整砖 uniform，低 16 位直接是那个 int16 值。</li>
-    <li data-inspector-id="html:0c076d65:225"><b data-inspector-id="html:0c076d65:226">bit 30</b>：这块砖用的是 32 位宽表（<code data-inspector-id="html:0c076d65:227">wideTables_</code>，局部 id 超过 65534 时才会走到）。</li>
-    <li data-inspector-id="html:0c076d65:228"><b data-inspector-id="html:0c076d65:229">bit 26–27</b>：class（1/2/3/0）。</li>
-    <li data-inspector-id="html:0c076d65:230"><b data-inspector-id="html:0c076d65:231">bit 2–25</b>：24 位表号，最多 1670 万张表——够一块 chunk 用，不够整个世界用，所以表本身是每 chunk 一份。</li>
-    <li data-inspector-id="html:0c076d65:232"><b data-inspector-id="html:0c076d65:233">bit 0–1</b>：<code data-inspector-id="html:0c076d65:234">tagData = 2</code> / <code data-inspector-id="html:0c076d65:235">tagInside = 1</code> / <code data-inspector-id="html:0c076d65:236">tagOutside = 0</code>。</li>
+  <p>选档逻辑（storage.cpp 537–557）：</p>
+  <ul class="tight">
+    <li>先对 64 个局部 id 排序去重，得到 <code>distinct</code>；</li>
+    <li><code>classBits = ceil(log2(distinct))</code>：≤2 bit → class 1，3 bit → class 2，4 bit → class 3，&gt;4 bit → class 0（<code>Brick16</code>）；</li>
+    <li>同一 chunk 内局部条目达到 <code>narrowLimit = 65534</code> 后，该砖及后续砖整体转 32-bit 宽表。</li>
   </ul>
+  <p>表是<b>定宽定长</b>的：用 <code>std::array</code>、无堆分配、结构体可平凡拷贝；读的时候只是一次基址加偏移。调色板按排序后唯一值的位置存放，所以小索引就是唯一区间里的下标，查表只需在最多 16 个条目里做一次二分。</p>
 
-  <p data-inspector-id="html:0c076d65:237">把"形态判定"压进 tag 而不是另开一个并行数组，收益是<b data-inspector-id="html:0c076d65:238">一次 4 字节读就能决定后面走哪条路</b>：uniform 直接算完，带外直接返回 ±band，只有真有数据的砖才去碰表。这跟 Quant 的 <code data-inspector-id="html:0c076d65:239">tags_</code> 是同一套骨架，只是多借了两位表达"表长什么样"。</p>
-</section>
-
-<!-- ============ 06 ============ -->
-<section id="s6" data-inspector-id="html:0c076d65:240">
-  <div class="snum" data-inspector-id="html:0c076d65:241">06</div>
-  <h2 data-inspector-id="html:0c076d65:242">一次 <code data-inspector-id="html:0c076d65:243">get()</code> 到底碰了几次内存</h2>
-
-  <p data-inspector-id="html:0c076d65:244">读路径是这套设计里最值得抄的部分。假设查 <code data-inspector-id="html:0c076d65:245">(x,y,z)</code>：</p>
-
-  <p style="text-align:center;font-size:15px;color:#cfd8e8;background:#0d1320;border:1px solid var(--line);border-radius:10px;padding:14px;margin:16px 0;line-height:2" data-inspector-id="html:0c076d65:246">
-    block = (z/8 · B + y/8) · B + x/8<br data-inspector-id="html:0c076d65:247">
-    tag = tags_[block]<br data-inspector-id="html:0c076d65:248">
-    cell = tileOf(x,y,z)　→　code = getN(table, cell)<br data-inspector-id="html:0c076d65:249">
-    entry = slots_[table.palette[code]]　→　v = int16 · (band / 32767)
-  </p>
-
-  <p data-inspector-id="html:0c076d65:250">全过程<b data-inspector-id="html:0c076d65:251">没有哈希表</b>：世界级的条目身份在构建期就解析完了（<code data-inspector-id="html:0c076d65:252">intern()</code>），运行时只剩"槽号 → 槽"的直接下标。<code data-inspector-id="html:0c076d65:253">View</code> 是一次 append-only arena 的快照，所以后建的 chunk 把 palette 撑大也不会让老 chunk 的槽号失效。</p>
-
-  <figure class="demo" data-inspector-id="html:0c076d65:254">
-    <div class="swipe-hint" data-inspector-id="html:0c076d65:255">← 左右滑动查看完整图解 →</div>
-    <canvas id="cv-read" data-inspector-id="html:0c076d65:256" width="886" height="443" style="height: 443px;"></canvas>
-    <figcaption data-inspector-id="html:0c076d65:257"><b data-inspector-id="html:0c076d65:258">看这里：</b>一次查询沿五个阶段推进：<b data-inspector-id="html:0c076d65:259">tag</b>（4 B，决定形态）→ <b data-inspector-id="html:0c076d65:260">定宽表</b>（从 24/41/64/128 B 里取一段）→ <b data-inspector-id="html:0c076d65:261">码 → 局部 id</b>（2/3/4/16 bit 位提取）→ <b data-inspector-id="html:0c076d65:262">槽</b>（16 B payload 里也只需那一个 int16）→ <b data-inspector-id="html:0c076d65:263">解码</b>（乘一次 scale）。<br data-inspector-id="html:0c076d65:264">注意琥珀色标出的三段是<b data-inspector-id="html:0c076d65:265">串行依赖</b>：不拿到 tag 不知道去哪张表，不拿到 id 不知道去哪个槽。这就是它比 Quant 多出来的一次间接，也是为什么代码把 <code data-inspector-id="html:0c076d65:266">slots_</code> 做成连续数组、把 <code data-inspector-id="html:0c076d65:267">tileLocal</code> 做成 Morton——尽量让这三次访问落在同一两条 cache line 上。</figcaption>
-  </figure>
-
-  <div class="note cy" data-inspector-id="html:0c076d65:268">
-    <b data-inspector-id="html:0c076d65:269">为什么不多做一次"预取"式重构？</b>因为下游的访问模式是扫掠（sweep）和 Marching Cubes，天然带空间局部性：同一片瓦片的 8 个样本会被连续读，相邻瓦片在表里也相邻。<code data-inspector-id="html:0c076d65:270">corners()</code> 是唯一的例外——一个单元的 8 个角横跨最多 4 片瓦片、2 块砖，所以 TileQuant 直接放弃快速路径，退化成 <code data-inspector-id="html:0c076d65:271">Storage::corners()</code> 的 8 次单点 <code data-inspector-id="html:0c076d65:272">get()</code>。这是它相对 Quant 唯一<b data-inspector-id="html:0c076d65:273">变慢</b>的地方。
+  <div class="note">
+    <b>注意 16 → 17 的断崖。</b>第四档 <code>Brick16</code> 和「完全不优化」的直表一样是 128 B；典型窄带砖平均只引用十几种瓦片，正好压在 16 这条边界附近，相当一部分砖会落进这一档。这是四档定宽布局唯一的硬伤：要再挤就得加 5/6-bit 中间档，或回到变长编码（代价是解析变慢、不能平凡拷贝）。
   </div>
 </section>
 
-<!-- ============ 07 ============ -->
-<section id="s7" data-inspector-id="html:0c076d65:274">
-  <div class="snum" data-inspector-id="html:0c076d65:275">07</div>
-  <h2 data-inspector-id="html:0c076d65:276">精度模型：窄带之外，只有符号是真的</h2>
+<!-- ============ 05 tag ============ -->
+<section id="s5">
+  <div class="snum">05</div>
+  <h2>每块砖只有一个 32 位整数：tag 位域</h2>
+  <p>砖的元信息不是结构体数组，而是 <code>tags_</code> 里的一个 <code>uint32</code>：数组长度就是砖数，一块砖 4 字节。所有形态靠位域区分，四个低值（带外 / 带内 / 有数据）和任何表号都不重叠。位域分工（storage.cpp 660–668）：</p>
 
-  <p data-inspector-id="html:0c076d65:277">TileQuant 保留了 Quant 的两条精度约定，没有改动：</p>
-
-  <p data-inspector-id="html:0c076d65:278"><b data-inspector-id="html:0c076d65:279">① 窄带。</b><code data-inspector-id="html:0c076d65:280">band = max(2h, √3·h + 0.04)</code>，h 是 cell spacing。超出 band 的采样只留一个符号，读回来答 <code data-inspector-id="html:0c076d65:281">±band</code>。理由在注释里写得很清楚：一个含零交叉的单元，它的 8 个角到那个表面点的距离最多是 <b data-inspector-id="html:0c076d65:282">√3·h</b>，所以 band ≥ √3·h 就保证了<b data-inspector-id="html:0c076d65:283">所有携带零交叉的单元都是逐位精确的</b>。多出来的 0.04 m 是给碰撞检测的接触余量用的——接触探针会读到表面外 4 cm 的角点。</p>
-
-  <p data-inspector-id="html:0c076d65:284"><b data-inspector-id="html:0c076d65:285">② int16 量化。</b>幅值映射到 ±32767，<code data-inspector-id="html:0c076d65:286">scale = band / 32767</code>，最坏误差一个量化步。并且<b data-inspector-id="html:0c076d65:287">符号被强制保留</b>：舍入到 0 的样本会按原符号给 ±1，所以没有任何采样会跨过表面——Marching Cubes 看到的拓扑和原场一致。</p>
-
-  <figure class="demo" data-inspector-id="html:0c076d65:288">
-    <div class="swipe-hint" data-inspector-id="html:0c076d65:289">← 左右滑动查看完整图解 →</div>
-    <canvas id="cv-band" data-inspector-id="html:0c076d65:290" width="886" height="443" style="height: 443px;"></canvas>
-    <figcaption data-inspector-id="html:0c076d65:291"><b data-inspector-id="html:0c076d65:292">看这里：</b>一条随时间起伏的表面穿过采样网格。<b data-inspector-id="html:0c076d65:293">青色</b>是带内（存真实 int16 幅值），<em data-inspector-id="html:0c076d65:294">深蓝</em>是实体内侧、<em data-inspector-id="html:0c076d65:295">近黑</em>是外侧——它们都只剩符号，读回来答 ∓band。白框标出的那个单元正好被表面穿过，注意它的四个角（3D 里是八个）<b data-inspector-id="html:0c076d65:296">全部落在带内</b>：这就是 <code data-inspector-id="html:0c076d65:297">√3·h</code> 那个常数的全部意义——表面无论怎么斜着穿过一个单元，都不可能有角点到表面的距离超过 √3·h。</figcaption>
-  </figure>
-
-  <p data-inspector-id="html:0c076d65:298">由此带来一条容易被忽略的工程约束：<b data-inspector-id="html:0c076d65:299">这种有损后端不能再喂给更细的重建</b>。<code data-inspector-id="html:0c076d65:300">terrain.cpp</code> 里只允许 <code data-inspector-id="html:0c076d65:301">Grid</code> / <code data-inspector-id="html:0c076d65:302">Dag</code> 把旧样本复用到新 chunk，注释点名的就是 Brick / Quant / TileQuant / TileAdaptive——它们答 ±band，把这种值当真实采样拷进更细的格点，等于把损失烘焙进新场。</p>
-</section>
-
-<!-- ============ 08 ============ -->
-<section id="s8" data-inspector-id="html:0c076d65:303">
-  <div class="snum" data-inspector-id="html:0c076d65:304">08</div>
-  <h2 data-inspector-id="html:0c076d65:305">它省在哪，又在哪失效</h2>
-
-  <div class="grid2" data-inspector-id="html:0c076d65:306">
-    <div class="card good" data-inspector-id="html:0c076d65:307">
-      <h4 data-inspector-id="html:0c076d65:308">省在哪</h4>
-      <p data-inspector-id="html:0c076d65:309">① 瓦片级去重把命中率从"≈0"拉到可用区间，且是<b data-inspector-id="html:0c076d65:310">世界级</b>共享；② 常量瓦片 0 B、常量砖 4 B，两级折叠吃掉大片平台区；③ 表的字节数跟着砖的实际复杂度走，24~64 B 是常态；④ 读路径无哈希、表定宽可平凡拷贝，缓存友好。</p>
-    </div>
-    <div class="card bad" data-inspector-id="html:0c076d65:311">
-      <h4 data-inspector-id="html:0c076d65:312">失效在哪</h4>
-      <p data-inspector-id="html:0c076d65:313">① <b data-inspector-id="html:0c076d65:314">16→17 断崖</b>：&gt;16 种瓦片直接退回 128 B，而典型砖就是 ~17 种；② 局部 id 上限 65534，超大 chunk 会整体转 32 位宽表（每片 4 B）；③ 幅值有损，不能用于需要真实距离的远场查询；④ <code data-inspector-id="html:0c076d65:315">corners()</code> 退化，单元查询是 8 次独立查找；⑤ 每砖固定 4 B tag，768³ 的 chunk 光 tag 就是 7 MB 量级。</p>
+  <div class="bits">
+    <svg viewBox="0 0 900 150" role="img" aria-label="tag 32 位位域">
+      <!-- 31 uniform -->
+      <rect x="20" y="30" width="26.25" height="56" rx="6" fill="rgba(255,122,156,.22)" stroke="#ff7a9c"/>
+      <text x="33.1" y="105" text-anchor="middle" fill="#ff7a9c" font-size="12">31</text>
+      <text x="33.1" y="22" text-anchor="middle" fill="#ff7a9c" font-size="11">uniform</text>
+      <!-- 30 wide -->
+      <rect x="46.25" y="30" width="26.25" height="56" rx="6" fill="rgba(255,180,84,.20)" stroke="#ffb454"/>
+      <text x="59.37" y="105" text-anchor="middle" fill="#ffb454" font-size="12">30</text>
+      <text x="59.37" y="22" text-anchor="middle" fill="#ffb454" font-size="11">wide</text>
+      <!-- 29-28 保留 -->
+      <rect x="72.5" y="30" width="52.5" height="56" rx="6" fill="#161d2c" stroke="#222c3e"/>
+      <text x="98.75" y="62" text-anchor="middle" fill="#5d6a80" font-size="11">29–28 保留</text>
+      <!-- 27-26 class -->
+      <rect x="125" y="30" width="52.5" height="56" rx="6" fill="rgba(167,139,250,.20)" stroke="#a78bfa"/>
+      <text x="151.25" y="105" text-anchor="middle" fill="#a78bfa" font-size="12">27–26</text>
+      <text x="151.25" y="22" text-anchor="middle" fill="#a78bfa" font-size="11">class</text>
+      <!-- 25-2 index -->
+      <rect x="177.5" y="30" width="585" height="56" rx="6" fill="rgba(90,209,224,.16)" stroke="#5ad1e0"/>
+      <text x="470" y="62" text-anchor="middle" fill="#5ad1e0" font-size="13">25–2　表号（24-bit，index << 2）</text>
+      <!-- 1-0 data -->
+      <rect x="762.5" y="30" width="117.5" height="56" rx="6" fill="rgba(126,231,135,.16)" stroke="#7ee787"/>
+      <text x="821.25" y="105" text-anchor="middle" fill="#7ee787" font-size="12">1–0</text>
+      <text x="821.25" y="22" text-anchor="middle" fill="#7ee787" font-size="11">data</text>
+    </svg>
+    <div class="bit-legend">
+      <span><i style="background:#ff7a9c"></i>bit31：整砖 uniform，低 16 位即 int16 值</span>
+      <span><i style="background:#ffb454"></i>bit30：32 位宽表（wideTables_）</span>
+      <span><i style="background:#a78bfa"></i>bit26–27：class 1/2/3/0</span>
+      <span><i style="background:#5ad1e0"></i>bit2–25：24 位表号</span>
+      <span><i style="background:#7ee787"></i>bit0–1：outside 0 / inside 1 / data 2</span>
     </div>
   </div>
 
-  <p data-inspector-id="html:0c076d65:316">把它和同门放一起看，各自的选择其实很清楚：</p>
+  <ul class="tight">
+    <li><b>bit 31</b>（<code>tagUniform = 0x80000000</code>）：整砖均匀，低 16 位直接是那个 int16。</li>
+    <li><b>bit 30</b>（<code>tagWide = 0x40000000</code>）：这块砖用 32 位宽表。</li>
+    <li><b>bit 26–27</b>：class 档位，查询时 <code>(tag >> 26) &amp; 3</code> 取表档。</li>
+    <li><b>bit 2–25</b>：24 位表号，<code>tagIndexShift = 2</code>；表号左移 2 位，保证第 0 张表不会和 <code>tagData = 2</code> 撞车。</li>
+    <li><b>bit 0–1</b>：<code>tagOutside = 0</code> / <code>tagInside = 1</code> / <code>tagData = 2</code>。</li>
+  </ul>
+  <p>把形态判定压进 tag、而不是另开并行数组，收益是<b>一次 4 字节读就能决定后面走哪条路</b>：均匀砖直接算完，带外直接返回 ±band，只有真有数据的砖才去碰表。这和 Quant 的 <code>tags_</code> 是同一套骨架，只是多借了两位表达「表长什么样」。</p>
+</section>
 
-  <div class="tbl-scroll" data-inspector-id="html:0c076d65:317">
-  <table data-inspector-id="html:0c076d65:318">
-    <thead data-inspector-id="html:0c076d65:319"><tr data-inspector-id="html:0c076d65:320"><th data-inspector-id="html:0c076d65:321">后端</th><th data-inspector-id="html:0c076d65:322">去重粒度</th><th data-inspector-id="html:0c076d65:323">每砖布局</th><th data-inspector-id="html:0c076d65:324">精度</th><th data-inspector-id="html:0c076d65:325">读一次 get()</th></tr></thead>
-    <tbody data-inspector-id="html:0c076d65:326">
-      <tr data-inspector-id="html:0c076d65:327"><td data-inspector-id="html:0c076d65:328">Brick</td><td data-inspector-id="html:0c076d65:329">无（全 float）</td><td data-inspector-id="html:0c076d65:330">tag + 512 × float</td><td data-inspector-id="html:0c076d65:331">带内精确，带外 ±band</td><td data-inspector-id="html:0c076d65:332">1 次 tag + 1 次载荷</td></tr>
-      <tr data-inspector-id="html:0c076d65:333"><td data-inspector-id="html:0c076d65:334">Quant</td><td data-inspector-id="html:0c076d65:335">整砖 1024 B</td><td data-inspector-id="html:0c076d65:336">tag + 槽号</td><td data-inspector-id="html:0c076d65:337">带内 int16，带外 ±band</td><td data-inspector-id="html:0c076d65:338">tag → 槽（2 次）</td></tr>
-      <tr data-inspector-id="html:0c076d65:339"><td data-inspector-id="html:0c076d65:340"><strong data-inspector-id="html:0c076d65:341">TileQuant</strong></td><td data-inspector-id="html:0c076d65:342">瓦片 16 B</td><td data-inspector-id="html:0c076d65:343">tag + 24/41/64/128 B 表</td><td data-inspector-id="html:0c076d65:344">同上</td><td data-inspector-id="html:0c076d65:345">tag → 表 → 槽（3 次）</td></tr>
-      <tr data-inspector-id="html:0c076d65:346"><td data-inspector-id="html:0c076d65:347">TileAdaptive</td><td data-inspector-id="html:0c076d65:348">自适应叶子（4/2/1 cell）</td><td data-inspector-id="html:0c076d65:349">tag + root/节点 + 双 palette</td><td data-inspector-id="html:0c076d65:350">无损 float，保符号</td><td data-inspector-id="html:0c076d65:351">tag → 根 → 叶 → 槽（4 次）</td></tr>
+<!-- ============ 06 查询路径 ============ -->
+<section id="s6">
+  <div class="snum">06</div>
+  <h2>一次 <code>get()</code> 到底碰了几次内存</h2>
+  <p>读路径是这套设计里最值得抄的部分。假设查 <code>(x,y,z)</code>，代码（storage.cpp 604–623）的真实顺序：</p>
+
+  <div class="tbl-scroll">
+  <table>
+    <thead><tr><th>步</th><th>代码动作</th><th>访问对象</th><th>依赖关系</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td><code>tag = tags_[block(x,y,z)]</code></td><td>tag 数组（4 B）</td><td>入口，先判形态</td></tr>
+      <tr><td>2</td><td>uniform → <code>decode(tag &amp; 0xffff)</code>；<code>tag &lt; tagData</code> → ±band</td><td>无后续访问</td><td>早返回，不碰表</td></tr>
+      <tr><td>3</td><td><code>cell = tileOf(x,y,z)</code>；宽表 / 定宽表分路</td><td>定宽表或 <code>wideTables_</code></td><td>不拿到 tag 不知道去哪张表</td></tr>
+      <tr><td>4</td><td>按档位 <code>get2/3/4/16(table, cell)</code> 取 code → 调色板查局部 id</td><td>表内码流 + 调色板</td><td>不拿到 code 不知道 id</td></tr>
+      <tr><td>5</td><td><code>entry = slots_[id]</code>；常量瓦片 → 内联解码，否则 <code>View.at(entry, tileLocal)</code></td><td>slots_ 条目 / 世界级 View</td><td>不拿到 id 不知道去哪个槽</td></tr>
+      <tr><td>6</td><td><code>v = decode(q) = q · (band / 32767)</code></td><td>纯算术</td><td>返回 float</td></tr>
     </tbody>
   </table>
   </div>
 
-  <p data-inspector-id="html:0c076d65:352">内存记账上，凡是共享的东西只算一次：<code data-inspector-id="html:0c076d65:353">World::sharedFieldBytes()</code> 按方法返回 <code data-inspector-id="html:0c076d65:354">quantPalette_</code> / <code data-inspector-id="html:0c076d65:355">tilePalette_</code> / <code data-inspector-id="html:0c076d65:356">adaptivePalettes_</code> 的字节数，chunk 自己的 <code data-inspector-id="html:0c076d65:357">bytes()</code> 只算 tag 和表；<code data-inspector-id="html:0c076d65:358">sharedFieldReferences()</code> 用 <code data-inspector-id="html:0c076d65:359">blockCount() + dedupHits()</code> 给出"引用 / 唯一槽"的关系，也就是压掉的比例。</p>
+  <div class="note cy">
+    <b>三次串行依赖。</b>tag → 表 → 槽这三段是串行依赖：不拿到 tag 不知道去哪张表，不拿到 id 不知道去哪个槽。这正是它比 Quant 多出来的一次间接。代码把 <code>slots_</code> 做成连续数组、把片内偏移做成 Morton（Z 序），就是尽量让这几次访问落在同一两条 cache line 上。
+  </div>
+
+  <p><b>corners() 是唯一例外。</b>一个单元的 8 个角横跨最多 4 片瓦片、2 块砖，没法走瓦片快速路径；TileQuant 直接放弃专用路径，退化成 <code>Storage::corners()</code> 的 8 次单点 <code>get()</code>。这是它相对 Quant 唯一<b>变慢</b>的地方。</p>
 </section>
 
-<!-- ============ 09 ============ -->
-<section id="s9" data-inspector-id="html:0c076d65:360">
-  <div class="snum" data-inspector-id="html:0c076d65:361">09</div>
-  <h2 data-inspector-id="html:0c076d65:362">和 TileAdaptive 的分界：瓦片是死的，叶子是活的</h2>
+<!-- ============ 07 精度模型 ============ -->
+<section id="s7">
+  <div class="snum">07</div>
+  <h2>精度模型：窄带之外，只有符号是真的</h2>
+  <p>TileQuant 保留了 Quant 的两条精度约定，没有改动。</p>
 
-  <p data-inspector-id="html:0c076d65:363">TileQuant 修好了"复用粒度"，但瓦片本身仍然是<b data-inspector-id="html:0c076d65:364">固定</b>的 2³、固定 int16。距离场在这两件事上都不均匀：跨山脊的两个 cell 每个采样都要，而一段平缓的坡面整个 4³ 的八分体只需要 8 个角点就能插值到容差以内。</p>
+  <h3>① 窄带 band</h3>
+  <p><code>band = max(2h, √3·h + 0.04)</code>，<code>h</code> 是 cell spacing。超出 band 的采样只留一个符号，读回来答 <code>±band</code>。一个含零交叉的单元，它的 8 个角到表面点的距离最多是 <code>√3·h</code>，所以 band ≥ √3·h 保证<b>所有携带零交叉的单元逐位精确</b>；多出来的 0.04 m 是给碰撞检测的接触余量——接触探针会读到表面外 4 cm 的角点。</p>
 
-  <p data-inspector-id="html:0c076d65:365">TileAdaptive 保留了 tag / 表 / palette 这一整套机器，只把"瓦片"换成了一架阶梯：<b data-inspector-id="html:0c076d65:366">half</b>（4 cell/边，8 个八分体）先试 stride 4 的 8 个 float 角点（32 B），不行再 stride 2 的 27 个角点（108 B），再不行拆成八块 <b data-inspector-id="html:0c076d65:367">plate</b>（2 cell/边），plate 里同样 stride 2 → stride 1 逐级降级。接受一个粗叶子的条件有两条：三线性插值能复现所有<b data-inspector-id="html:0c076d65:368">已存在采样</b>到 <code data-inspector-id="html:0c076d65:369">tolerance</code> 以内，<b data-inspector-id="html:0c076d65:370">并且</b>每个采样仍答在原来那一侧。</p>
+  <h3>② int16 量化与保符号</h3>
+  <p>幅值映射到 ±32767，<code>scale = band / 32767</code>，最坏误差一个量化步。量化（storage.cpp 376–385）：</p>
+  <ul class="tight">
+    <li><code>q = round(f / band · 32767)</code>，钳制到 ±32767；</li>
+    <li>舍入到 0 的样本按原符号给 <code>±1</code>，而不是 0——一个量化步内、位于表面内侧的样本不能读成空气；</li>
+    <li>因此没有任何采样会跨过表面，Marching Cubes 看到的拓扑和原场一致。</li>
+  </ul>
 
-  <p data-inspector-id="html:0c076d65:371">第二条才是关键——保符号等于保拓扑，山脊不会在一个粗八分体里凭空消失。而 <code data-inspector-id="html:0c076d65:372">tolerance = spacing · tileAdaptiveToleranceRatio</code>（默认 0.02）这个旋钮就是它的精度/体积开关：<b data-inspector-id="html:0c076d65:373">调到 0，只剩 stride 1 的叶子，后端退化成一个精确但更重的存储</b>。这正是它和 TileQuant 的分水岭：那边误差是量化的固定上限，这边误差是你自己选的。</p>
-
-  <div class="note" data-inspector-id="html:0c076d65:374">
-    <b data-inspector-id="html:0c076d65:375">工程上的顺序建议：</b>先用 TileQuant 拿"可预期的带宽/体积"（误差有硬上限、读路径短），等瓶颈明确落在"平缓区的重复采样"上，再换 TileAdaptive（无损、更小，但读路径多一层、<code data-inspector-id="html:0c076d65:376">corners()</code> 也更贵）。两者共用 palette 记账与统计口径，切换成本主要在构建端。
+  <div class="note">
+    <b>工程约束：有损后端不能再喂给更细的重建。</b>这类答 ±band 的后端（Brick / Quant / TileQuant / TileAdaptive 中的有损档）不能把旧样本直接复用到更细的格点——把这种值当真实采样拷进新场，等于把损失烘焙进新场。
   </div>
 </section>
 
-<!-- ============ 结论 ============ -->
-<section id="end" data-inspector-id="html:0c076d65:377">
-  <div class="final" data-inspector-id="html:0c076d65:378">
-    <h3 data-inspector-id="html:0c076d65:379">把整条链路缩成四句话</h3>
-    <ol data-inspector-id="html:0c076d65:380">
-      <li data-inspector-id="html:0c076d65:381"><b data-inspector-id="html:0c076d65:382">窄带 + 符号</b>砍掉远场：带外只答 ±band，带内保证零交叉单元逐位精确。</li>
-      <li data-inspector-id="html:0c076d65:383"><b data-inspector-id="html:0c076d65:384">int16 量化</b>把 512 个 float 压成 1024 B，误差一个量化步，符号强制保留。</li>
-      <li data-inspector-id="html:0c076d65:385"><b data-inspector-id="html:0c076d65:386">2³ 瓦片 + 世界级 palette</b>把去重粒度降到 16 B，平台与缓坡终于能跨砖、跨 chunk 复用。</li>
-      <li data-inspector-id="html:0c076d65:387"><b data-inspector-id="html:0c076d65:388">四档定宽表 + 32 位 tag</b>把"每砖 64 个引用"压到 24~64 B，读路径 tag → 表 → 槽三步走完，没有哈希表。</li>
+<!-- ============ 08 横向对比 ============ -->
+<section id="s8">
+  <div class="snum">08</div>
+  <h2>它省在哪，又在哪失效</h2>
+  <div class="grid2">
+    <div class="card good">
+      <h4>省在哪</h4>
+      <p>① 瓦片级去重把命中率拉到可用区间，且是<b>世界级</b>共享；② 常量瓦片 0 B、常量砖 4 B，两级折叠吃掉大片平台区；③ 表字节数跟砖的实际复杂度走，24–64 B 是常态；④ 读路径无哈希、表定宽可平凡拷贝，缓存友好。</p>
+    </div>
+    <div class="card bad">
+      <h4>失效在哪</h4>
+      <p>① <b>16→17 断崖</b>：&gt;16 种瓦片退回 128 B，而典型砖就在 16 附近；② 局部 id 上限 65534，超大 chunk 整体转 32 位宽表（每片 4 B）；③ 幅值有损，不能用于需要真实距离的远场查询；④ <code>corners()</code> 退化为 8 次独立查找；⑤ 每砖固定 4 B tag，大 chunk 的 tag 表本身就是百万级 4 B 条目。</p>
+    </div>
+  </div>
+
+  <div class="tbl-scroll">
+  <table>
+    <thead><tr><th>后端</th><th>去重粒度</th><th>每砖布局</th><th>精度</th><th>读一次 get()</th></tr></thead>
+    <tbody>
+      <tr><td>Brick</td><td>无（全 float）</td><td>tag + 512 × float</td><td>带内精确，带外 ±band</td><td>1 次 tag + 1 次载荷</td></tr>
+      <tr><td>Quant</td><td>整砖 1024 B</td><td>tag + 槽号</td><td>带内 int16，带外 ±band</td><td>tag → 槽（2 次）</td></tr>
+      <tr><td><strong>TileQuant</strong></td><td>瓦片 16 B</td><td>tag + 24/41/64/128 B 表</td><td>同上</td><td>tag → 表 → 槽（3 次）</td></tr>
+      <tr><td>TileAdaptive</td><td>自适应叶子（4/2/1 cell）</td><td>tag + 根/节点 + 双 palette</td><td>无损 float，保符号</td><td>tag → 根 → 叶 → 槽（4 次）</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p>内存记账上，凡是共享的东西只算一次：<code>World::sharedFieldBytes()</code> 按方法返回 <code>quantPalette_</code> / <code>tilePalette_</code> / <code>adaptivePalettes_</code> 的字节数；chunk 自己的 <code>bytes()</code> 只算 tag 和表。<code>sharedFieldReferences()</code> 用 <code>blockCount() + dedupHits()</code> 给出「引用 / 唯一槽」的关系，也就是被压掉的比例。</p>
+</section>
+
+<!-- ============ 09 源码索引 ============ -->
+<section id="s9">
+  <div class="snum">09</div>
+  <h2>源码位置索引</h2>
+  <div class="tbl-scroll">
+  <table>
+    <thead><tr><th>关注点</th><th>位置</th></tr></thead>
+    <tbody>
+      <tr><td>TileQuant 构造 / 打包流</td><td><code>src/storage.cpp</code> 455–602</td></tr>
+      <tr><td>get() 查询路径</td><td><code>src/storage.cpp</code> 604–623</td></tr>
+      <tr><td>四档表结构 Brick2/3/4/16、WideTable</td><td><code>src/storage.cpp</code> 654–658</td></tr>
+      <tr><td>tag 位域常量与位移</td><td><code>src/storage.cpp</code> 663–670</td></tr>
+      <tr><td>int16 量化 / 解码 / Morton 片内序</td><td><code>src/storage.cpp</code> 376–393</td></tr>
+      <tr><td>世界级调色板 Palette（intern / View / bytes）</td><td><code>src/terrain.hpp</code> 266–398；别名 QuantPalette=Palette&lt;8&gt;、TilePalette=Palette&lt;2&gt; 515/517</td></tr>
+      <tr><td>共享调色板记账与世界内存</td><td><code>src/world.cpp</code> 989–1003</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="final">
+    <h3>把整条链路缩成四句话</h3>
+    <ol>
+      <li><b>窄带 + 符号</b>砍掉远场：带外只答 ±band，带内保证零交叉单元逐位精确。</li>
+      <li><b>int16 量化</b>把 512 个 float 压成有界量化值，误差一个量化步，符号强制保留。</li>
+      <li><b>2³ 瓦片 + 世界级 palette</b>把去重粒度降到 16 B，平台与缓坡终于能跨砖、跨 chunk 复用。</li>
+      <li><b>四档定宽表 + 32 位 tag</b>把「每砖 64 个引用」压到 24–64 B，读路径 tag → 表 → 槽三步走完，没有哈希表。</li>
     </ol>
   </div>
-  <p style="font-size:13.5px;color:var(--dim);margin-top:18px" data-inspector-id="html:0c076d65:389">全部结论对应 <code data-inspector-id="html:0c076d65:390">storage.cpp</code> 的 <code data-inspector-id="html:0c076d65:391">class TileQuant</code>、<code data-inspector-id="html:0c076d65:392">TilePalette</code> 调用点，以及 <code data-inspector-id="html:0c076d65:393">world.cpp</code> 的三个共享记账函数；数值（band 公式、四档字节数、65534 上限、class 位宽）均从代码读出，非估算。</p>
 </section>
 
-<footer data-inspector-id="html:0c076d65:394">
-  图解基于上传的 <code data-inspector-id="html:0c076d65:395">storage.cpp</code> / <code data-inspector-id="html:0c076d65:396">terrain.cpp</code> / <code data-inspector-id="html:0c076d65:397">world.cpp</code> 源码整理 · 动画为 Canvas 实时绘制，不依赖任何外部素材。
+<footer>
+  本页为单文件自包含文档：样式与动画脚本全部内联，不依赖外部 JS/CSS 或本地素材。所有字节数、位域、档位边界与上限均对照 <code>storage.cpp</code> / <code>terrain.hpp</code> / <code>world.cpp</code> 源码核对。
 </footer>
 
 </div>
@@ -648,758 +435,68 @@ footer{margin-top:70px;padding-top:22px;border-top:1px solid var(--line);color:#
 <script>
 (function(){
 'use strict';
+var buildPhases = [
+  {t:'① 采样 SDF', n:'遍历一块 8³ 砖内的 512 个格点，取出原始有符号距离场值。'},
+  {t:'② 窄带判定', n:'|f| ≤ band 的样本保留幅值；落在窄带外的只保留内外符号，构建期不存真实距离。'},
+  {t:'③ int16 量化', n:'q = round(f / band · 32767)，钳制到 ±32767；舍入到 0 时按原符号给 ±1，不跨表面。'},
+  {t:'④ 切 2³ 瓦片', n:'每 8 个样本组成一片 2³ 瓦片，一块砖 64 片；片内偏移按 Morton(Z 序)排布，相邻体素尽量靠近。'},
+  {t:'⑤ 瓦片折叠', n:'整片常量的瓦片不占调色板槽，条目内联值；其余瓦片载荷 16 B 一起 intern 进世界级 TilePalette。'},
+  {t:'⑥ 本地字典选档', n:'条目映射到 chunk 内 16-bit 局部 id；统计不同瓦片数 distinct，据此选择表档。'},
+  {t:'⑦ 打包表 + tag', n:'定宽表推入 chunk 对应向量；32 位 tag 记录形态、class 档位与表号，一块砖只占 4 B 元信息。'}
+];
+var queryPhases = [
+  {t:'① 读 tag', n:'tag = tags_[block(x,y,z)]。一次 4 字节读就拿到这块砖的形态判定。'},
+  {t:'② 判形态', n:'均匀砖直接解码低 16 位；带外/带内返回 ±band；有数据再分宽表或定宽表继续走。'},
+  {t:'③ 定位瓦片', n:'cell = tileOf(x,y,z)，算出查询点落在 64 片瓦片里的哪一片、片内哪个位置。'},
+  {t:'④ 码流取码', n:'按档位用 2/3/4/16-bit 从码流读出 code，查砖内调色板得到 16-bit 局部 id。'},
+  {t:'⑤ 取条目/槽', n:'entry = slots_[id]。若是常量瓦片直接内联解码；否则进世界级 View 按 Morton 偏移取那个 int16。'},
+  {t:'⑥ 解码', n:'v = q · (band / 32767)，把量化整数还原成 float 距离值，返回给 sweep / Marching Cubes。'}
+];
+var ALL = [];
+buildPhases.forEach(function(p){ ALL.push({lane:'b', idx:buildPhases.indexOf(p), t:p.t, n:p.n}); });
+queryPhases.forEach(function(p){ ALL.push({lane:'q', idx:queryPhases.indexOf(p), t:p.t, n:p.n}); });
 
-var DPR = Math.min(window.devicePixelRatio || 1, 2);
-var DEMOS = [];
-var TAU = Math.PI * 2;
+var buildLane = document.getElementById('buildLane');
+var queryLane = document.getElementById('queryLane');
+var titleEl = document.getElementById('flowTitle');
+var noteEl = document.getElementById('flowNote');
+var dots = document.getElementById('flowDots');
+var BI = buildLane.querySelectorAll('.node');
+var QI = queryLane.querySelectorAll('.node');
+var BA = buildLane.querySelectorAll('.arr');
+var QA = queryLane.querySelectorAll('.arr');
 
-function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
-function lerp(a,b,t){ return a+(b-a)*t; }
-function mk(w,h){
-  var c=document.createElement('canvas');
-  c.width=Math.max(1,Math.round(w)); c.height=Math.max(1,Math.round(h));
-  return c;
-}
-function clearBg(g,w,h){
-  g.fillStyle='#080b12'; g.fillRect(0,0,w,h);
-}
-function label(g,txt,x,y,col,size,align,weight){
-  g.fillStyle=col||'#8b97ab';
-  g.font=(weight||500)+' '+(size||12)+'px "Noto Sans SC",system-ui,sans-serif';
-  g.textAlign=align||'left'; g.textBaseline='middle';
-  g.fillText(txt,x,y);
-}
+ALL.forEach(function(){
+  var d = document.createElement('i');
+  dots.appendChild(d);
+});
+var DOT = dots.querySelectorAll('i');
 
-function mount(id,opts){
-  var cv=document.getElementById(id);
-  if(!cv) return null;
-  var ctx=cv.getContext('2d');
-  var ratio=opts.ratio||0.5;
-  var d={cv:cv,ctx:ctx,w:0,h:0,vis:true,o:{},fps:opts.fps||30,acc:0};
-  d.frame=function(t,dt){ opts.frame(d,t,dt); };
-  function fit(){
-    var r=cv.getBoundingClientRect();
-    var w=Math.round(r.width);
-    if(!w) return;
-    var h=Math.round(w*ratio);
-    if(w===d.w && h===d.h) return;
-    d.w=w; d.h=h;
-    cv.style.height=h+'px';
-    cv.width=Math.round(w*DPR); cv.height=Math.round(h*DPR);
-    ctx.setTransform(DPR,0,0,DPR,0,0);
-    if(opts.resize) opts.resize(d,w,h);
-  }
-  if(window.ResizeObserver){ new ResizeObserver(fit).observe(cv); }
-  if(window.IntersectionObserver){
-    new IntersectionObserver(function(es){
-      es.forEach(function(e){ d.vis=e.isIntersecting; });
-    },{threshold:0.01}).observe(cv);
-  } else { d.vis=true; }
-  fit();
-  // 先画一帧，保证即使从未滚入视口也有内容
-  if(d.w && opts.frame){ try{ opts.frame(d,0,0.016); }catch(e){} }
-  DEMOS.push(d);
-  return d;
+function setLane(lane, nodes, arrs, idx, onCls){
+  nodes.forEach(function(n,i){ n.classList.toggle('on', i===idx); });
+  arrs.forEach(function(a,i){ a.classList.toggle('on', i===idx-1); });
 }
-
-var prevT=0;
-function loop(now){
-  var dt = prevT ? Math.min(0.06,(now-prevT)/1000) : 0.016;
-  prevT = now;
-  for(var i=0;i<DEMOS.length;i++){
-    var d=DEMOS[i];
-    if(!d.vis || !d.w) continue;
-    d.acc += dt;
-    if(d.acc < 1/d.fps) continue;
-    d.acc = 0;
-    try{ d.frame(now/1000, dt); }catch(e){}
-  }
-  requestAnimationFrame(loop);
+function render(phase){
+  var laneNodes = phase.lane==='b'?BI:QI;
+  var laneArrs = phase.lane==='b'?BA:QA;
+  // 先清另一排
+  (phase.lane==='b'?QI:BI).forEach(function(n){ n.classList.remove('on'); });
+  (phase.lane==='b'?QA:BA).forEach(function(a){ a.classList.remove('on'); });
+  setLane(phase.lane, laneNodes, laneArrs, phase.idx);
+  titleEl.textContent = phase.t;
+  noteEl.textContent = phase.n;
+  DOT.forEach(function(d,i){ d.classList.toggle('on', i===ALL.indexOf(phase)); });
 }
 
-/* =========================================================
-   01 整砖身份 vs 瓦片
-   ========================================================= */
-mount('cv-quant',{ratio:0.50,resize:function(d,w,h){
-  var pad=20, gap=54;
-  var pw=(w-pad*2-gap)/2;
-  var cs=Math.min(pw/8,(h-96)/8);
-  d.o={pad:pad,gap:gap,pw:pw,cs:cs,top:34,
-       ax:pad, bx:pad+pw+gap};
-},frame:function(d,t){
-  var o=d.o, ctx=d.ctx, w=d.w, h=d.h;
-  if(!o.cs) return;
-  clearBg(ctx,w,h);
-  var cs=o.cs, top=o.top;
-
-  function fieldA(x,y){ return (y+0.5) - (4.1 + 1.55*Math.sin(x*0.82 + t*0.45) + 0.5*Math.sin(x*0.31 - t*0.2)); }
-  function fieldB(x,y){ return fieldA(x,y) + 0.035*Math.sin(t*0.6+1.0); }
-  function quant(v){ return Math.round(v*18); }
-  function bandColor(v){
-    var a=Math.abs(v);
-    if(a>1.0) return v<0 ? '#152238' : '#0b1018';
-    var k=1-a/1.0;
-    var r=Math.round(lerp(24,90,k)), g2=Math.round(lerp(40,209,k)), b=Math.round(lerp(58,224,k));
-    return 'rgb('+r+','+g2+','+b+')';
-  }
-
-  // panels
-  [['砖 A',o.ax],['砖 B（相邻）',o.bx]].forEach(function(p){
-    label(ctx,p[0],p[1],16,'#cfd8e8',12.5,'left',700);
-  });
-
-  var sigA=[],sigB=[];
-  var blocks=[[o.ax,fieldA,'A'],[o.bx,fieldB,'B']];
-  blocks.forEach(function(bk,bi){
-    var x0=bk[0], f=bk[1];
-    for(var j=0;j<8;j++) for(var i=0;i<8;i++){
-      var v=f(i,j);
-      ctx.fillStyle=bandColor(v);
-      ctx.fillRect(x0+i*cs+0.5, top+j*cs+0.5, cs-1, cs-1);
-    }
-    // tile signatures
-    var sig=[];
-    for(var ty=0;ty<4;ty++) for(var tx=0;tx<4;tx++){
-      var s='';
-      for(var dy=0;dy<2;dy++) for(var dx=0;dx<2;dx++) s+=quant(f(tx*2+dx,ty*2+dy))+',';
-      sig.push(s);
-    }
-    if(bi===0) sigA=sig; else sigB=sig;
-  });
-
-  // compare and outline tiles
-  var same=0;
-  for(var k=0;k<64;k++){
-    var ty=Math.floor(k/4), tx=k%4;
-    var eq = sigA[k]===sigB[k];
-    if(eq) same++;
-    var ax=o.ax+tx*2*cs, bx=o.bx+tx*2*cs, ay=top+ty*2*cs;
-    var sz=2*cs;
-    ctx.lineWidth=1.4;
-    ctx.strokeStyle = eq ? 'rgba(126,231,135,.55)' : 'rgba(255,180,84,.9)';
-    ctx.strokeRect(ax+0.5,ay+0.5,sz-1,sz-1);
-    ctx.strokeRect(bx+0.5,ay+0.5,sz-1,sz-1);
-    if(!eq){
-      ctx.setLineDash([3,3]);
-      ctx.strokeStyle='rgba(255,180,84,.45)';
-      ctx.beginPath(); ctx.moveTo(ax+sz,ay+sz/2); ctx.lineTo(bx,ay+sz/2); ctx.stroke();
-      ctx.setLineDash([]);
-    }
-  }
-
-  // bottom readout
-  var by=top+8*cs+22;
-  label(ctx,'瓦片相同：'+same+' / 64',o.ax,by,'#7ee787',13,'left',700);
-  label(ctx,'整砖身份（512 个 int16）不同 → 共享失败',o.bx,by,'#ffb454',13,'left',700);
-  label(ctx,'Quant：命中率 ≈ 0，每块砖各存 1024 B',o.ax,by+22,'#6e7b90',12,'left',500);
-  label(ctx,'TileQuant：相同瓦片只存一份，不同的各存 16 B',o.bx,by+22,'#6e7b90',12,'left',500);
-}});
-
-/* =========================================================
-   02 瓦片去重：两块砖共用一张世界级 palette
-   ========================================================= */
-mount('cv-tiles',{ratio:0.48,resize:function(d,w,h){
-  var legend=Math.min(168,w*0.20), gap=30, pad=20;
-  var areaW=w-pad*2-legend-gap;
-  var ts=Math.min(areaW/8,(h-104)/4);
-  d.o={legend:legend,gap:gap,pad:pad,ts:ts,top:44,
-       ax:pad, bx:pad+4*ts+gap, lx:w-legend-2};
-},frame:function(d,t){
-  var o=d.o, ctx=d.ctx, w=d.w, h=d.h;
-  if(!o.ts) return;
-  clearBg(ctx,w,h);
-  var ts=o.ts, top=o.top;
-
-  // 场：缓坡为主 → 量化到整数后大量瓦片整片相等
-  function raw(x,y){ return 3.6 + 1.9*Math.sin(x*0.21 + t*0.18) + 1.1*Math.cos(y*0.24 - t*0.13); }
-  function qv(v){ return Math.round(v); }
-  function dotColor(v){
-    var k=clamp((v-1)/7,0,1);
-    var r=Math.round(lerp(52,150,k)), g2=Math.round(lerp(72,230,k)), b=Math.round(lerp(98,244,k));
-    return 'rgb('+r+','+g2+','+b+')';
-  }
-
-  function build(bx0){
-    var out=[];
-    for(var ty=0;ty<4;ty++) for(var tx=0;tx<4;tx++){
-      var vals=[], sg='';
-      for(var dy=0;dy<2;dy++) for(var dx=0;dx<2;dx++){
-        var v=qv(raw(bx0+tx*2+dx, ty*2+dy));
-        vals.push(v); sg+=v+',';
-      }
-      out.push({sig:sg, vals:vals, uniform:(new Set(vals).size===1)});
-    }
-    return out;
-  }
-  var A=build(0), B=build(0.55);
-
-  var slots={}, order=[];
-  [A,B].forEach(function(brick){
-    brick.forEach(function(tl){
-      if(slots[tl.sig]===undefined){ slots[tl.sig]=order.length; order.push({sig:tl.sig,count:0,uniform:tl.uniform}); }
-      order[slots[tl.sig]].count++;
-    });
-  });
-  var totalRefs=A.length+B.length;
-  function slotColor(id){ return 'hsl('+((id*63+188)%360)+' 68% 58%)'; }
-
-  [[A,o.ax,'砖 A'],[B,o.bx,'砖 B（相邻）']].forEach(function(pair){
-    label(ctx, pair[2], pair[1], 18,'#cfd8e8',12.5,'left',700);
-    pair[0].forEach(function(tl,idx){
-      var tx=idx%4, ty=Math.floor(idx/4);
-      var x=pair[1]+tx*ts, y=top+ty*ts;
-      var col=slotColor(slots[tl.sig]);
-      ctx.fillStyle = tl.uniform ? 'rgba(126,231,135,.09)' : 'rgba(17,23,37,1)';
-      ctx.fillRect(x+1.5,y+1.5,ts-3,ts-3);
-      var pd=ts*0.25;
-      for(var dy2=0;dy2<2;dy2++) for(var dx2=0;dx2<2;dx2++){
-        var v=tl.vals[dy2*2+dx2];
-        var rad=Math.max(1.8,ts*0.078);
-        ctx.beginPath();
-        ctx.arc(x+pd+dx2*(ts-2*pd), y+pd+dy2*(ts-2*pd), rad,0,TAU);
-        ctx.fillStyle = tl.uniform ? col : dotColor(v);
-        ctx.fill();
-      }
-      ctx.strokeStyle=col;
-      ctx.lineWidth=1.3;
-      ctx.strokeRect(x+1.5,y+1.5,ts-3,ts-3);
-      if(tl.uniform){
-        var tri=Math.max(7,ts*0.18);
-        ctx.beginPath();
-        ctx.moveTo(x+3.5,y+3.5); ctx.lineTo(x+3.5+tri,y+3.5); ctx.lineTo(x+3.5,y+3.5+tri);
-        ctx.closePath();
-        ctx.fillStyle='rgba(126,231,135,.85)';
-        ctx.fill();
-      }
-    });
-  });
-
-  // 图例
-  var lx=o.lx;
-  label(ctx,'世界级 palette',lx,18,'#cfd8e8',12.5,'left',700);
-  var maxRows=Math.max(4,Math.floor((h-top-58)/23));
-  var shown=Math.min(order.length,maxRows);
-  for(var i=0;i<shown;i++){
-    var yy=top+i*23+8;
-    ctx.fillStyle=slotColor(i);
-    ctx.fillRect(lx,yy-6,13,13);
-    label(ctx,'slot '+i,lx+19,yy,'#c3ccdb',11,'left',500);
-    label(ctx,'×'+order[i].count,lx+o.legend-26,yy,'#7ee787',11,'right',700);
-  }
-  if(order.length>shown){
-    label(ctx,'… 另 '+(order.length-shown)+' 槽',lx,top+shown*23+12,'#5d6a80',10.5,'left',500);
-  }
-  if(order.length<=shown){
-    label(ctx,'绿三角 = 常量瓦片（0 B）',lx,top+shown*23+12,'#7ee787',10.5,'left',500);
-  }
-
-  var uni=order.filter(function(s){return s.uniform;}).length;
-  label(ctx,totalRefs+' 片引用 → '+order.length+' 种',20, h-22,'#5ad1e0',12.5,'left',700);
-  label(ctx,'复用率 '+Math.round((1-order.length/totalRefs)*100)+'% · 常量瓦片 '+uni+' 种不占槽',
-        150, h-22, '#7ee787',11.5,'left',500);
-}});
-
-/* =========================================================
-   03 四档定宽表
-   ========================================================= */
-mount('cv-classes',{ratio:0.46,resize:function(d,w,h){
-  var pad=20, labW=88;
-  var rightW=Math.max(168,Math.min(238,w*0.27));
-  d.o={pad:pad,labW:labW,left:pad+labW,right:w-pad-rightW-20,
-       rx:w-pad-rightW,rw:rightW,top:74};
-},frame:function(d,t){
-  var o=d.o, ctx=d.ctx, w=d.w, h=d.h;
-  if(!o.right) return;
-  clearBg(ctx,w,h);
-
-  var cycle=(t*0.55)%30;
-  var n=1+Math.floor(cycle);
-  if(n>24) n=24-Math.floor(cycle-24);
-  n=Math.max(1,Math.min(24,n));
-
-  var cls, bytes, bits, pal;
-  if(n<=4){ cls=1; bytes=24; bits=2; pal=4; }
-  else if(n<=8){ cls=2; bytes=41; bits=3; pal=8; }
-  else if(n<=16){ cls=3; bytes=64; bits=4; pal=16; }
-  else { cls=0; bytes=128; bits=16; pal=0; }
-
-  var rows=[
-    {c:'class 1', d:'≤ 4 种瓦片', b:24,  col:'#7ee787'},
-    {c:'class 2', d:'≤ 8 种瓦片', b:41,  col:'#5ad1e0'},
-    {c:'class 3', d:'≤ 16 种瓦片', b:64, col:'#a78bfa'},
-    {c:'class 0', d:'> 16 种',    b:128, col:'#ff7a9c'}
-  ];
-  var maxB=128, bw=o.right-o.left, rh=(h-o.top-40)/4;
-
-  // 基线
-  ctx.setLineDash([4,4]);
-  ctx.strokeStyle='rgba(255,180,84,.5)';
-  ctx.beginPath(); ctx.moveTo(o.right,o.top-16); ctx.lineTo(o.right,h-34); ctx.stroke();
-  ctx.setLineDash([]);
-  label(ctx,'128 B 直表基线',o.right-5,o.top-26,'#ffb454',10.5,'right',700);
-
-  label(ctx,'每砖索引表字节数（按"这一砖有几种不同瓦片"选档）',o.left,26,'#8b97ab',11.5,'left',500);
-
-  rows.forEach(function(r,i){
-    var y=o.top+i*rh;
-    var active=(r.b===bytes);
-    var bh=Math.max(20,rh*0.44);
-    var by=y+(rh-bh)/2;
-    label(ctx,r.c,o.pad,y+rh*0.36,active?'#fff':'#66748c',12.5,'left',active?700:500);
-    label(ctx,r.d,o.pad,y+rh*0.68,active?'#8b97ab':'#4a5668',10.5,'left',500);
-    var wid=Math.max(8,(r.b/maxB)*bw);
-    ctx.globalAlpha=active?1:0.5;
-    ctx.fillStyle=active? r.col : 'rgba(34,44,62,.9)';
-    ctx.fillRect(o.left,by,wid,bh);
-    ctx.globalAlpha=1;
-    if(active){ ctx.strokeStyle='rgba(255,255,255,.55)'; ctx.lineWidth=1; ctx.strokeRect(o.left-0.5,by-0.5,wid+1,bh+1); }
-    if(wid > bw*0.60){
-      label(ctx,r.b+' B', o.left+wid-10, by+bh/2, active? '#08111a':'#8b97ab', 12.5,'right',700);
-    } else {
-      label(ctx,r.b+' B', o.left+wid+10, by+bh/2, active? r.col : '#5d6a80', 12.5,'left',700);
-    }
-  });
-
-  // ---- 右栏：这一档实际长什么样 ----
-  var rx=o.rx, rw=o.rw;
-  label(ctx,'distinct = '+n, rx, 22, '#5ad1e0', 15, 'left', 700);
-  label(ctx, cls? ('class '+cls+'　'+pal+'×u16 + 64×'+bits+' bit') : 'class 0　64×u16 直表',
-        rx, 42, '#c3ccdb', 11, 'left', 500);
-
-  // 调色板
-  label(ctx,'调色板',rx,68,'#66748c',10.5,'left',500);
-  var sq=13, perRow=8;
-  if(pal===0){
-    ctx.fillStyle='rgba(255,122,156,.14)';
-    ctx.fillRect(rx,78,rw,26);
-    label(ctx,'无调色板',rx+6,91,'#ff7a9c',10.5,'left',700);
-  } else {
-    for(var i=0;i<pal;i++){
-      var cx2=rx+(i%perRow)*sq, cy2=78+Math.floor(i/perRow)*(sq+3);
-      ctx.fillStyle = i<n ? 'hsl('+((i*61+186)%360)+' 68% 58%)' : 'rgba(34,44,62,.9)';
-      ctx.fillRect(cx2,cy2,sq-2,sq-2);
-    }
-  }
-
-  // 码流
-  var codeY = pal>8 ? 78+2*(sq+3)+16 : 120;
-  label(ctx,'64 个码 / 每片 '+bits+' bit',rx,codeY-8,'#66748c',10.5,'left',500);
-  var cw=rw/32, rowsN=2;
-  for(var b=0;b<64;b++){
-    var rrow=Math.floor(b/32), bb=b%32;
-    var v=(b*7+3)%Math.max(1,n);
-    ctx.fillStyle = 'rgba(90,209,224,'+(0.28+0.6*(v/Math.max(1,n)))+')';
-    ctx.fillRect(rx+bb*cw, codeY+rrow*9, Math.max(1.4,cw-1), 7);
-  }
-
-  // 结论
-  var sy=codeY+34;
-  ctx.fillStyle='rgba(255,255,255,.04)';
-  ctx.fillRect(rx,sy,rw,44);
-  label(ctx,bytes+' B / 砖',rx+8,sy+15,'#fff',14,'left',700);
-  label(ctx, bytes===128? '超过 16 种，优化归零' : '比直表少 '+(128-bytes)+' B',
-        rx+8, sy+33, bytes===128? '#ff7a9c':'#7ee787', 10.5,'left',500);
-
-  label(ctx,'四档都是定宽 → 无指针、可平凡拷贝、读时只是一次基址加偏移', o.pad, h-14, '#5d6a80', 11, 'left', 500);
-}});
-
-/* =========================================================
-   04 32 位 tag 位域
-   ========================================================= */
-mount('cv-tag',{ratio:0.36,resize:function(d,w,h){
-  var pad=20;
-  var cw=Math.min(30,(w-pad*2)/32);
-  d.o={pad:pad,cw:cw,top:46,bh:Math.min(52,Math.max(34,h*0.17))};
-},frame:function(d,t){
-  var o=d.o, ctx=d.ctx, w=d.w, h=d.h;
-  if(!o.cw) return;
-  clearBg(ctx,w,h);
-
-  var modes=[
-    {name:'带外', value:0,
-     note:'tag = 0：不碰任何表，直接答 +band（远场只剩符号）',
-     fields:[['tag','00',"#ff7a9c",'符号位 → 外侧']]},
-    {name:'带内', value:1,
-     note:'tag = 1：不碰任何表，直接答 −band',
-     fields:[['tag','01',"#ff7a9c",'符号位 → 内侧']]},
-    {name:'整砖常量', value:(0x80000000|0x1234)>>>0,
-     note:'bit31 + int16 内联：一块砖只占 4 B，没有索引表',
-     fields:[['uniform','1',"#ffb454",'整砖折叠标志'],
-             ['value','0x1234',"#ffb454",'直接就是那个 int16（4660）']]},
-    {name:'class 1', value:(2|(1<<26)|(3<<2))>>>0,
-     note:'4×u16 调色板 + 64×2 bit = 24 B，最多 4 种瓦片',
-     fields:[['tag','10',"#ff7a9c",'tagData = 2'],
-             ['class','01',"#a78bfa",'class 1 → 2-bit 码'],
-             ['index','3',"#5ad1e0",'第 3 张表']]},
-    {name:'class 3', value:(2|(3<<26)|(17<<2))>>>0,
-     note:'16×u16 调色板 + 64×4 bit = 64 B，最多 16 种瓦片',
-     fields:[['tag','10',"#ff7a9c",'tagData = 2'],
-             ['class','11',"#a78bfa",'class 3 → 4-bit 码'],
-             ['index','17',"#5ad1e0",'第 17 张表']]},
-    {name:'宽表', value:(0x40000000|(5<<2)|2)>>>0,
-     note:'bit30：局部 id 超过 65534 才走这条，64×32 bit = 256 B',
-     fields:[['wide','1',"#7ee787",'宽表标志'],
-             ['index','5',"#5ad1e0",'第 5 张宽表'],
-             ['tag','10',"#ff7a9c",'tagData = 2']]}
-  ];
-  var mi=Math.floor(t/3.2)%modes.length;
-  var m=modes[mi];
-  var v=m.value>>>0;
-
-  var cw=o.cw, top=o.top, bh=o.bh, x0=o.pad;
-  if(cw*32>w-o.pad*2){ cw=(w-o.pad*2)/32; }
-
-  function bitColor(i){
-    if(i===31) return '#ffb454';
-    if(i===30) return '#7ee787';
-    if(i>=26&&i<=27) return '#a78bfa';
-    if(i>=2&&i<=25) return '#5ad1e0';
-    return '#ff7a9c';
-  }
-
-  for(var i=31;i>=0;i--){
-    var idx=31-i, x=x0+idx*cw;
-    var bit=(v>>>i)&1;
-    ctx.fillStyle = bit? bitColor(i) : 'rgba(28,36,52,.95)';
-    ctx.fillRect(x+0.6,top,cw-1.2,bh);
-    ctx.strokeStyle='rgba(8,11,18,.85)';
-    ctx.lineWidth=1;
-    ctx.strokeRect(x+0.6,top,cw-1.2,bh);
-    if(cw>15){
-      label(ctx,bit?'1':'0',x+cw/2,top+bh/2,bit?'#08111a':'#3f4b5e',11,'center',700);
-    }
-    if(cw>19 && (i%8===0||i===31)){
-      label(ctx,String(i),x+cw/2,top-12,'#4f5b6e',9,'center',500);
-    }
-  }
-
-  // 字段括线
-  var gy=top+bh+14;
-  function bracket(a,b,txt,col){
-    if(cw<=9) return;
-    var xa=x0+(31-a)*cw, xb=x0+(31-b)*cw+cw;
-    ctx.strokeStyle=col; ctx.lineWidth=1.2;
-    ctx.beginPath();
-    ctx.moveTo(xa,gy-5); ctx.lineTo(xa,gy+3); ctx.lineTo(xb,gy+3); ctx.lineTo(xb,gy-5);
-    ctx.stroke();
-    label(ctx,txt,(xa+xb)/2,gy+15,col,10,'center',700);
-  }
-  if(mi>=2 && cw>9){
-    bracket(31,31,'U',"#ffb454");
-    bracket(30,30,'W',"#7ee787");
-    bracket(27,26,'class',"#a78bfa");
-    bracket(25,2,'table index',"#5ad1e0");
-    if(cw>14) bracket(1,0,'tag',"#ff7a9c");
-  }
-
-  // 头部
-  label(ctx,'tag 形态 '+String(mi+1)+' / '+modes.length+'　'+m.name, o.pad, 20, '#fff', 15, 'left', 700);
-  label(ctx,'0x'+v.toString(16).toUpperCase().padStart(8,'0'), w-o.pad, 20, '#5ad1e0', 14, 'right', 700);
-
-  // 字段解码表
-  var fy=gy+34;
-  m.fields.forEach(function(f,i){
-    var y=fy+i*22;
-    ctx.fillStyle=f[2];
-    ctx.fillRect(o.pad,y-4,8,8);
-    ctx.font='700 11.5px ui-monospace,Menlo,monospace';
-    ctx.fillStyle='#8b97ab'; ctx.textAlign='left'; ctx.textBaseline='middle';
-    ctx.fillText(f[0],o.pad+14,y);
-    ctx.fillStyle='#fff';
-    ctx.fillText('= '+f[1], o.pad+96, y);
-    ctx.font='500 11.5px "Noto Sans SC",system-ui,sans-serif';
-    ctx.fillStyle='#5d6a80';
-    ctx.fillText(f[3], o.pad+186, y);
-  });
-
-  // 图例
-  var lg=gy+34+3*22+22;
-  var items=[['U 整砖常量',"#ffb454"],['W 宽表',"#7ee787"],['class 2 bit',"#a78bfa"],['index 24 bit',"#5ad1e0"],['tag 2 bit',"#ff7a9c"]];
-  var lx=o.pad;
-  items.forEach(function(it){
-    ctx.fillStyle=it[1];
-    ctx.fillRect(lx,lg-3,7,7);
-    label(ctx,it[0],lx+11,lg,'#5d6a80',10.5,'left',500);
-    lx+=11+ctx.measureText(it[0]).width+16;
-  });
-
-  // 底部
-  label(ctx,m.note,o.pad,h-20,'#c3ccdb',12,'left',500);
-  var pw=(w-o.pad*2);
-  for(var k=0;k<modes.length;k++){
-    ctx.fillStyle = k===mi? '#5ad1e0':'rgba(34,44,62,.9)';
-    ctx.fillRect(o.pad+k*(pw/modes.length)+1, h-8, pw/modes.length-3, 2);
-  }
-}});
-
-/* =========================================================
-   05 读路径
-   ========================================================= */
-mount('cv-read',{ratio:0.50,resize:function(d,w,h){
-  var pad=18, n=5, gap=13;
-  var bw=(w-pad*2-(n-1)*gap)/n;
-  d.o={pad:pad,n:n,gap:gap,bw:bw,top:30,bh:Math.min(96,h*0.25)};
-},frame:function(d,t){
-  var o=d.o, ctx=d.ctx, w=d.w, h=d.h;
-  if(!o.bw) return;
-  clearBg(ctx,w,h);
-
-  var stages=[
-    {t:'tags_[block]', s:'一次 4 B 读', b:'4 B', col:'#ffb454'},
-    {t:'定宽表', s:'取这一砖的表', b:'24~128 B', col:'#a78bfa'},
-    {t:'code → id', s:'位提取', b:'2~16 bit', col:'#5ad1e0'},
-    {t:'palette 槽', s:'一个 int16', b:'16 B 槽', col:'#7ee787'},
-    {t:'int16 × scale', s:'解码', b:'1 次乘', col:'#ff7a9c'}
-  ];
-  var cycle=(t*0.42)%(stages.length+1.0);
-  var active=Math.min(stages.length-1, Math.floor(cycle));
-
-  var y=o.top;
-  stages.forEach(function(st,i){
-    var x=o.pad+i*(o.bw+o.gap);
-    var on=i<=active, hot=i===active;
-    ctx.fillStyle= hot? 'rgba(90,209,224,.10)' : (on?'rgba(17,23,37,1)':'rgba(13,19,32,.6)');
-    ctx.fillRect(x,y,o.bw,o.bh);
-    ctx.strokeStyle= hot? st.col : (on?'rgba(90,209,224,.32)':'rgba(34,44,62,.9)');
-    ctx.lineWidth= hot?1.8:1;
-    ctx.strokeRect(x+0.5,y+0.5,o.bw-1,o.bh-1);
-    label(ctx,String(i+1),x+9,y+15,hot?st.col:'#3f4b5e',10.5,'left',700);
-    label(ctx,st.t,x+9,y+o.bh*0.46,hot?'#fff':'#8b97ab',12.5,'left',700);
-    label(ctx,st.s,x+9,y+o.bh*0.66,hot?'#c3ccdb':'#4f5b6e',10.5,'left',500);
-    label(ctx,st.b,x+9,y+o.bh-13,hot? st.col : '#3f4b5e',10.5,'left',700);
-    if(i<stages.length-1){
-      var ax=x+o.bw+1, ay=y+o.bh/2;
-      ctx.strokeStyle = i<active? 'rgba(126,231,135,.85)' : 'rgba(34,44,62,1)';
-      ctx.lineWidth=1.4;
-      ctx.beginPath(); ctx.moveTo(ax+2,ay); ctx.lineTo(ax+9,ay); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(ax+11,ay); ctx.lineTo(ax+7,ay-3.2); ctx.lineTo(ax+7,ay+3.2); ctx.closePath();
-      ctx.fillStyle = i<active? 'rgba(126,231,135,.85)':'rgba(34,44,62,1)'; ctx.fill();
-    }
-  });
-
-  // token
-  var tx=o.pad+active*(o.bw+o.gap)+o.bw*0.5;
-  var ty=y+o.bh+13;
-  ctx.globalAlpha=0.22;
-  ctx.beginPath(); ctx.arc(tx,ty,8+2*Math.sin(t*4),0,TAU); ctx.fillStyle='#5ad1e0'; ctx.fill();
-  ctx.globalAlpha=1;
-  ctx.beginPath(); ctx.arc(tx,ty,3.6,0,TAU); ctx.fillStyle='#5ad1e0'; ctx.fill();
-  label(ctx,'串行依赖 3 次 · 全程无哈希表',w-o.pad,ty,'#ffb454',11.5,'right',700);
-
-  // 代码块
-  var lines=[
-    'block = (z/8 · B + y/8) · B + x/8',
-    'tag   = tags_[block]',
-    'code  = getN(table, tileOf(x,y,z))',
-    'entry = slots_[table.palette[code]]',
-    'v     = int16 · (band / 32767)'
-  ];
-  var ly=y+o.bh+38, lh=Math.max(20,(h-ly-16)/5);
-  ctx.fillStyle='rgba(13,19,32,.85)';
-  ctx.fillRect(o.pad-6,ly-6,w-o.pad*2+12,lh*5+10);
-  ctx.strokeStyle='rgba(34,44,62,1)'; ctx.lineWidth=1;
-  ctx.strokeRect(o.pad-6.5,ly-6.5,w-o.pad*2+13,lh*5+11);
-  lines.forEach(function(ln,i){
-    var yy=ly+i*lh+lh/2;
-    if(i===active){
-      ctx.fillStyle='rgba(90,209,224,.10)';
-      ctx.fillRect(o.pad-4,ly+i*lh,w-o.pad*2+8,lh);
-    }
-    label(ctx,String(i+1),o.pad+4,yy,i===active?'#5ad1e0':'#3f4b5e',10.5,'left',700);
-    ctx.font='500 12.5px ui-monospace,SFMono-Regular,Menlo,monospace';
-    ctx.textAlign='left'; ctx.textBaseline='middle';
-    ctx.fillStyle = i===active? '#fff' : (i<active? '#8b97ab' : '#465266');
-    ctx.fillText(ln, o.pad+22, yy);
-  });
-}});
-
-/* =========================================================
-   06 窄带与 √3·h
-   ========================================================= */
-mount('cv-band',{ratio:0.50,resize:function(d,w,h){
-  var pad=18;
-  var cols=46, rows=24;
-  var cell=Math.min((w-pad*2)/cols,(h-pad-46)/rows);
-  d.o={pad:pad,cols:cols,rows:rows,cell:cell,left:(w-cols*cell)/2,top:30};
-},frame:function(d,t){
-  var o=d.o, ctx=d.ctx, w=d.w, h=d.h;
-  if(!o.cell) return;
-  clearBg(ctx,w,h);
-  var cols=o.cols, rows=o.rows, cell=o.cell, left=o.left, top=o.top;
-
-  var band=1.55;
-  function surf(x){
-    return rows*0.52 + rows*0.22*Math.sin(x*0.155 + t*0.35) + 1.5*Math.sin(x*0.055 - t*0.18);
-  }
-
-  var zc=Math.round(cols*0.62);
-  var zy=surf(zc);
-  var bestCell=null;
-
-  for(var j=0;j<rows;j++) for(var i=0;i<cols;i++){
-    var yc=j+0.5, xc=i+0.5;
-    var d=yc-surf(xc);
-    var a=Math.abs(d);
-    var col;
-    if(a<=band){
-      var k=1-a/band;
-      col='rgb('+Math.round(lerp(20,120,k))+','+Math.round(lerp(38,224,k))+','+Math.round(lerp(56,236,k))+')';
-    } else {
-      col = d<0 ? '#132034' : '#0a0f18';
-    }
-    ctx.fillStyle=col;
-    ctx.fillRect(left+i*cell+0.4, top+j*cell+0.4, cell-0.8, cell-0.8);
-    if(Math.abs(xc-zc)<0.6 && d<0 && a<1.6){ bestCell={i:i,j:j}; }
-  }
-
-  // highlight the straddling cell + corners
-  if(bestCell){
-    var bx=left+bestCell.i*cell, by=top+bestCell.j*cell;
-    ctx.strokeStyle='rgba(255,180,84,.95)'; ctx.lineWidth=2;
-    ctx.strokeRect(bx,by,cell,cell);
-    var cxs=[bx,bx+cell], cys=[by,by+cell];
-    for(var p=0;p<2;p++) for(var q=0;q<2;q++){
-      ctx.beginPath(); ctx.arc(cxs[p],cys[q],2.6,0,TAU);
-      ctx.fillStyle='#fff'; ctx.fill();
-    }
-    label(ctx,'√3·h',bx+cell+8,by-10,'#fff',11,'left',700);
-  }
-
-  // legend
-  var lw=112, lx=w-lw-12, ly=top+8;
-  ctx.fillStyle='rgba(9,13,20,.86)';
-  ctx.fillRect(lx-8,ly-6,lw,74);
-  ctx.strokeStyle='rgba(34,44,62,1)'; ctx.lineWidth=1;
-  ctx.strokeRect(lx-7.5,ly-5.5,lw-1,73);
-  var lg=[['带内：int16 幅值','#5ad1e0'],['内侧：只剩 −','#132034'],['外侧：只剩 +','#0a0f18']];
-  lg.forEach(function(it,i){
-    ctx.fillStyle=it[1];
-    ctx.fillRect(lx,ly+i*23,10,10);
-    ctx.strokeStyle='rgba(90,209,224,.25)';
-    ctx.strokeRect(lx+0.5,ly+i*23+0.5,9,9);
-    label(ctx,it[0],lx+16,ly+i*23+5,'#8b97ab',10,'left',500);
-  });
-
-  label(ctx,'band = max(2h, √3·h + 0.04)　h = '+ 'cell spacing', o.pad, h-26, '#ffb454', 12.5, 'left', 700);
-  label(ctx,'零交叉单元 8 个角到表面 ≤ √3·h → 全部落在带内 → 逐位精确', o.pad, h-8, '#5d6a80', 11.5, 'left', 500);
-}});
-
-requestAnimationFrame(loop);
+var cur = -1;
+function tick(){
+  cur = (cur+1) % ALL.length;
+  render(ALL[cur]);
+}
+render(ALL[0]);
+cur = 0;
+setInterval(tick, 2400);
 })();
 </script>
-
-
-<div data-miaoda-overlay=""><template shadowrootmode="open"><style>
-    :host { all: initial; position: fixed; inset: 0; z-index: 10000000; pointer-events: none;
-      font: 14px/1.5 -apple-system, BlinkMacSystemFont, sans-serif; color: #1f2329;
-      color-scheme: light;
-      --ccm-comment-toggle-bg: #fff; --ccm-comment-toggle-border: #d0d3d6;
-      --ccm-comment-toggle-icon: #2b2f36; --ccm-comment-toggle-hover: #1456f0; }
-    @media (prefers-color-scheme: dark) {
-      :host { color-scheme: dark;
-        --ccm-comment-toggle-bg: #292929; --ccm-comment-toggle-border: #505050;
-        --ccm-comment-toggle-icon: #e8e8e8; --ccm-comment-toggle-hover: #4c88ff; }
-    }
-    .upgrade-hint { position: absolute; z-index: 10000004; top: calc(env(safe-area-inset-top, 0px) + 16px); left: 50%;
-      transform: translateX(-50%); width: max-content; max-width: calc(100% - 32px); box-sizing: border-box;
-      background: var(--ccm-comment-toggle-bg); color: var(--ccm-comment-toggle-icon);
-      padding: 10px 16px; border-radius: 8px; box-shadow: 0 4px 16px rgba(31,35,41,.16); pointer-events: none; }
-    [hidden] { display: none !important; }
-    button, summary { cursor: pointer; }
-    button { font: inherit; border: 1px solid #dee0e3; background: white; color: inherit;
-      padding: 6px 12px; border-radius: 8px; }
-    button:disabled { opacity: .45; cursor: default; }
-    button:focus-visible, summary:focus-visible { outline: 2px solid #3370ff; outline-offset: 2px; }
-    .toggle { pointer-events: auto; position: absolute; z-index: 0; top: 5px; right: 0;
-      width: 40px; height: 36px;
-      display: flex; align-items: center; justify-content: center; box-sizing: border-box;
-      border-radius: 18px 0 0 18px; padding: 0;
-      border-color: var(--line-border-component, var(--ccm-comment-toggle-border));
-      color: var(--icon-n1, var(--ccm-comment-toggle-icon));
-      background-color: var(--bg-float, var(--ccm-comment-toggle-bg));
-      touch-action: none; user-select: none;
-      transition: left 220ms ease, top 220ms ease, width 220ms ease, border-radius 220ms ease; }
-    .toggle[data-dock] { right: auto; }
-    .toggle[data-dock="none"] { width: 36px; border-radius: 50%; }
-    .toggle[data-dragging] { transition: none; cursor: grabbing; }
-    .toggle svg { pointer-events: none; }
-    .unread-badge { position: absolute; top: 0; left: 8px; transform: translate(-50%, -40%);
-      box-sizing: border-box; min-width: 16px; padding: 0 4px; border-radius: 9px;
-      color: white; background: var(--function-danger-500, #f54a45);
-      font: 600 11px/16px -apple-system, BlinkMacSystemFont, sans-serif; pointer-events: none; }
-    .toggle:hover { color: var(--primary-content-default, var(--ccm-comment-toggle-hover)); }
-    .toggle svg { display: block; width: 18px; height: 18px; flex: none; }
-    .toggle[data-dock="right"] svg { transform: translateX(2px); }
-    .toggle::after { content: attr(aria-label); position: absolute;
-      right: calc(100% + 8px); top: 50%; transform: translateY(-50%);
-      padding: 6px 10px; border-radius: 6px; white-space: nowrap;
-      font: 14px/20px -apple-system, BlinkMacSystemFont, sans-serif;
-      color: var(--text-inverse, #fff); background: var(--bg-tips, #1f2329);
-      pointer-events: none; visibility: hidden; }
-    .toggle:hover::after, .toggle:focus-visible::after { visibility: visible; }
-    .toggle[data-dragging]::after { visibility: hidden; }
-
-    .sidebar ::slotted(iframe) { transform: none; }
-    @media (pointer: coarse) {
-      :host { --ccm-comment-sidebar-width: 100vw; }
-      .toggle { display: none; }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      .toggle, .sidebar ::slotted(iframe), .sidebar[data-open] ::slotted(iframe) { transition: none; }
-    }
-    .resize-handle { position: absolute; top: 0; bottom: 0;
-      right: calc(var(--ccm-comment-sidebar-width) - 3px); width: 6px;
-      cursor: col-resize; touch-action: none; user-select: none; pointer-events: auto;
-      z-index: 10000004; }
-    /* Keep the drag in the host document when the pointer crosses the cross-origin iframe. */
-    .resize-handle[data-dragging]::before { content: ''; position: fixed; inset: 0; }
-    .resize-handle::after { content: ''; position: absolute; inset: 0 auto 0 50%; width: .5px;
-      transition: background-color 0.15s ease; }
-    .resize-handle:hover::after, .resize-handle:focus-visible::after, .resize-handle[data-dragging]::after {
-      background-color: var(--primary-fill-default, #3370ff); }
-    .sidebar { position: absolute; inset: 0; pointer-events: none; }
-    .share-notice { position: fixed; z-index: 10000005; left: 50%;
-      top: calc(env(safe-area-inset-top, 0px) + 32px);
-      transform: translateX(-50%); box-sizing: border-box; max-width: calc(100vw - 24px);
-      padding: 10px 14px; border-radius: 9px; background: var(--bg-tips, rgba(31,35,41,.94));
-      box-shadow: 0 8px 22px rgba(31,35,41,.18); color: var(--text-inverse, #fff);
-      font-size: 13px; line-height: 20px; text-align: center; pointer-events: none; }
-  </style><section class="sidebar" aria-label="评论" style="--ccm-comment-sidebar-width: 295px;"><slot></slot><div class="resize-handle" tabindex="0" role="separator" aria-orientation="vertical" aria-label="拖动边框以调整评论区域" aria-valuemin="295" aria-valuemax="880" aria-valuenow="295" hidden="" style="top: 20px;"></div></section><button class="toggle" type="button" data-dock="right" aria-expanded="false" aria-label="展开评论" hidden="" style="left: calc(100% - 40px); top: 25px;"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-  <path d="M12.992 1.531c3.086 0 4.63 0 5.827.555a6 6 0 0 1 2.928 2.927c.554 1.198.554 2.742.554 5.828 0 3.086 0 4.63-.554 5.828a6.001 6.001 0 0 1-2.928 2.927c-.887.41-1.963.514-3.714.54a1.01 1.01 0 0 0-.795.405l-1.508 2.024a1 1 0 0 1-1.603 0l-1.51-2.024a1.008 1.008 0 0 0-.677-.396l-.116-.008c-1.751-.027-2.827-.131-3.714-.541a6 6 0 0 1-2.927-2.927C1.7 15.47 1.7 13.927 1.7 10.84c0-3.087 0-4.63.555-5.828a6 6 0 0 1 2.927-2.927c1.198-.554 2.741-.555 5.828-.555h1.982Zm-1.982 2c-1.573 0-2.643.001-3.472.064-.808.06-1.225.172-1.517.306a4 4 0 0 0-1.95 1.952c-.135.29-.246.708-.307 1.516C3.7 8.2 3.7 9.268 3.7 10.841s.001 2.643.064 3.472c.06.808.172 1.225.306 1.516a4 4 0 0 0 1.951 1.951c.458.212 1.136.33 2.906.357a3.012 3.012 0 0 1 2.257 1.07l.109.139.707.948.707-.948.11-.138a3.01 3.01 0 0 1 2.256-1.071c1.77-.028 2.449-.145 2.907-.357a4 4 0 0 0 1.952-1.95c.134-.292.245-.708.305-1.517.063-.829.064-1.899.064-3.472 0-1.574-.002-2.644-.064-3.473-.06-.808-.17-1.225-.305-1.515A4 4 0 0 0 17.98 3.9c-.292-.134-.709-.245-1.516-.306-.829-.063-1.899-.064-3.472-.064H11.01Zm5.943 6.5a1 1 0 0 1 0 2H7.047a1 1 0 1 1 0-2h9.906Z" fill="currentColor"></path>
-</svg><span class="unread-badge" id="unread-notices" hidden="">0</span></button><div class="share-notice" role="status" aria-live="polite" hidden=""></div></template></div><div data-miaoda-overlay="" data-ccm-header-backdrop="" aria-hidden="true" style="position: fixed; top: 0px; left: 0px; right: 0px; height: 0px; pointer-events: none; z-index: 9999998; background: rgb(255, 255, 255); transition: none;"></div><div data-miaoda-overlay="" data-miaoda-comment-overlay="" style="position: absolute; top: 0px; left: 0px; width: 0px; height: 0px; overflow: visible; pointer-events: none; z-index: 9999999;"><template shadowrootmode="open"><style>.miaoda-comment-overlay-content { all: initial; }</style><div class="miaoda-comment-overlay-content" style="color-scheme: inherit;"><style>
-      @media (prefers-color-scheme: dark) {
-        [data-comment-action-toolbar] {
-          --ccm-toolbar-bg: #292929;
-          --ccm-toolbar-fg: #e8e8e8;
-          --ccm-toolbar-border: #505050;
-          --ccm-toolbar-hover: rgba(255, 255, 255, 0.08);
-        }
-      }</style><div style="z-index: 9999999;"><div style="pointer-events: none; position: fixed; box-sizing: border-box; color: white; visibility: hidden; z-index: 9999999; outline: none; border: 2px solid rgb(255, 198, 10); border-radius: 4px;"></div><div style="display: flex; visibility: hidden; flex-flow: row; align-items: center; background-color: rgb(20, 86, 240); border-radius: 6px; font-family: &quot;PingFang SC&quot;; color: white; padding: 0px 12px; pointer-events: none; position: fixed; font-size: 14px; line-height: 24px; white-space: nowrap; z-index: 9999999; overflow: hidden;"><div></div></div></div><div style="z-index: 10000000;"><div style="pointer-events: none; position: fixed; box-sizing: border-box; color: white; visibility: hidden; z-index: 10000000; outline: none; border: 2px solid rgb(255, 198, 10); border-radius: 4px;"></div><div style="display: flex; visibility: hidden; flex-flow: row; align-items: center; background-color: rgb(20, 86, 240); border-radius: 6px; font-family: &quot;PingFang SC&quot;; color: white; padding: 0px 12px; pointer-events: none; position: fixed; font-size: 14px; line-height: 24px; white-space: nowrap; z-index: 10000000; overflow: hidden;"><div></div></div></div><style>
-  .ccm-comment-markers > div > svg {
-    display: block;
-    width: 83.8813px;
-    height: 81.7306px;
-    opacity: 0.5;
-    transform: scale(0.8889);
-    transform-origin: 41.6203px 41.7946px;
-    transition: transform 160ms ease-out, opacity 160ms ease-out;
-  }
-
-  .ccm-comment-markers > div[data-comment-marker-image] > svg {
-    transform-origin: 51.7862px 22.6719px;
-  }
-
-  .ccm-comment-markers > div:hover > svg,
-  .ccm-comment-markers > div[data-comment-marker-visual="focused"] > svg {
-    opacity: 1;
-    transform: scale(1);
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .ccm-comment-markers > div > svg { transition: none; }
-  }
-</style><div class="ccm-comment-markers" style="display: contents;"></div><div data-miaoda-overlay="" data-comment-action-toolbar="" style="position: fixed; display: none; pointer-events: auto; z-index: 10000002; border-radius: 10px; padding: 8px 10px; box-sizing: border-box; cursor: pointer; box-shadow: rgba(0, 0, 0, 0.133) 0px 4px 16px; color-scheme: inherit; background: var(--ccm-toolbar-bg, Canvas); border: 0.5px solid var(--ccm-toolbar-border, var(--N300, #dee0e3));"><button type="button" aria-label="评论" style="display: flex; align-items: center; justify-content: flex-start; max-width: 100%; border-width: medium; border-style: none; border-color: currentcolor; border-image: none; border-radius: 4px; padding: 0px; height: 24px; font: 14px / 24px sans-serif; margin: 0px; cursor: pointer; white-space: nowrap; color: var(--ccm-toolbar-fg, CanvasText); background: none;"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="display: block; flex-shrink: 0; margin: 0px 0px 0px 3px;">
-  <path d="M12.992 1.531c3.086 0 4.63 0 5.827.555a6 6 0 0 1 2.928 2.927c.554 1.198.554 2.742.554 5.828 0 3.086 0 4.63-.554 5.828a6.001 6.001 0 0 1-2.928 2.927c-.887.41-1.963.514-3.714.54a1.01 1.01 0 0 0-.795.405l-1.508 2.024a1 1 0 0 1-1.603 0l-1.51-2.024a1.008 1.008 0 0 0-.677-.396l-.116-.008c-1.751-.027-2.827-.131-3.714-.541a6 6 0 0 1-2.927-2.927C1.7 15.47 1.7 13.927 1.7 10.84c0-3.087 0-4.63.555-5.828a6 6 0 0 1 2.927-2.927c1.198-.554 2.741-.555 5.828-.555h1.982Zm-1.982 2c-1.573 0-2.643.001-3.472.064-.808.06-1.225.172-1.517.306a4 4 0 0 0-1.95 1.952c-.135.29-.246.708-.307 1.516C3.7 8.2 3.7 9.268 3.7 10.841s.001 2.643.064 3.472c.06.808.172 1.225.306 1.516a4 4 0 0 0 1.951 1.951c.458.212 1.136.33 2.906.357a3.012 3.012 0 0 1 2.257 1.07l.109.139.707.948.707-.948.11-.138a3.01 3.01 0 0 1 2.256-1.071c1.77-.028 2.449-.145 2.907-.357a4 4 0 0 0 1.952-1.95c.134-.292.245-.708.305-1.517.063-.829.064-1.899.064-3.472 0-1.574-.002-2.644-.064-3.473-.06-.808-.17-1.225-.305-1.515A4 4 0 0 0 17.98 3.9c-.292-.134-.709-.245-1.516-.306-.829-.063-1.899-.064-3.472-.064H11.01Zm5.943 6.5a1 1 0 0 1 0 2H7.047a1 1 0 1 1 0-2h9.906Z" fill="currentColor"></path>
-</svg><span style="margin: 0px 4px; display: inline-block;">评论</span></button></div><div data-miaoda-overlay="" data-comment-action-toolbar="" style="position: fixed; display: none; pointer-events: auto; z-index: 10000002; border-radius: 10px; padding: 8px; box-sizing: border-box; cursor: pointer; box-shadow: rgba(0, 0, 0, 0.133) 0px 4px 16px; color-scheme: inherit; transition: width 160ms ease-out; background: var(--ccm-toolbar-bg, Canvas); border: 0.5px solid var(--ccm-toolbar-border, var(--N300, #dee0e3));"><button type="button" data-action="image-comment" aria-label="评论图片" style="display: flex; align-items: center; justify-content: flex-start; max-width: 100%; border-width: medium; border-style: none; border-color: currentcolor; border-image: none; border-radius: 4px; padding: 0px; height: 24px; font: 14px / 24px sans-serif; margin: 0px; cursor: pointer; white-space: nowrap; color: var(--ccm-toolbar-fg, CanvasText); background: none;"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="display: block; flex-shrink: 0; margin: 0px 3px;">
-  <path d="M12.992 1.531c3.086 0 4.63 0 5.827.555a6 6 0 0 1 2.928 2.927c.554 1.198.554 2.742.554 5.828 0 3.086 0 4.63-.554 5.828a6.001 6.001 0 0 1-2.928 2.927c-.887.41-1.963.514-3.714.54a1.01 1.01 0 0 0-.795.405l-1.508 2.024a1 1 0 0 1-1.603 0l-1.51-2.024a1.008 1.008 0 0 0-.677-.396l-.116-.008c-1.751-.027-2.827-.131-3.714-.541a6 6 0 0 1-2.927-2.927C1.7 15.47 1.7 13.927 1.7 10.84c0-3.087 0-4.63.555-5.828a6 6 0 0 1 2.927-2.927c1.198-.554 2.741-.555 5.828-.555h1.982Zm-1.982 2c-1.573 0-2.643.001-3.472.064-.808.06-1.225.172-1.517.306a4 4 0 0 0-1.95 1.952c-.135.29-.246.708-.307 1.516C3.7 8.2 3.7 9.268 3.7 10.841s.001 2.643.064 3.472c.06.808.172 1.225.306 1.516a4 4 0 0 0 1.951 1.951c.458.212 1.136.33 2.906.357a3.012 3.012 0 0 1 2.257 1.07l.109.139.707.948.707-.948.11-.138a3.01 3.01 0 0 1 2.256-1.071c1.77-.028 2.449-.145 2.907-.357a4 4 0 0 0 1.952-1.95c.134-.292.245-.708.305-1.517.063-.829.064-1.899.064-3.472 0-1.574-.002-2.644-.064-3.473-.06-.808-.17-1.225-.305-1.515A4 4 0 0 0 17.98 3.9c-.292-.134-.709-.245-1.516-.306-.829-.063-1.899-.064-3.472-.064H11.01Zm5.943 6.5a1 1 0 0 1 0 2H7.047a1 1 0 1 1 0-2h9.906Z" fill="currentColor"></path>
-</svg><span style="width: 0px; overflow: hidden; flex-shrink: 1; min-width: 0px; transition: width 160ms ease-out;"><span style="margin: 0px 4px 0px 1px; display: inline-block;">评论图片</span></span></button></div></div></template></div></body></html>
+</body>
+</html>
