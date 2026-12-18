@@ -998,6 +998,12 @@ std::size_t World::sharedFieldBytes() const {
     return 0;
 }
 
+std::size_t World::sharedFieldIndexBytes() const {
+    if (method_ == Method::TileQuant) return tilePalette_->indexBytes();
+    if (method_ == Method::TileAdaptive) return adaptivePalettes_->indexBytes();
+    return 0;
+}
+
 std::size_t World::sharedFieldBricks() const {
     if (method_ == Method::TileQuant) return tilePalette_->blockCount();
     if (method_ == Method::TileAdaptive) return adaptivePalettes_->slots();

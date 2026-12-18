@@ -263,7 +263,7 @@ inline bool clipmapMethod(Method method) {
 // build is interning new bricks. Side is the edge of one palette payload, so a
 // palette can intern 8^3 bricks (Quant, 1 KiB each) or 2^3 tiles (TileQuant,
 // 16 B each) with the same lock free read path and the same slot arena.
-template <int Side, class T = std::int16_t>
+template <int Side, class T = std::int16_t, bool CompactIndex = false>
 class Palette {
 public:
     using Slot = std::uint32_t;
@@ -317,16 +317,22 @@ public:
     // Build-time entry point: returns the slot that already holds this payload,
     // or appends it and returns the new slot.
     Slot intern(const Payload& payload) {
-        const std::uint32_t signature = digest(payload);
+        const std::uint32_t signature = digest(payload.data());
         std::lock_guard<std::mutex> lock(build_);
-        if (index_.empty()) index_.assign(minTable, Entry{});
+        if (index_.empty()) {
+            index_.assign(minTable, 0);
+            if constexpr (CompactIndex) fingerprints_.assign(minTable, 0);
+            else signatures_.assign(minTable, 0);
+        }
         const std::size_t mask = index_.size() - 1;
+        const std::uint8_t tag = fingerprint(signature);
         for (std::size_t i = std::size_t(signature) & mask;; i = (i + 1) & mask) {
-            const Entry& entry = index_[i];
-            if (!entry.slotPlusOne) break;
-            if (entry.signature == signature && equal(entry.slotPlusOne - 1, payload)) {
+            const Slot slotPlusOne = index_[i];
+            if (!slotPlusOne) break;
+            const bool signatureMatches = CompactIndex ? fingerprints_[i] == tag : signatures_[i] == signature;
+            if (signatureMatches && equal(slotPlusOne - 1, payload)) {
                 ++hits_;
-                return entry.slotPlusOne - 1;
+                return slotPlusOne - 1;
             }
         }
         if ((std::size_t(blocks_) + 1) * 2 > index_.size()) rehash(index_.size() * 2);
@@ -371,11 +377,13 @@ public:
         plannedBlocks_ = std::size_t(blocks_);
         reserveLocked(std::size_t(blocks_) + std::size_t(double(references) * missRate_));
     }
-    // Probe table footprint, for the memory reports: this is the part of the
-    // palette whose capacity is chosen by growth policy rather than by payloads.
+    // Probe table footprint, for the memory reports: slot IDs plus compact
+    // fingerprints, separate from the payload slabs and their pointer tables.
     std::size_t indexBytes() const {
         std::lock_guard<std::mutex> lock(build_);
-        return index_.capacity() * sizeof(Entry);
+        return index_.capacity() * sizeof(Slot) + (CompactIndex
+            ? fingerprints_.capacity() * sizeof(std::uint8_t)
+            : signatures_.capacity() * sizeof(std::uint32_t));
     }
     // Unique payloads; identical bricks never occupy two slots.
     std::size_t blockCount() const {
@@ -394,21 +402,21 @@ public:
             tableBytes += capacity * sizeof(Slab*);
         }
         return sizeof(*this) + slabs * sizeof(Slab) + tableBytes
-             + index_.capacity() * sizeof(Entry);
+             + index_.capacity() * sizeof(Slot) + (CompactIndex
+                 ? fingerprints_.capacity() * sizeof(std::uint8_t)
+                 : signatures_.capacity() * sizeof(std::uint32_t));
     }
 
 private:
-    // One entry per interned payload: a 32-bit digest for the first probe test
-    // plus the slot. The digest is only a filter, equality still falls through to
-    // a byte compare, so 4 bytes of signature are enough and halve the index.
-    struct Entry { std::uint32_t signature{}; Slot slotPlusOne{}; };
+    // Compact palettes keep a byte fingerprint; other palettes retain the full
+    // digest so large payloads do not need to be rehashed during table growth.
     static constexpr std::size_t minTable = 256;
     static constexpr std::size_t firstCapacity = 64;
 
-    static std::uint32_t digest(const Payload& payload) {
+    static std::uint32_t digest(const T* payload) {
         // Payloads are 16 B, 32 B, 108 B or 1 KiB, so the last 8-byte word is
         // padded instead of the size being asserted divisible.
-        const auto* bytes = reinterpret_cast<const unsigned char*>(payload.data());
+        const auto* bytes = reinterpret_cast<const unsigned char*>(payload);
         std::uint64_t hash = 0x9e3779b97f4a7c15ULL;
         std::size_t i = 0;
         for (; i + sizeof(std::uint64_t) <= brickBytes; i += sizeof(std::uint64_t)) {
@@ -423,6 +431,7 @@ private:
         }
         return std::uint32_t(hash ^ (hash >> 29));
     }
+    static std::uint8_t fingerprint(std::uint32_t signature) { return std::uint8_t(signature >> 24); }
     const T* slotData(Slot slot) const {
         const Slab* const* table = table_.load(std::memory_order_relaxed);
         return table[std::size_t(slot) >> slabShift]->values.data()
@@ -457,23 +466,34 @@ private:
     void insert(std::uint32_t signature, Slot slot) {
         const std::size_t mask = index_.size() - 1;
         for (std::size_t i = std::size_t(signature) & mask;; i = (i + 1) & mask) {
-            if (!index_[i].slotPlusOne) {
-                index_[i] = Entry{signature, slot + 1};
+            if (!index_[i]) {
+                index_[i] = slot + 1;
+                if constexpr (CompactIndex) fingerprints_[i] = fingerprint(signature);
+                else signatures_[i] = signature;
                 return;
             }
         }
     }
     void rehash(std::size_t capacity) {
-        std::vector<Entry> next(capacity, Entry{});
+        std::vector<Slot> next(capacity, 0);
+        std::vector<std::uint8_t> nextFingerprints;
+        std::vector<std::uint32_t> nextSignatures;
+        if constexpr (CompactIndex) nextFingerprints.assign(capacity, 0);
+        else nextSignatures.assign(capacity, 0);
         const std::size_t mask = capacity - 1;
-        for (const Entry& entry : index_) {
-            if (!entry.slotPlusOne) continue;
-            std::size_t i = std::size_t(entry.signature) & mask;
-            while (next[i].slotPlusOne) i = (i + 1) & mask;
-            next[i] = entry;
+        for (std::size_t old = 0; old < index_.size(); ++old) {
+            const Slot slotPlusOne = index_[old];
+            if (!slotPlusOne) continue;
+            const auto signature = CompactIndex ? digest(slotData(slotPlusOne - 1)) : signatures_[old];
+            std::size_t i = std::size_t(signature) & mask;
+            while (next[i]) i = (i + 1) & mask;
+            next[i] = slotPlusOne;
+            if constexpr (CompactIndex) nextFingerprints[i] = fingerprint(signature);
+            else nextSignatures[i] = signature;
         }
         index_.swap(next);
-        index_.shrink_to_fit();
+        if constexpr (CompactIndex) fingerprints_.swap(nextFingerprints);
+        else signatures_.swap(nextSignatures);
     }
     // Target probe table for n payloads: the intern loop grows at 50% load, so
     // the table is the smallest power of two that keeps it above 2n. Rounding to
@@ -500,7 +520,9 @@ private:
     std::atomic<const Slab* const*> table_{nullptr};
     Slab** writable_{};
     std::size_t capacity_{};
-    std::vector<Entry> index_;
+    std::vector<Slot> index_;
+    std::vector<std::uint8_t> fingerprints_;
+    std::vector<std::uint32_t> signatures_;
     std::uint32_t blocks_{};
     std::size_t hits_{};
     // Feedback for reserveForReferences: the reference count the last caller
@@ -512,7 +534,7 @@ private:
 };
 
 // 2^3 tile payloads: the TileQuant backend interns each eight-sample cell.
-using TilePalette = Palette<2>;
+using TilePalette = Palette<2, std::int16_t, true>;
 // Float corner lattices for TileAdaptive. Leaves store IEEE samples, so the
 // palette element is float and dedup is exact bit equality; cells holds the
 // 2x2x2 corner lattice (32 B) and plates the 3x3x3 one (108 B).
@@ -529,6 +551,7 @@ struct AdaptivePalettes {
     std::shared_ptr<AdaptivePlatePalette> plates = std::make_shared<AdaptivePlatePalette>();
     std::shared_ptr<AdaptiveHalfPalette> halves = std::make_shared<AdaptiveHalfPalette>();
     std::size_t bytes() const { return cells->bytes() + plates->bytes() + halves->bytes(); }
+    std::size_t indexBytes() const { return cells->indexBytes() + plates->indexBytes() + halves->indexBytes(); }
     std::size_t slots() const { return cells->blockCount() + plates->blockCount() + halves->blockCount(); }
     std::size_t references() const {
         return slots() + cells->dedupHits() + plates->dedupHits() + halves->dedupHits();

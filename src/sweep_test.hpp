@@ -68,7 +68,7 @@ struct SweepRunSettings {
 struct SweepStorage {
     std::size_t chunks{}, lod0Chunks{};
     std::array<int, lodCount> lodChunks{};  // chunks per LOD level, from World::lodCounts
-    std::size_t chunkFieldBytes{}, sharedFieldBytes{}, dagIndexBytes{};
+    std::size_t chunkFieldBytes{}, sharedFieldBytes{}, sharedFieldIndexBytes{}, dagIndexBytes{};
     std::size_t rowBytes{};
     std::size_t meshBytes{}, triangles{};
     std::size_t triangleBytes{};

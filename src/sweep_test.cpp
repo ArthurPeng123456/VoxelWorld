@@ -259,6 +259,7 @@ SweepStorage measureSweepStorage(const World& world) {
         storage.triangles += chunk.triangleCount();
     }
     storage.sharedFieldBytes = world.sharedFieldBytes();
+    storage.sharedFieldIndexBytes = world.sharedFieldIndexBytes();
     storage.triangleBytes = world.physics.terrainBytes();
     storage.lodChunks = world.lodCounts();
     return storage;
@@ -549,7 +550,8 @@ namespace {
 void printStorage(std::ostream& out, const char* label, const SweepStorage& storage) {
     out << "    voxel storage " << label << ' ' << double(storage.voxelBytes()) / 1048576.0 << " MiB (chunk "
         << double(storage.chunkFieldBytes) / 1048576.0 << " + shared "
-        << double(storage.sharedFieldBytes) / 1048576.0 << " + dag index "
+        << double(storage.sharedFieldBytes) / 1048576.0 << " [palette index "
+        << double(storage.sharedFieldIndexBytes) / 1048576.0 << "] + dag index "
         << double(storage.dagIndexBytes) / 1048576.0 << "), rows " << std::fixed << std::setprecision(3)
         << double(storage.rowBytes) / 1048576.0 << " MiB\n"
         << "    chunks " << label << ' ' << storage.chunks << " (" << storage.lod0Chunks << " LOD0), by LOD:";
@@ -764,7 +766,7 @@ void writeSweepSummaryCsv(const SweepProfile& profile, std::ostream& out) {
     out << std::fixed << std::setprecision(3)
         << "backend,terrain,layout,density_m,lod0_cells,invokers,shapes_per_invoker,frames,stream_every,updates,"
            "chunks,lod0_chunks,lod_chunks,render_tris,proxies,"
-           "resident_terrain_MiB,voxel_MiB,render_mesh_MiB,collision_MiB,"
+            "resident_terrain_MiB,voxel_MiB,palette_index_MiB,render_mesh_MiB,collision_MiB,"
            "baseline_select_ms,baseline_sample_ms,storage_ms,physics_ms,"
            "refined_total_ms,refined_avg_ms,wall_total_ms,wall_avg_ms,"
            "built_chunks,removed_chunks,added_tris,removed_tris\n";
@@ -775,6 +777,7 @@ void writeSweepSummaryCsv(const SweepProfile& profile, std::ostream& out) {
         << profile.streamEvery << ',' << profile.updUpdates << ','
         << s.chunks << ',' << s.lod0Chunks << ',' << chunkHist << ',' << s.triangles << ',' << profile.proxies << ','
         << double(s.allBytes()) / mib << ',' << double(s.voxelBytes()) / mib << ','
+        << double(s.sharedFieldIndexBytes) / mib << ','
         << double(s.renderTriangleBytes()) / mib << ',' << double(s.collisionTriangleBytes()) / mib << ','
         << profile.updSelectMs << ',' << profile.updSampleMs << ',' << profile.updStorageMs << ','
         << profile.updPhysicsMs << ',' << refinedMs << ',' << refinedAvg << ',' << profile.updWallMs << ','

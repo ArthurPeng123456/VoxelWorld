@@ -124,6 +124,7 @@ public:
     // Field payload that lives outside any single chunk, such as the shared
     // TileQuant and TileAdaptive palettes.
     std::size_t sharedFieldBytes() const;
+    std::size_t sharedFieldIndexBytes() const;
     // Quant sharing diagnostics: unique bricks vs. build-time references. Equal
     // values mean content dedup merged nothing for this scene.
     std::size_t sharedFieldBricks() const;
